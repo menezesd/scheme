@@ -296,6 +296,259 @@ TEST(equal_hash_table_handles_cyclic_numeric_payload)
     PASS();
 }
 
+TEST(utf8_cursor_distinguishes_reused_buffer_addresses)
+{
+    char *buffer = checked_string_copy_len("a𝄞b", sizeof("a𝄞b") - 1);
+    ASSERT(buffer != NULL);
+    string_register(buffer);
+    size_t offset;
+    const char *error = NULL;
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 2, false, &offset, &error));
+    ASSERT_EQ(offset, 5);
+
+    string_unregister(buffer);
+    memcpy(buffer, "λab", sizeof("λab"));
+    string_register(buffer);
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 2, false, &offset, &error));
+    ASSERT_EQ(offset, 3);
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 1, false, &offset, &error));
+    ASSERT_EQ(offset, 2);
+    string_unregister(buffer);
+    free(buffer);
+    PASS();
+}
+
+TEST(string_port_sync_distinguishes_reused_buffer_addresses)
+{
+    unsigned source = make_string_copy("a𝄞b");
+    string_port *port = strport_from_string_cell(source, 0, 3);
+    ASSERT(port != NULL);
+    ASSERT(strport_sync_source(port));
+    uint64_t generation = port->synced_generation;
+
+    char *unrelated = checked_string_copy_len("unrelated", 9);
+    ASSERT(unrelated != NULL);
+    string_register(unrelated);
+    string_unregister(unrelated);
+    free(unrelated);
+    ASSERT(strport_sync_source(port));
+    ASSERT(port->synced_generation == generation);
+
+    // Re-register the same address with different character boundaries.
+    char *buffer = GET_STRING_PTR(source);
+    string_unregister(buffer);
+    memcpy(buffer, "λab", sizeof("λab"));
+    string_register(buffer);
+    port->pos = 1;
+    port->source_pos_chars = 1;
+    ASSERT(strport_sync_source(port));
+    ASSERT(port->synced_generation != generation);
+    ASSERT_EQ(port->pos, 2);
+    ASSERT_EQ(strport_getc(port), 'a');
+    strport_free(port);
+    PASS();
+}
+
+TEST(string_set_of_existing_scalar_keeps_buffers_registered)
+{
+    GC_GUARD;
+    unsigned original = make_string_copy("aλ𝄞");
+    gc_protect(&original);
+    unsigned slice_args[] = {original, MAKE_FIXNUM(1), MAKE_FIXNUM(3)};
+    unsigned slice = apply_primitive_argv(PSTRSLICE, 3, slice_args);
+    ASSERT(IS_STRING(slice));
+    gc_protect(&slice);
+    unsigned value = make_char(0x1D11E);
+    unsigned args[] = {slice, MAKE_FIXNUM(1), value};
+    uint64_t epoch = string_buffer_epoch;
+
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    ASSERT(string_buffer_epoch == epoch);
+    ASSERT_STR_EQ(GET_STRING_PTR(original), "aλ𝄞");
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "λ𝄞");
+
+    args[1] = MAKE_FIXNUM(2);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), TOK_ERROR);
+    PASS();
+}
+
+TEST(string_copy_of_existing_range_keeps_buffers_registered)
+{
+    GC_GUARD;
+    unsigned original = make_string_copy("aλ𝄞z");
+    gc_protect(&original);
+    unsigned slice_args[] = {original, MAKE_FIXNUM(1), MAKE_FIXNUM(3)};
+    unsigned slice = apply_primitive_argv(PSTRSLICE, 3, slice_args);
+    ASSERT(IS_STRING(slice));
+    gc_protect(&slice);
+    unsigned source = make_string_copy("bλ𝄞x");
+    unsigned args[] = {slice, MAKE_FIXNUM(0), source, MAKE_FIXNUM(1),
+                       MAKE_FIXNUM(3)};
+    uint64_t epoch = string_buffer_epoch;
+
+    ASSERT_EQ(apply_primitive_argv(PSTRCOPYRANGE, 5, args), store(2));
+    ASSERT(string_buffer_epoch == epoch);
+    ASSERT_STR_EQ(GET_STRING_PTR(original), "aλ𝄞z");
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "λ𝄞");
+
+    args[2] = make_string_copy("bΩ𝄞x");
+    args[0] = slice;
+    ASSERT_EQ(apply_primitive_argv(PSTRCOPYRANGE, 5, args), store(2));
+    ASSERT_STR_EQ(GET_STRING_PTR(original), "aΩ𝄞z");
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "Ω𝄞");
+    PASS();
+}
+
+TEST(string_copy_ascii_overlap_keeps_source_buffer_and_updates_view)
+{
+    GC_GUARD;
+    unsigned source = make_string_copy("λabcd𝄞");
+    gc_protect(&source);
+    unsigned view_args[] = {source, MAKE_FIXNUM(1), MAKE_FIXNUM(5)};
+    unsigned view = apply_primitive_argv(PSTRSLICE, 3, view_args);
+    ASSERT(IS_STRING(view));
+    gc_protect(&view);
+    char *buffer = GET_STRING_PTR(source);
+
+    unsigned args[] = {source, MAKE_FIXNUM(2), source, MAKE_FIXNUM(1),
+                       MAKE_FIXNUM(4)};
+    ASSERT_EQ(apply_primitive_argv(PSTRCOPYRANGE, 5, args), store(5));
+    ASSERT(GET_STRING_PTR(source) == buffer);
+    ASSERT_STR_EQ(buffer, "λaabc𝄞");
+    ASSERT_STR_EQ(GET_STRING_PTR(view), "aabc");
+
+    args[1] = MAKE_FIXNUM(1);
+    args[3] = MAKE_FIXNUM(2);
+    args[4] = MAKE_FIXNUM(5);
+    ASSERT_EQ(apply_primitive_argv(PSTRCOPYRANGE, 5, args), store(4));
+    ASSERT(GET_STRING_PTR(source) == buffer);
+    ASSERT_STR_EQ(buffer, "λabcc𝄞");
+    ASSERT_STR_EQ(GET_STRING_PTR(view), "abcc");
+    PASS();
+}
+
+TEST(string_copy_reuses_buffer_only_when_utf8_boundaries_match)
+{
+    GC_GUARD;
+    unsigned dest = make_string_copy("λa€");
+    gc_protect(&dest);
+    unsigned source = make_string_copy("Ωb雪");
+    unsigned args[] = {dest, MAKE_FIXNUM(0), source, MAKE_FIXNUM(0),
+                       MAKE_FIXNUM(3)};
+    char *buffer = GET_STRING_PTR(dest);
+    ASSERT_EQ(apply_primitive_argv(PSTRCOPYRANGE, 5, args), store(3));
+    ASSERT(GET_STRING_PTR(dest) == buffer);
+    ASSERT_STR_EQ(buffer, "Ωb雪");
+
+    args[2] = make_string_copy("bΩ雪");
+    args[0] = dest;
+    uint64_t epoch = string_buffer_epoch;
+    ASSERT_EQ(apply_primitive_argv(PSTRCOPYRANGE, 5, args), store(3));
+    ASSERT(string_buffer_epoch != epoch);
+    ASSERT_STR_EQ(GET_STRING_PTR(dest), "bΩ雪");
+    size_t offset;
+    const char *error = NULL;
+    ASSERT(scheme_utf8_byte_offset_for_index(GET_STRING_PTR(dest), 1, false,
+                                            &offset, &error));
+    ASSERT_EQ(offset, 1);
+    PASS();
+}
+
+TEST(string_set_same_width_keeps_source_buffer_and_refreshes_views)
+{
+    GC_GUARD;
+    unsigned source = make_string_copy("aλz");
+    gc_protect(&source);
+    char *buffer = GET_STRING_PTR(source);
+    unsigned omega = make_char(0x03A9);
+    unsigned args[] = {source, MAKE_FIXNUM(1), omega};
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    ASSERT(GET_STRING_PTR(source) == buffer);
+    ASSERT_STR_EQ(buffer, "aΩz");
+
+    unsigned slice_args[] = {source, MAKE_FIXNUM(1), MAKE_FIXNUM(3)};
+    unsigned slice = apply_primitive_argv(PSTRSLICE, 3, slice_args);
+    ASSERT(IS_STRING(slice));
+    gc_protect(&slice);
+    char *slice_buffer = GET_STRING_PTR(slice);
+    unsigned other_args[] = {source, MAKE_FIXNUM(2), MAKE_FIXNUM(3)};
+    unsigned other = apply_primitive_argv(PSTRSLICE, 3, other_args);
+    ASSERT(IS_STRING(other));
+    gc_protect(&other);
+    char *other_buffer = GET_STRING_PTR(other);
+    unsigned replacement = make_char(0x03BB);
+    unsigned set_args[] = {slice, MAKE_FIXNUM(0), replacement};
+    uint64_t epoch = string_buffer_epoch;
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, set_args), 0);
+    ASSERT(GET_STRING_PTR(source) == buffer);
+    ASSERT(GET_STRING_PTR(slice) == slice_buffer);
+    ASSERT(GET_STRING_PTR(other) == other_buffer);
+    ASSERT(string_buffer_epoch == epoch);
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "λz");
+    ASSERT_STR_EQ(GET_STRING_PTR(other), "z");
+    ASSERT_STR_EQ(buffer, "aλz");
+    PASS();
+}
+
+TEST(string_fill_ascii_range_keeps_source_buffer_and_refreshes_views)
+{
+    GC_GUARD;
+    unsigned source = make_string_copy("λabcd𝄞");
+    gc_protect(&source);
+    unsigned slice_args[] = {source, MAKE_FIXNUM(2), MAKE_FIXNUM(5)};
+    unsigned slice = apply_primitive_argv(PSTRSLICE, 3, slice_args);
+    ASSERT(IS_STRING(slice));
+    gc_protect(&slice);
+    char *buffer = GET_STRING_PTR(source);
+
+    unsigned fill = make_char('x');
+    unsigned args[] = {source, fill, MAKE_FIXNUM(1), MAKE_FIXNUM(4)};
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT(GET_STRING_PTR(source) == buffer);
+    ASSERT_STR_EQ(buffer, "λxxxd𝄞");
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "xxd");
+    char *slice_buffer = GET_STRING_PTR(slice);
+
+    // Shrinking the character before the slice moves its byte offsets in
+    // the parent. Its own contents and backing buffer stay valid.
+    args[0] = source;
+    args[2] = MAKE_FIXNUM(0);
+    args[3] = MAKE_FIXNUM(1);
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT_STR_EQ(GET_STRING_PTR(source), "xxxxd𝄞");
+    ASSERT(GET_STRING_PTR(slice) == slice_buffer);
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "xxd");
+
+    unsigned snow = make_char(0x96EA);
+    unsigned set_args[] = {slice, MAKE_FIXNUM(2), snow};
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, set_args), 0);
+    ASSERT_STR_EQ(GET_STRING_PTR(source), "xxxx雪𝄞");
+    ASSERT_STR_EQ(GET_STRING_PTR(slice), "xx雪");
+    PASS();
+}
+
+TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths)
+{
+    GC_GUARD;
+    unsigned source = make_string_copy("aλΩ雪");
+    gc_protect(&source);
+    unsigned fill = make_char(0x00E9);
+    unsigned args[] = {source, fill, MAKE_FIXNUM(1), MAKE_FIXNUM(3)};
+    char *buffer = GET_STRING_PTR(source);
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT(GET_STRING_PTR(source) == buffer);
+    ASSERT_STR_EQ(buffer, "aéé雪");
+
+    // The whole buffer is eight bytes but its first and last widths differ.
+    args[2] = MAKE_FIXNUM(0);
+    args[3] = MAKE_FIXNUM(4);
+    uint64_t epoch = string_buffer_epoch;
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT(string_buffer_epoch != epoch);
+    ASSERT_STR_EQ(GET_STRING_PTR(source), "éééé");
+    PASS();
+}
+
 TEST(string_slice_set_survives_an_exhausted_nursery)
 {
     GC_GUARD;
@@ -601,20 +854,257 @@ TEST(vector_data_access)
 
 TEST(vector_primitive_roots_arguments_across_gc)
 {
-    unsigned args[2] = {store(11), store(22)};
+    GC_GUARD;
+    for (unsigned direct = 0; direct < 2; direct++) {
+        GC_GUARD;
+        unsigned first = make_string_copy("first");
+        gc_protect(&first);
+        unsigned second = make_string_copy("second");
+        unsigned args[2] = {first, second};
+        if (ctx.card_table) {
+            unsigned nursery_end =
+                (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+            ctx.nursery_ptr = nursery_end;
+        }
+        unsigned v = direct ? apply_vector_primitive(PVECTOR, 2, args)
+                            : apply_primitive_argv(PVECTOR, 2, args);
+        ASSERT(CELL_TYPE(v) == BT_VECTOR);
+        unsigned *data = vector_data_ptr(v);
+        ASSERT(data != NULL);
+        ASSERT_EQ(data[0], first);
+        ASSERT_STR_EQ(GET_STRING_PTR(data[0]), "first");
+        ASSERT_STR_EQ(GET_STRING_PTR(data[1]), "second");
+    }
+    unsigned empty = make_vector_from_argv(0, NULL);
+    ASSERT(IS_VECTOR(empty));
+    ASSERT_EQ(vector_len(empty), 0);
+    PASS();
+}
+
+TEST(list_to_vector_roots_source_during_allocation)
+{
+    GC_GUARD;
+    unsigned second = alloc_cons(make_string_copy("second"), 0);
+    gc_protect(&second);
+    unsigned first = make_string_copy("first");
+    unsigned args[] = {alloc_cons(first, second)};
     if (ctx.card_table) {
         unsigned nursery_end =
             (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
         ctx.nursery_ptr = nursery_end;
     }
-    unsigned v = apply_vector_primitive(PVECTOR, 2, args);
-    ASSERT(CELL_TYPE(v) == BT_VECTOR);
-    unsigned *data = vector_data_ptr(v);
-    ASSERT(data != NULL);
-    ASSERT(CELL_TYPE(data[0]) == BT_NUM);
-    ASSERT(CELL_TYPE(data[1]) == BT_NUM);
-    ASSERT_EQ(CELL_ID(data[0]), 11);
-    ASSERT_EQ(CELL_ID(data[1]), 22);
+
+    unsigned vec = apply_vector_primitive(PLIST2VEC, 1, args);
+    ASSERT(IS_VECTOR(vec));
+    ASSERT_EQ(vector_len(vec), 2);
+    ASSERT(IS_STRING(vector_data_ptr(vec)[0]));
+    ASSERT_STR_EQ(GET_STRING_PTR(vector_data_ptr(vec)[0]), "first");
+    ASSERT_EQ(vector_data_ptr(vec)[1], car(second));
+
+    cell_set_cdr(second, second);
+    args[0] = second;
+    ASSERT_EQ(apply_vector_primitive(PLIST2VEC, 1, args), TOK_ERROR);
+    PASS();
+}
+
+TEST(vector_append_roots_each_source_during_allocation)
+{
+    GC_GUARD;
+    unsigned first = make_vector(1, make_string_copy("left"));
+    gc_protect(&first);
+    unsigned empty = make_vector(0, 0);
+    gc_protect(&empty);
+    unsigned leading = make_vector(0, 0);
+    gc_protect(&leading);
+    unsigned last = make_vector(2, make_string_copy("right"));
+    unsigned args[] = {leading, first, empty, last, empty};
+    gc_unprotect(1); // Leading input can be collected during concatenation.
+    if (ctx.card_table) {
+        unsigned nursery_end =
+            (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+        ctx.nursery_ptr = nursery_end;
+    }
+
+    unsigned joined = apply_vector_primitive(PVECAPPEND, 5, args);
+    ASSERT(IS_VECTOR(joined));
+    ASSERT_EQ(vector_len(joined), 3);
+    unsigned *data = vector_data_ptr(joined);
+    ASSERT_EQ(data[0], vector_data_ptr(first)[0]);
+    ASSERT_EQ(data[1], vector_data_ptr(args[3])[0]);
+    ASSERT_EQ(data[2], data[1]);
+    ASSERT_STR_EQ(GET_STRING_PTR(data[0]), "left");
+    ASSERT_STR_EQ(GET_STRING_PTR(data[1]), "right");
+    PASS();
+}
+
+TEST(vector_fill_preserves_young_value_in_an_old_vector)
+{
+    GC_GUARD;
+    unsigned vec = make_vector(6, 0);
+    gc_protect(&vec);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(vec));
+
+    unsigned young = make_string_copy("young fill");
+    ASSERT(is_in_nursery(young));
+    unsigned args[] = {vec, young, MAKE_FIXNUM(1), MAKE_FIXNUM(5)};
+    ASSERT_EQ(apply_vector_primitive(PVECFILL, 4, args), 0);
+    minor_gc(0);
+
+    unsigned *data = vector_data_ptr(vec);
+    ASSERT_EQ(data[0], 0);
+    ASSERT_EQ(data[5], 0);
+    ASSERT(IS_STRING(data[1]));
+    ASSERT(is_in_old_gen(data[1]));
+    ASSERT_STR_EQ(GET_STRING_PTR(data[1]), "young fill");
+    for (unsigned i = 2; i < 5; i++)
+        ASSERT_EQ(data[i], data[1]);
+    PASS();
+}
+
+TEST(vector_copy_preserves_young_values_in_an_old_vector)
+{
+    GC_GUARD;
+    unsigned dest = make_vector(5, 0);
+    gc_protect(&dest);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(dest));
+
+    unsigned source = make_vector(4, 0);
+    gc_protect(&source);
+    unsigned left = make_string_copy("left");
+    vector_set_elem(source, 2, left);
+    unsigned right = make_string_copy("right");
+    vector_set_elem(source, 3, right);
+    ASSERT(is_in_nursery(right));
+    unsigned args[] = {dest, MAKE_FIXNUM(1), source, MAKE_FIXNUM(1),
+                       MAKE_FIXNUM(4)};
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    source = 0;
+    minor_gc(0);
+
+    unsigned *data = vector_data_ptr(dest);
+    ASSERT_EQ(data[0], 0);
+    ASSERT_EQ(data[1], 0);
+    ASSERT_EQ(data[4], 0);
+    ASSERT(IS_STRING(data[2]) && IS_STRING(data[3]));
+    ASSERT_STR_EQ(GET_STRING_PTR(data[2]), "left");
+    ASSERT_STR_EQ(GET_STRING_PTR(data[3]), "right");
+    PASS();
+}
+
+TEST(vector_copy_between_old_cards_tracks_new_nursery_references)
+{
+    GC_GUARD;
+    unsigned dest = make_vector(1, 0);
+    gc_protect(&dest);
+    minor_gc(0);
+    unsigned padding = 0;
+    gc_protect(&padding);
+    for (unsigned i = 0; i < CARD_SIZE; i++)
+        padding = alloc_cons(0, padding);
+    minor_gc(0);
+    unsigned source = make_vector(1, store(42));
+    gc_protect(&source);
+    minor_gc(0);
+
+    ASSERT(is_in_old_gen(dest) && is_in_old_gen(source));
+    ASSERT(dest / CARD_SIZE != source / CARD_SIZE);
+    ASSERT(!CARD_IS_DIRTY(ctx.card_table, source / CARD_SIZE));
+    unsigned args[] = {dest, MAKE_FIXNUM(0), source, MAKE_FIXNUM(0),
+                       MAKE_FIXNUM(1)};
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT_EQ(vector_data_ptr(dest)[0], store(42));
+    ASSERT(!CARD_IS_DIRTY(ctx.card_table, dest / CARD_SIZE));
+
+    unsigned young = make_string_copy("young source element");
+    vector_set_elem(source, 0, young);
+    ASSERT(CARD_IS_DIRTY(ctx.card_table, source / CARD_SIZE));
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT(CARD_IS_DIRTY(ctx.card_table, dest / CARD_SIZE));
+    vector_set_elem(source, 0, 0);
+    minor_gc(0);
+    unsigned copied = vector_data_ptr(dest)[0];
+    ASSERT(IS_STRING(copied) && is_in_old_gen(copied));
+    ASSERT_STR_EQ(GET_STRING_PTR(copied), "young source element");
+    PASS();
+}
+
+TEST(vector_copy_into_a_dirty_card_keeps_new_nursery_references)
+{
+    GC_GUARD;
+    unsigned dest = make_vector(3, 0);
+    gc_protect(&dest);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(dest));
+    unsigned marker = make_string_copy("dirty card");
+    vector_set_elem(dest, 0, marker);
+    ASSERT(CARD_IS_DIRTY(ctx.card_table, dest / CARD_SIZE));
+
+    unsigned source = make_vector(1, 0);
+    gc_protect(&source);
+    unsigned copied = make_string_copy("new reference");
+    vector_set_elem(source, 0, copied);
+    unsigned args[] = {dest, MAKE_FIXNUM(1), source, MAKE_FIXNUM(0),
+                       MAKE_FIXNUM(1)};
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    vector_set_elem(dest, 0, 0);
+    source = 0;
+    minor_gc(0);
+
+    unsigned result = vector_data_ptr(dest)[1];
+    ASSERT(IS_STRING(result) && is_in_old_gen(result));
+    ASSERT_STR_EQ(GET_STRING_PTR(result), "new reference");
+    PASS();
+}
+
+TEST(vector_self_copy_keeps_the_remembered_nursery_reference)
+{
+    GC_GUARD;
+    unsigned vec = make_vector(4, 0);
+    gc_protect(&vec);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(vec));
+
+    unsigned value = make_string_copy("moved reference");
+    ASSERT(is_in_nursery(value));
+    vector_set_elem(vec, 0, value);
+    unsigned args[] = {vec, MAKE_FIXNUM(1), vec, MAKE_FIXNUM(0),
+                       MAKE_FIXNUM(3)};
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    vector_set_elem(vec, 0, 0);
+    minor_gc(0);
+
+    const unsigned *data = vector_data_ptr(vec);
+    ASSERT_EQ(data[0], 0);
+    ASSERT(IS_STRING(data[1]));
+    ASSERT(is_in_old_gen(data[1]));
+    ASSERT_STR_EQ(GET_STRING_PTR(data[1]), "moved reference");
+    ASSERT_EQ(data[2], 0);
+    ASSERT_EQ(data[3], 0);
+    PASS();
+}
+
+TEST(vector_slice_keeps_source_live_and_has_independent_storage)
+{
+    GC_GUARD;
+    unsigned source = make_vector(4, 0);
+    gc_protect(&source);
+    unsigned item = make_string_copy("copied");
+    vector_set_elem(source, 2, item);
+    unsigned args[] = {source, MAKE_FIXNUM(1), MAKE_FIXNUM(3)};
+    if (ctx.card_table) {
+        unsigned nursery_end =
+            (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+        ctx.nursery_ptr = nursery_end;
+    }
+    unsigned copy = apply_vector_primitive(PVECSLICE, 3, args);
+    ASSERT(IS_VECTOR(copy));
+    ASSERT_EQ(vector_len(copy), 2);
+    ASSERT_EQ(vector_data_ptr(copy)[0], 0);
+    ASSERT_EQ(vector_data_ptr(copy)[1], vector_data_ptr(source)[2]);
+    vector_set_elem(source, 2, 0);
+    ASSERT_STR_EQ(GET_STRING_PTR(vector_data_ptr(copy)[1]), "copied");
     PASS();
 }
 
@@ -926,6 +1416,51 @@ TEST(proper_list_silent_rejects_circular_list)
     PASS();
 }
 
+TEST(pair_chain_validation_preserves_lengths_and_finds_offset_cycles)
+{
+    GC_GUARD;
+    unsigned tail = alloc_cons(0, 0);
+    gc_protect(&tail);
+    unsigned list = tail;
+    gc_protect(&list);
+    for (unsigned i = 1; i < 129; i++)
+        list = alloc_cons(0, list);
+    unsigned length;
+    ASSERT(list_length_checked(list, &length, "test"));
+    ASSERT_EQ(length, 129);
+    ASSERT(proper_list_silent(list));
+
+    cell_set_cdr(tail, MAKE_FIXNUM(7));
+    ASSERT(!proper_list_silent(list));
+    ASSERT(!pair_chain_is_circular(list));
+    // Try every cycle entry, including both sides of each checkpoint and
+    // the last pair pointing to itself.
+    unsigned entry = list;
+    for (unsigned i = 0; i < length; i++) {
+        cell_set_cdr(tail, entry);
+        ASSERT(pair_chain_is_circular(list));
+        entry = cdr(entry);
+    }
+    ASSERT(!list_length_checked(list, &length, "test"));
+    PASS();
+}
+
+TEST(last_pair_returns_the_actual_final_pair)
+{
+    GC_GUARD;
+    unsigned last = alloc_cons(MAKE_FIXNUM(3), 0);
+    gc_protect(&last);
+    unsigned list = alloc_cons(MAKE_FIXNUM(2), last);
+    gc_protect(&list);
+    list = alloc_cons(MAKE_FIXNUM(1), list);
+    ASSERT_EQ(last_pair(list), last);
+    ASSERT_EQ(last_pair(last), last);
+    cell_set_cdr(last, MAKE_FIXNUM(4));
+    ASSERT_EQ(last_pair(list), last);
+    ASSERT_EQ(last_pair(MAKE_FIXNUM(4)), TOK_ERROR);
+    PASS();
+}
+
 TEST(last_pair_rejects_circular_list)
 {
     unsigned cycle = alloc_cons(MAKE_FIXNUM(1), 0);
@@ -966,6 +1501,32 @@ TEST(list_append_builds_list)
     ASSERT_EQ(CELL_ID(car(head)), 1);
     ASSERT_EQ(CELL_ID(cadr(head)), 2);
     ASSERT_EQ(CELL_ID(caddr(head)), 3);
+    PASS();
+}
+
+TEST(list_append_copy_preserves_old_to_young_link)
+{
+    GC_GUARD;
+    unsigned head = alloc_cons(MAKE_FIXNUM(1), 0);
+    gc_protect(&head);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(head));
+
+    unsigned tail = head;
+    unsigned items[] = {MAKE_FIXNUM(2), MAKE_FIXNUM(3)};
+    unsigned prefix = make_list_from_argv(2, items);
+    ASSERT(list_append_copy(&head, &tail, prefix, "append"));
+    ASSERT(cdr(head) != prefix);
+    ASSERT(tail != cdr(prefix));
+    ASSERT(is_in_nursery(cdr(head)));
+    ASSERT_EQ(tail, cdr(cdr(head)));
+
+    minor_gc(0);
+    unsigned copy = cdr(head);
+    ASSERT(is_in_old_gen(copy));
+    ASSERT_EQ(car(copy), items[0]);
+    ASSERT_EQ(car(cdr(copy)), items[1]);
+    ASSERT_EQ(cdr(cdr(copy)), 0);
     PASS();
 }
 
@@ -1024,9 +1585,20 @@ TEST(deep_equal_numbers)
 
 TEST(deep_equal_fixnum_and_boxed_integer)
 {
+    ASSERT(deep_equal(MAKE_FIXNUM(-42), MAKE_FIXNUM(-42)));
+    ASSERT(!deep_equal(MAKE_FIXNUM(-42), MAKE_FIXNUM(42)));
     ASSERT(deep_equal(MAKE_FIXNUM(42), store(42)));
     ASSERT(deep_equal(store(-7), MAKE_FIXNUM(-7)));
     ASSERT(!deep_equal(MAKE_FIXNUM(42), store(43)));
+    GC_GUARD;
+    unsigned first = store(12345);
+    gc_protect(&first);
+    unsigned second = store(12345);
+    gc_protect(&second);
+    ASSERT(first != second);
+    ASSERT(deep_equal(first, second));
+    unsigned different = store(12346);
+    ASSERT(!deep_equal(first, different));
     PASS();
 }
 
@@ -1206,6 +1778,67 @@ TEST(vector_primitives_reject_malformed_payload)
     CELL_PTR(vector) = NULL;
     vector_unregister(vd);
     free(vd);
+    PASS();
+}
+
+TEST(read_bytevector_drains_pushback_before_file_bytes)
+{
+    FILE *file = tmpfile();
+    ASSERT(file != NULL);
+    ASSERT(fputs("abcde", file) != EOF);
+    rewind(file);
+
+    GC_GUARD;
+    unsigned port = alloc();
+    CELL_TYPE(port) = BT_INPORT;
+    CELL_PTR(port) = file_port_new(file, true, true, true);
+    gc_protect(&port);
+    ASSERT(CELL_PTR(port) != NULL);
+    ASSERT_EQ(reader_port_getc(file), 'a');
+    ASSERT_EQ(reader_port_getc(file), 'b');
+    ASSERT_EQ(reader_port_getc(file), 'c');
+    ASSERT(reader_port_ungetc(file, 'c'));
+    ASSERT(reader_port_ungetc(file, 'b'));
+    ASSERT(reader_port_ungetc(file, 'a'));
+
+    unsigned args[] = {MAKE_FIXNUM(1), port};
+    unsigned first = apply_primitive_argv(PREADBYTEVEC, 2, args);
+    ASSERT(IS_BYTEVEC(first));
+    const bytevec_data *bytes = CELL_PTR(first);
+    ASSERT_EQ(bytes->len, 1);
+    ASSERT_EQ(bytes->data[0], 'a');
+    ASSERT_EQ(reader_port_pending_bytes(file), 2);
+
+    unsigned byte = apply_primitive_argv(PREADU8FILE, 1, &port);
+    ASSERT(IS_NUM(byte));
+    ASSERT_EQ(CELL_ID(byte), 'b');
+    ASSERT_EQ(reader_port_pending_bytes(file), 1);
+
+    args[0] = MAKE_FIXNUM(3);
+    args[1] = port;
+    unsigned rest = apply_primitive_argv(PREADBYTEVEC, 2, args);
+    ASSERT(IS_BYTEVEC(rest));
+    bytes = CELL_PTR(rest);
+    ASSERT_EQ(bytes->len, 3);
+    ASSERT(memcmp(bytes->data, "cde", 3) == 0);
+    ASSERT_EQ(reader_port_pending_bytes(file), 0);
+    ASSERT_EQ(apply_primitive_argv(PREADU8FILE, 1, &port), CELL_EOF_OBJECT);
+
+    // Reader pushback is independent of the FILE stream's EOF indicator.
+    rewind(file);
+    for (int expected = 'a'; expected <= 'e'; expected++)
+        ASSERT_EQ(reader_port_getc(file), expected);
+    ASSERT_EQ(reader_port_getc(file), EOF);
+    ASSERT(reader_port_ungetc(file, 'e'));
+    ASSERT(feof(file));
+    args[1] = port;
+    rest = apply_primitive_argv(PREADBYTEVEC, 2, args);
+    ASSERT(IS_BYTEVEC(rest));
+    bytes = CELL_PTR(rest);
+    ASSERT_EQ(bytes->len, 1);
+    ASSERT_EQ(bytes->data[0], 'e');
+    args[1] = port;
+    ASSERT_EQ(apply_primitive_argv(PREADBYTEVEC, 2, args), CELL_EOF_OBJECT);
     PASS();
 }
 
@@ -1470,6 +2103,22 @@ TEST(deep_equal_lists)
     PASS();
 }
 
+TEST(deep_equal_rejects_immediate_pair_mismatches)
+{
+    GC_GUARD;
+    unsigned a = alloc_cons(MAKE_FIXNUM(1), 0);
+    gc_protect(&a);
+    unsigned b = alloc_cons(MAKE_FIXNUM(2), 0);
+    gc_protect(&b);
+    ASSERT(!deep_equal(a, b));
+    cell_set_car(b, MAKE_FIXNUM(1));
+    ASSERT(deep_equal(a, b));
+    cell_set_cdr(b, b);
+    ASSERT(!deep_equal(a, b));
+    ASSERT(!deep_equal(b, a));
+    PASS();
+}
+
 TEST(deep_equal_handles_large_lists_without_recursion)
 {
     const unsigned count = 100000;
@@ -1485,6 +2134,45 @@ TEST(deep_equal_handles_large_lists_without_recursion)
     PASS();
 }
 
+TEST(deep_equal_revisits_pairs_after_seen_table_growth)
+{
+    GC_GUARD;
+    unsigned left_tail = alloc_cons(MAKE_FIXNUM(0), 0);
+    gc_protect(&left_tail);
+    unsigned right_tail = alloc_cons(MAKE_FIXNUM(0), 0);
+    gc_protect(&right_tail);
+    unsigned left = left_tail, right = right_tail;
+    gc_protect(&left);
+    gc_protect(&right);
+    for (unsigned i = 1; i < 200; i++) {
+        left = alloc_cons(MAKE_FIXNUM(i), left);
+        right = alloc_cons(MAKE_FIXNUM(i), right);
+    }
+    cell_set_cdr(left_tail, left);
+    cell_set_cdr(right_tail, right);
+    ASSERT(deep_equal(left, right));
+    cell_set_car(right_tail, MAKE_FIXNUM(200));
+    ASSERT(!deep_equal(left, right));
+    PASS();
+}
+
+TEST(deep_equal_tracks_small_cycles_and_resets_between_calls)
+{
+    GC_GUARD;
+    unsigned left = alloc_cons(MAKE_FIXNUM(1), 0);
+    gc_protect(&left);
+    unsigned right = alloc_cons(store(1), 0);
+    gc_protect(&right);
+    cell_set_cdr(left, left);
+    cell_set_cdr(right, right);
+    ASSERT(deep_equal(left, right));
+    cell_set_car(right, MAKE_FIXNUM(2));
+    ASSERT(!deep_equal(left, right));
+    cell_set_car(right, MAKE_FIXNUM(1));
+    ASSERT(deep_equal(left, right));
+    PASS();
+}
+
 TEST(deep_equal_nested)
 {
     unsigned inner1 = alloc_cons(store(1), alloc_cons(store(2), 0));
@@ -1492,6 +2180,89 @@ TEST(deep_equal_nested)
     unsigned outer1 = alloc_cons(inner1, 0);
     unsigned outer2 = alloc_cons(inner2, 0);
     ASSERT(deep_equal(outer1, outer2));
+    PASS();
+}
+
+TEST(deep_equal_compares_wide_vectors_through_cycles)
+{
+    GC_GUARD;
+    const unsigned count = 100;
+    unsigned left = make_vector(count, 0);
+    gc_protect(&left);
+    unsigned right = make_vector(count, 0);
+    gc_protect(&right);
+    for (unsigned i = 0; i < count; i++) {
+        unsigned item = make_string_copy("item");
+        vector_set_elem(left, i, item);
+        item = make_string_copy("item");
+        vector_set_elem(right, i, item);
+    }
+    vector_set_elem(left, 0, left);
+    vector_set_elem(right, 0, right);
+    ASSERT(deep_equal(left, right));
+    vector_set_elem(right, count / 2, MAKE_FIXNUM(1));
+    ASSERT(!deep_equal(left, right));
+    PASS();
+}
+
+TEST(deep_equal_compares_vectors_with_shared_slots)
+{
+    GC_GUARD;
+    unsigned shared = alloc_cons(MAKE_FIXNUM(7), 0);
+    gc_protect(&shared);
+    cell_set_cdr(shared, shared);
+    unsigned left = make_vector(256, shared);
+    gc_protect(&left);
+    unsigned right = make_vector(256, shared);
+    gc_protect(&right);
+    ASSERT(left != right);
+    ASSERT(deep_equal(left, right));
+
+    unsigned other = alloc_cons(store(7), 0);
+    gc_protect(&other);
+    cell_set_cdr(other, other);
+    vector_set_elem(right, 255, other);
+    ASSERT(deep_equal(left, right));
+    vector_set_elem(left, 0, MAKE_FIXNUM(3));
+    vector_set_elem(right, 0, store(3));
+    ASSERT(deep_equal(left, right));
+    vector_set_elem(right, 127, MAKE_FIXNUM(9));
+    ASSERT(!deep_equal(left, right));
+    vector_set_elem(right, 127, shared);
+    ASSERT(deep_equal(left, right));
+    unsigned left_outer = make_vector(2, left);
+    gc_protect(&left_outer);
+    unsigned right_outer = make_vector(2, right);
+    gc_protect(&right_outer);
+    vector_set_elem(right, 0, MAKE_FIXNUM(3));
+    vector_set_elem(right, 255, shared);
+    ASSERT(deep_equal(left_outer, right_outer));
+    vector_set_elem(right, 255, other);
+    cell_set_car(other, MAKE_FIXNUM(8));
+    ASSERT(!deep_equal(left, right));
+    PASS();
+}
+
+TEST(deep_equal_resumes_deeply_nested_vectors)
+{
+    GC_GUARD;
+    unsigned left = make_string_copy("leaf");
+    gc_protect(&left);
+    unsigned right = make_string_copy("leaf");
+    gc_protect(&right);
+    for (unsigned i = 0; i < 128; i++) {
+        unsigned lvec = make_vector(2, left);
+        gc_protect(&lvec);
+        unsigned rvec = make_vector(2, right);
+        vector_set_elem(lvec, 1, MAKE_FIXNUM(i));
+        vector_set_elem(rvec, 1, store(i));
+        left = lvec;
+        right = rvec;
+        gc_unprotect(1);
+    }
+    ASSERT(deep_equal(left, right));
+    vector_set_elem(right, 1, MAKE_FIXNUM(999));
+    ASSERT(!deep_equal(left, right));
     PASS();
 }
 
@@ -1538,6 +2309,33 @@ TEST(code_register_is_idempotent)
     code_register(code);
     code_free(code);
     ASSERT(!code_object_is_registered(code));
+    PASS();
+}
+
+TEST(code_constant_index_tracks_moving_constants)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_add_const(code, 0), 0);
+    for (unsigned i = 0; i < 256; i++)
+        ASSERT_EQ(code_add_const(code, MAKE_FIXNUM(i)), i + 1);
+    for (unsigned i = 0; i < 256; i++)
+        ASSERT_EQ(code_add_const(code, MAKE_FIXNUM(i)), i + 1);
+
+    unsigned vec = make_vector(1, 0);
+    ASSERT(vec != TOK_ERROR);
+    unsigned index = code_add_const(code, vec);
+    minor_gc(0);
+    ASSERT(code->constants[index] != vec);
+    ASSERT_EQ(code_add_const(code, code->constants[index]), index);
+    gc(0);
+    ASSERT_EQ(code_add_const(code, code->constants[index]), index);
+    ASSERT_EQ(code_add_const(code, 0), 0);
+    ASSERT_EQ(code->const_len, 258);
+
+    code_release_const_index(code);
+    ASSERT_EQ(code_add_const(code, code->constants[index]), index);
+    code_free(code);
     PASS();
 }
 
@@ -2115,6 +2913,33 @@ TEST(vm_stack_underflow_does_not_mutate_environment)
     PASS();
 }
 
+TEST(vm_reserve_locals_clears_slots_without_overwriting_existing_values)
+{
+    const unsigned count = 3000;
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    code_emit(code, OP_RESERVE_LOCALS);
+    code_emit(code, count);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    for (unsigned i = 0; i < vm.stack_cap; i++)
+        vm.stack[i] = MAKE_FIXNUM(42);
+    vm.sp = 1;
+
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), 0);
+    ASSERT_EQ(vm.sp, count + 1);
+    ASSERT_EQ(vm.stack[0], MAKE_FIXNUM(42));
+    for (unsigned i = 1; i < vm.sp; i++)
+        ASSERT_EQ(vm.stack[i], 0);
+
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(vm_run_rejects_local_get_out_of_bounds)
 {
     code_object *code = code_new();
@@ -2678,13 +3503,41 @@ TEST(vm_lookup_cache_entry_belongs_to_one_instruction)
 
 static unsigned make_test_bytecode_closure(code_object *code, unsigned env)
 {
+    GC_GUARD;
+    gc_protect(&env);
     unsigned marker = alloc();
     CELL_TYPE(marker) = BT_CLOSURE;
     CELL_PTR(marker) = code;
     gc_protect(&marker);
     unsigned closure = alloc_cons(marker, env);
     gc_unprotect(1);
+    CELL_TYPE(closure) = BT_VMCLOSURE;
     return closure;
+}
+
+TEST(vm_call_closure_loads_arguments_beyond_the_initial_stack)
+{
+    const unsigned count = 3000;
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->arity = count;
+    code->use_locals = true;
+    code->gc_pinned = true;
+    code_emit(code, OP_LOCAL_GET);
+    code_emit(code, count - 1);
+    code_emit(code, OP_HALT);
+
+    GC_GUARD;
+    unsigned args = 0;
+    gc_protect(&args);
+    for (unsigned i = count; i > 0; i--)
+        args = alloc_cons(MAKE_FIXNUM(i), args);
+    unsigned closure = make_test_bytecode_closure(code, empty_environment());
+    unsigned result = vm_call_closure(closure, args);
+    ASSERT(IS_NUM(result));
+    ASSERT_EQ(CELL_ID(result), count);
+    code_free(code);
+    PASS();
 }
 
 TEST(vm_call_closure_rejects_invalid_bytecode)
@@ -3684,6 +4537,29 @@ TEST(clone_environment_preserves_frame_order)
     PASS();
 }
 
+TEST(lambda_params_validate_large_dotted_lists_by_symbol_identity)
+{
+    GC_GUARD;
+    unsigned rest = make_uninterned_symbol("same-formal");
+    gc_protect(&rest);
+    unsigned ordinary = atom_from_string("same-formal");
+    unsigned last = alloc_cons(ordinary, rest);
+    gc_protect(&last);
+    unsigned params = last;
+    gc_protect(&params);
+    for (unsigned i = 0; i < 64; i++) {
+        unsigned symbol = make_uninterned_symbol("same-formal");
+        params = alloc_cons(symbol, params);
+    }
+
+    unsigned nursery_before = ctx.nursery_ptr;
+    ASSERT(lambda_params_valid(params));
+    cell_set_cdr(last, car(params));
+    ASSERT(!lambda_params_valid(params));
+    ASSERT_EQ(ctx.nursery_ptr, nursery_before);
+    PASS();
+}
+
 TEST(bind_params_simple)
 {
     unsigned params =
@@ -3708,6 +4584,31 @@ TEST(bind_params_rejects_invalid_formals)
     unsigned frame = bind_params(params, args);
 
     ASSERT_EQ(frame, TOK_ERROR);
+    PASS();
+}
+
+TEST(procedure_arity_rejects_circular_closure_formals)
+{
+    GC_GUARD;
+    unsigned params = alloc_cons(atom_from_string("arity-formal"), 0);
+    gc_protect(&params);
+    unsigned closure = make_typed_cell(BT_FUNCTION, params, 0);
+    gc_protect(&closure);
+    unsigned arity = procedure_arity_value(closure);
+    ASSERT(IS_PAIR(arity));
+    ASSERT_EQ(CELL_ID(car(arity)), 1);
+    ASSERT_EQ(CELL_ID(cdr(arity)), 1);
+
+    unsigned rest = atom_from_string("arity-rest-formal");
+    cell_set_cdr(params, rest);
+    arity = procedure_arity_value(closure);
+    ASSERT(IS_PAIR(arity));
+    ASSERT_EQ(CELL_ID(car(arity)), 1);
+    ASSERT_EQ(cdr(arity), ctx.atom_false);
+
+    cell_set_cdr(params, params);
+    ASSERT_EQ(procedure_arity_value(closure), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "procedure-arity: circular formals");
     PASS();
 }
 
@@ -3979,6 +4880,21 @@ TEST(swept_small_payloads_are_reused_by_their_allocated_length)
     ASSERT_EQ(vector_len(u), 2);
     ASSERT(vector_data_ptr(u)[0] == ctx.atom_false);
     ASSERT(vector_data_ptr(u)[1] == ctx.atom_false);
+    PASS();
+}
+
+TEST(zero_filled_vector_clears_a_recycled_payload)
+{
+    unsigned original = make_vector(8, ctx.atom_true);
+    vector_data *payload = GET_VECTOR_PTR(original);
+    minor_gc(0);
+    ASSERT(!vector_is_registered(payload));
+
+    unsigned vec = make_vector(8, 0);
+    ASSERT(IS_VECTOR(vec));
+    ASSERT(GET_VECTOR_PTR(vec) == payload);
+    for (unsigned i = 0; i < vector_len(vec); i++)
+        ASSERT_EQ(vector_data_ptr(vec)[i], 0);
     PASS();
 }
 
@@ -4827,6 +5743,15 @@ int main(void)
     RUN_TEST(out_of_range_value_is_not_a_cell);
     RUN_TEST(equal_hash_table_handles_cyclic_numeric_payload);
     RUN_TEST(string_slice_set_survives_an_exhausted_nursery);
+    RUN_TEST(string_set_of_existing_scalar_keeps_buffers_registered);
+    RUN_TEST(string_port_sync_distinguishes_reused_buffer_addresses);
+    RUN_TEST(utf8_cursor_distinguishes_reused_buffer_addresses);
+    RUN_TEST(string_copy_of_existing_range_keeps_buffers_registered);
+    RUN_TEST(string_copy_ascii_overlap_keeps_source_buffer_and_updates_view);
+    RUN_TEST(string_copy_reuses_buffer_only_when_utf8_boundaries_match);
+    RUN_TEST(string_set_same_width_keeps_source_buffer_and_refreshes_views);
+    RUN_TEST(string_fill_ascii_range_keeps_source_buffer_and_refreshes_views);
+    RUN_TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths);
     RUN_TEST(hash_table_enumeration_survives_gc_rehash);
     RUN_TEST(error_rejects_malformed_string_message);
     RUN_TEST(string_port_rejects_malformed_source_string);
@@ -4850,6 +5775,14 @@ int main(void)
     RUN_TEST(make_vector_with_fill);
     RUN_TEST(vector_data_access);
     RUN_TEST(vector_primitive_roots_arguments_across_gc);
+    RUN_TEST(list_to_vector_roots_source_during_allocation);
+    RUN_TEST(vector_append_roots_each_source_during_allocation);
+    RUN_TEST(vector_fill_preserves_young_value_in_an_old_vector);
+    RUN_TEST(vector_copy_preserves_young_values_in_an_old_vector);
+    RUN_TEST(vector_copy_between_old_cards_tracks_new_nursery_references);
+    RUN_TEST(vector_copy_into_a_dirty_card_keeps_new_nursery_references);
+    RUN_TEST(vector_self_copy_keeps_the_remembered_nursery_reference);
+    RUN_TEST(vector_slice_keeps_source_live_and_has_independent_storage);
     RUN_TEST(writer_handles_direct_fixnum);
     RUN_TEST(writer_handles_out_of_range_value);
     RUN_TEST(writer_handles_vector_containing_direct_fixnum);
@@ -4872,10 +5805,13 @@ int main(void)
     RUN_TEST(list_length_empty);
     RUN_TEST(list_length_non_pair_is_zero);
     RUN_TEST(proper_list_silent_rejects_circular_list);
+    RUN_TEST(pair_chain_validation_preserves_lengths_and_finds_offset_cycles);
     RUN_TEST(last_pair_rejects_circular_list);
+    RUN_TEST(last_pair_returns_the_actual_final_pair);
     RUN_TEST(metadata_list_helpers_reject_circular_lists);
     RUN_TEST(list_length_three);
     RUN_TEST(list_append_builds_list);
+    RUN_TEST(list_append_copy_preserves_old_to_young_link);
     RUN_TEST(numeric_comparison_roots_middle_argument_across_gc);
     RUN_TEST(append_primitive_roots_arguments_across_gc);
 
@@ -4892,6 +5828,7 @@ int main(void)
     RUN_TEST(string_primitives_reject_malformed_payload);
     RUN_TEST(vector_primitives_reject_malformed_payload);
     RUN_TEST(port_primitives_reject_malformed_file_payload);
+    RUN_TEST(read_bytevector_drains_pushback_before_file_bytes);
     RUN_TEST(port_primitives_reject_malformed_string_payload);
     RUN_TEST(hash_table_primitives_reject_malformed_payload);
     RUN_TEST(numtower_primitives_handle_direct_fixnums);
@@ -4903,14 +5840,21 @@ int main(void)
     RUN_TEST(procedure_predicate_rejects_malformed_vm_continuation);
     RUN_TEST(deep_equal_atoms);
     RUN_TEST(deep_equal_lists);
+    RUN_TEST(deep_equal_rejects_immediate_pair_mismatches);
     RUN_TEST(deep_equal_handles_large_lists_without_recursion);
+    RUN_TEST(deep_equal_revisits_pairs_after_seen_table_growth);
+    RUN_TEST(deep_equal_tracks_small_cycles_and_resets_between_calls);
     RUN_TEST(deep_equal_nested);
+    RUN_TEST(deep_equal_compares_wide_vectors_through_cycles);
+    RUN_TEST(deep_equal_compares_vectors_with_shared_slots);
+    RUN_TEST(deep_equal_resumes_deeply_nested_vectors);
 
     // Continuations
     RUN_TEST(make_cont_test);
     RUN_TEST(make_halt_cont_test);
     RUN_TEST(code_free_unregisters_tree);
     RUN_TEST(code_register_is_idempotent);
+    RUN_TEST(code_constant_index_tracks_moving_constants);
     RUN_TEST(gc_collect_code_handles_cyclic_children);
     RUN_TEST(minor_gc_code_update_ignores_inconsistent_storage_metadata);
     RUN_TEST(code_free_handles_cyclic_and_duplicate_children);
@@ -4939,6 +5883,7 @@ int main(void)
     RUN_TEST(vm_run_rejects_invalid_closure_child_index);
     RUN_TEST(vm_run_rejects_primitive_stack_underflow);
     RUN_TEST(vm_stack_underflow_does_not_mutate_environment);
+    RUN_TEST(vm_reserve_locals_clears_slots_without_overwriting_existing_values);
     RUN_TEST(vm_run_rejects_local_get_out_of_bounds);
     RUN_TEST(vm_run_rejects_local_get_fast_out_of_bounds);
     RUN_TEST(vm_run_rejects_local_set_out_of_bounds);
@@ -4958,6 +5903,7 @@ int main(void)
     RUN_TEST(vm_lookup_cache_follows_binding_references);
     RUN_TEST(vm_lookup_cache_entry_belongs_to_one_instruction);
     RUN_TEST(vm_call_closure_rejects_invalid_bytecode);
+    RUN_TEST(vm_call_closure_loads_arguments_beyond_the_initial_stack);
     RUN_TEST(vm_call_closure_rejects_invalid_parameter_metadata);
     RUN_TEST(vm_continuation_rejects_oversized_stack);
     RUN_TEST(vm_continuation_rejects_invalid_base_pointer);
@@ -5014,8 +5960,10 @@ int main(void)
     RUN_TEST(environment_validates_source_before_r7rs_name_filtering);
     RUN_TEST(environment_imports_visible_shadowing_binding);
     RUN_TEST(clone_environment_preserves_frame_order);
+    RUN_TEST(lambda_params_validate_large_dotted_lists_by_symbol_identity);
     RUN_TEST(bind_params_simple);
     RUN_TEST(bind_params_rejects_invalid_formals);
+    RUN_TEST(procedure_arity_rejects_circular_closure_formals);
     RUN_TEST(bind_params_rejects_circular_formals);
     RUN_TEST(bind_params_rejects_duplicate_formals);
     RUN_TEST(bind_params_rest_only_collects_all_args);
@@ -5034,6 +5982,7 @@ int main(void)
     RUN_TEST(gc_preserves_list);
     RUN_TEST(gc_preserves_vector);
     RUN_TEST(swept_small_payloads_are_reused_by_their_allocated_length);
+    RUN_TEST(zero_filled_vector_clears_a_recycled_payload);
     RUN_TEST(gc_preserves_direct_vector_root);
     RUN_TEST(gc_ignores_malformed_hash_table_payload);
     RUN_TEST(gc_ignores_malformed_vector_payload);

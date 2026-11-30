@@ -4,6 +4,7 @@
  */
 
 #include "prim_internal.h"
+#include "utf8.h"
 #include <float.h>
 
 static bool is_exact_real_number(unsigned x)
@@ -232,6 +233,40 @@ unsigned char_compare(unsigned argc, unsigned *argv, cmp_op op,
     return ctx.atom_true;
 }
 
+static unsigned char fold_ascii_byte(unsigned char byte)
+{
+    return byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte;
+}
+
+static int compare_folded_bytes(const char *a, bool fold_a, const char *b,
+                                bool fold_b)
+{
+    if (!fold_a && !fold_b)
+        return strcmp(a, b);
+    for (;; a++, b++) {
+        unsigned char left = fold_a ? fold_ascii_byte(*a) : (unsigned char)*a;
+        unsigned char right = fold_b ? fold_ascii_byte(*b) : (unsigned char)*b;
+        if (left != right || !left)
+            return (int)left - (int)right;
+    }
+}
+
+static const char *comparison_operand(unsigned *cell, bool insensitive,
+                                      bool *fold_ascii)
+{
+    const char *s = require_string_ptr(
+        *cell, insensitive ? "string-foldcase" : "string comparison");
+    *fold_ascii = false;
+    if (!s || !insensitive)
+        return s;
+    if (scheme_utf8_is_ascii(s)) {
+        *fold_ascii = true;
+        return s;
+    }
+    *cell = string_foldcase_non_ascii(s);
+    return *cell == TOK_ERROR ? NULL : GET_STRING_PTR(*cell);
+}
+
 unsigned string_compare(unsigned argc, unsigned *argv, cmp_op op,
                         bool case_insensitive)
 {
@@ -242,33 +277,33 @@ unsigned string_compare(unsigned argc, unsigned *argv, cmp_op op,
     }
     GC_GUARD;
     unsigned prev_cell = argv[0];
-    gc_protect(&prev_cell);
-    if (case_insensitive) {
-        prev_cell = prim_string_normalize(PSTRFOLD, 1, &prev_cell);
-        if (prev_cell == TOK_ERROR)
-            return TOK_ERROR;
-    }
-    char *prev = require_string_ptr(prev_cell, "string comparison");
+    if (case_insensitive)
+        gc_protect(&prev_cell);
+    bool fold_prev;
+    const char *prev = comparison_operand(&prev_cell, case_insensitive,
+                                          &fold_prev);
     if (!prev)
         return TOK_ERROR;
 
     for (unsigned i = 1; i < argc; i++) {
-        unsigned curr_cell = argv[i];
-        gc_protect(&curr_cell);
-        if (case_insensitive) {
-            curr_cell = prim_string_normalize(PSTRFOLD, 1, &curr_cell);
-            if (curr_cell == TOK_ERROR)
-                return TOK_ERROR;
+        // The previous operand has already been validated and folded.
+        if (argv[i] == argv[i - 1]) {
+            if (!APPLY_CMP_OP(op, 0, 0))
+                return ctx.atom_false;
+            continue;
         }
-        char *curr = require_string_ptr(curr_cell, "string comparison");
+        unsigned curr_cell = argv[i];
+        bool fold_curr;
+        const char *curr = comparison_operand(&curr_cell, case_insensitive,
+                                              &fold_curr);
         if (!curr)
             return TOK_ERROR;
-        int cmp = strcmp(prev, curr);
+        int cmp = compare_folded_bytes(prev, fold_prev, curr, fold_curr);
         if (!APPLY_CMP_OP(op, cmp, 0))
             return ctx.atom_false;
         prev_cell = curr_cell;
         prev = curr;
-        gc_unprotect(1);
+        fold_prev = fold_curr;
     }
     return ctx.atom_true;
 }

@@ -47,16 +47,6 @@ static void protect_and_box2(unsigned *a, unsigned *b)
     *b = ensure_boxed(*b);
 }
 
-static void protect_and_box3(unsigned *a, unsigned *b, unsigned *c)
-{
-    gc_protect(a);
-    gc_protect(b);
-    gc_protect(c);
-    *a = ensure_boxed(*a);
-    *b = ensure_boxed(*b);
-    *c = ensure_boxed(*c);
-}
-
 // Error handling macro - reduces boilerplate in dispatch loop
 #define VM_ERROR(vm, msg)                                                      \
     do {                                                                       \
@@ -710,6 +700,7 @@ static vm_state *active_vm = NULL;
 // Unlike vm_run(), this does not reset code/ip/env/stack/frame state, so it
 // can resume a continuation after restore_continuation().
 static unsigned vm_dispatch(vm_state *vm);
+static bool vm_push_arg_list(vm_state *vm, unsigned args, unsigned count);
 
 vm_state *get_active_vm(void)
 {
@@ -768,6 +759,24 @@ static bool vm_resize_stack(vm_state *vm, unsigned new_cap,
     }
     vm->stack = new_stack;
     vm->stack_cap = new_cap;
+    return true;
+}
+
+static bool vm_reserve_stack(vm_state *vm, unsigned count)
+{
+    if (count > MAX_STACK_SIZE - vm->sp) {
+        VM_ERROR(vm, "stack overflow");
+        return false;
+    }
+    unsigned needed = vm->sp + count;
+    if (needed > vm->stack_cap) {
+        unsigned capacity = vm->stack_cap;
+        while (capacity < needed)
+            capacity = capacity > MAX_STACK_SIZE / 2 ? MAX_STACK_SIZE
+                                                     : capacity * 2;
+        if (!vm_resize_stack(vm, capacity, "stack reallocation failed"))
+            return false;
+    }
     return true;
 }
 
@@ -866,8 +875,11 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
     unsigned run_env = closure_env;
 
     if (code->use_locals && !code->has_rest) {
-        for (unsigned a = args; a; a = cdr(a))
-            vm_push(&vm, car(a));
+        if (!vm_push_arg_list(&vm, args, argc)) {
+            show_error("VM error: %s", vm.error_msg);
+            vm_free(&vm);
+            return TOK_ERROR;
+        }
     } else {
         // Bind parameters to arguments
         if (code->params >= code->const_len) {
@@ -1747,16 +1759,13 @@ static void vm_handle_eval(vm_state *vm, unsigned argc, unsigned *argv)
     vm->env = eval_env;
 }
 
-static bool vm_push_arg(vm_state *vm, unsigned val, unsigned *argc)
+// Reserve space for an already validated argument list in one resize.
+static bool vm_push_arg_list(vm_state *vm, unsigned args, unsigned count)
 {
-    if (*argc == UINT_MAX) {
-        VM_ERROR(vm, "argument count overflow");
+    if (!vm_reserve_stack(vm, count))
         return false;
-    }
-    vm_push(vm, val);
-    if (vm->error)
-        return false;
-    (*argc)++;
+    for (; args; args = cdr(args))
+        vm->stack[vm->sp++] = car(args);
     return true;
 }
 
@@ -1766,20 +1775,12 @@ static bool vm_push_arg(vm_state *vm, unsigned val, unsigned *argc)
 static bool vm_push_multiple_values(vm_state *vm, unsigned values,
                                     unsigned *argc)
 {
-    if (!list_length_checked(values, NULL, "call-with-values")) {
+    if (!list_length_checked(values, argc, "call-with-values")) {
         VM_ERROR(vm, "call-with-values: invalid multiple values");
         return false;
     }
-    for (; values; values = cdr(values)) {
-        if (!vm_push_arg(vm, car(values), argc))
-            return false;
-    }
-    return true;
+    return vm_push_arg_list(vm, values, *argc);
 }
-
-// Maximum middle arguments for apply (proc arg1 ... argN list)
-// Most apply calls have few middle args; use heap allocation for more
-#define MAX_APPLY_MIDDLE_ARGS 64
 
 // Handle (apply proc arg1 ... args-list) - consolidated helper
 // Returns true if apply was handled, false on error
@@ -1799,61 +1800,23 @@ static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
         return false;
     }
 
-    // Copy middle args before popping (they'll be overwritten)
-    unsigned middle_count = (argc > 2) ? argc - 2 : 0;
+    unsigned middle_count = argc - 2;
     if (middle_count > UINT_MAX - last_count) {
         VM_ERROR(vm, "apply: argument count overflow");
         return false;
     }
 
-    // Use stack allocation for small counts, heap for large
-    unsigned middle_args_stack[MAX_APPLY_MIDDLE_ARGS];
-    unsigned *middle_args = middle_args_stack;
-    unsigned *middle_args_heap = NULL;
-
-    if (middle_count > MAX_APPLY_MIDDLE_ARGS) {
-        middle_args_heap = checked_malloc_array(middle_count, sizeof(unsigned));
-        if (!middle_args_heap) {
-            VM_ERROR(vm, "apply: out of memory for middle arguments");
-            return false;
-        }
-        middle_args = middle_args_heap;
-    }
-
-    for (unsigned i = 0; i < middle_count; i++) {
-        middle_args[i] = argv[i + 1];
-    }
-
-    // Pop args from stack
-    vm->sp -= argc;
-
-    // Protect values across allocations
+    // Remove the procedure and final list in place. The middle arguments
+    // are already boxed, and remain rooted on the stack if it grows.
     GC_GUARD;
     gc_protect(&proc);
     gc_protect(&last_list);
+    memmove(argv, argv + 1, middle_count * sizeof(*argv));
+    vm->sp -= 2;
+    if (!vm_push_arg_list(vm, last_list, last_count))
+        return false;
 
-    // Push middle args then append last list
-    unsigned apply_argc = 0;
-    for (unsigned i = 0; i < middle_count; i++) {
-        if (!vm_push_arg(vm, middle_args[i], &apply_argc)) {
-            free(middle_args_heap);
-            return false;
-        }
-    }
-
-    // Free heap allocation if used
-    if (middle_args_heap) {
-        free(middle_args_heap);
-    }
-
-    // Append the last list's elements
-    FORLIST(a, last_list)
-    {
-        if (!vm_push_arg(vm, car(a), &apply_argc))
-            return false;
-    }
-
-    vm_apply(vm, proc, apply_argc, tail);
+    vm_apply(vm, proc, middle_count + last_count, tail);
     return true;
 }
 
@@ -2056,8 +2019,16 @@ static void vm_handle_call_with_values(vm_state *vm, unsigned argc,
     vm_apply(vm, producer, 0, false);
 }
 
-// Primitives that need the VM itself rather than apply_primitive_argv: they
-// call back into Scheme, capture or replace control state, or run code.
+static void vm_build_stack_list(vm_state *vm, unsigned argc)
+{
+    // Leave the boxed operands on the GC-traced stack during allocation.
+    unsigned base = vm->sp - argc;
+    unsigned list = make_list_from_argv(argc, &vm->stack[base]);
+    vm->sp = base;
+    vm_push(vm, list);
+}
+
+// Primitives handled directly by the VM for control flow or stack access.
 // Shared by OP_PRIM (direct calls by name) and vm_apply (first-class uses
 // such as (map call-with-values ...) or (apply apply ...)), so the two
 // paths cannot disagree. Arguments are boxed and on top of the stack.
@@ -2067,6 +2038,21 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
                                        bool tail)
 {
     switch (prim_id) {
+    case PLIST:
+        vm_build_stack_list(vm, argc);
+        return true;
+    case PVECTOR:
+    case PVECAPPEND: {
+        unsigned result = prim_id == PVECTOR
+                              ? make_vector_from_rooted_argv(argc, argv)
+                              : make_vector_from_rooted_vectors(argc, argv);
+        vm->sp -= argc;
+        if (result == TOK_ERROR)
+            vm_signal_error(vm, ctx.last_error);
+        else
+            vm_push(vm, result);
+        return true;
+    }
     case PCALLCC: {
         // call/cc: pass continuation to procedure
         if (argc != 1) {
@@ -2211,37 +2197,21 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             gc_protect(&closure_env);
             unsigned params = code->constants[code->params];
             gc_protect(&params);
-            unsigned new_env;
-
-            if (!code->has_rest) {
-                unsigned vals = 0;
-                gc_protect(&vals);
-                for (unsigned i = argc; i > 0; i--) {
-                    vals = alloc_cons(vm->stack[vm->sp - argc + i - 1], vals);
-                }
-                vm->sp -= argc;
-                unsigned frame = alloc_cons(params, vals);
-                gc_protect(&frame);
-                new_env = alloc_cons(frame, closure_env);
-                gc_unprotect(4);
-            } else {
-                unsigned args = 0;
-                gc_protect(&args);
-                for (unsigned i = argc; i > 0; i--) {
-                    args = alloc_cons(vm->stack[vm->sp - argc + i - 1], args);
-                }
-                vm->sp -= argc;
-                unsigned frame = bind_params(params, args);
-                if (frame == TOK_ERROR) {
-                    gc_unprotect(3); // args, params, closure_env
-                    VM_ERROR(vm, ctx.last_error[0] ? ctx.last_error
-                                                   : "wrong number of arguments");
-                    return;
-                }
-                gc_protect(&frame);
-                new_env = alloc_cons(frame, closure_env);
-                gc_unprotect(4);
+            // The active VM keeps the arguments rooted until the list is built.
+            unsigned args = make_list_from_argv(argc, &vm->stack[vm->sp - argc]);
+            vm->sp -= argc;
+            gc_protect(&args);
+            unsigned frame = code->has_rest ? bind_params(params, args)
+                                            : alloc_cons(params, args);
+            if (frame == TOK_ERROR) {
+                gc_unprotect(3); // args, params, closure_env
+                VM_ERROR(vm, ctx.last_error[0] ? ctx.last_error
+                                               : "wrong number of arguments");
+                return;
             }
+            gc_protect(&frame);
+            unsigned new_env = alloc_cons(frame, closure_env);
+            gc_unprotect(4);
 
             if (tail && vm->fp > 0) {
                 // If caller used locals, those are still on the stack
@@ -2272,14 +2242,9 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         gc_protect(&body);
         gc_protect(&def_env);
 
-        // Build argument list in correct order by iterating in reverse
-        unsigned args = 0;
-        gc_protect(&args);
-        for (unsigned i = argc; i > 0; i--) {
-            args = alloc_cons(vm->stack[vm->sp - argc + i - 1], args);
-        }
-
+        unsigned args = make_list_from_argv(argc, &vm->stack[vm->sp - argc]);
         vm->sp -= argc;
+        gc_protect(&args);
 
         // Bind parameters
         unsigned frame = bind_params(params, args);
@@ -2581,8 +2546,10 @@ static unsigned vm_dispatch(vm_state *vm)
             // call (RECURSE) cuts the stack back to the parameters and jumps
             // here, so each iteration starts with cleared slots.
             unsigned n = vm->code->code[vm->ip++];
-            for (unsigned i = 0; i < n && !vm->error; i++)
-                vm_push(vm, 0);
+            if (!vm_reserve_stack(vm, n))
+                break;
+            memset(vm->stack + vm->sp, 0, n * sizeof(*vm->stack));
+            vm->sp += n;
             break;
         }
 
@@ -3540,41 +3507,15 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
-        case OP_LIST1: {
-            GC_GUARD;
-            unsigned a = vm_pop(vm);
-            a = ensure_boxed(a);
-            gc_protect(&a);
-            unsigned result = alloc_cons(a, 0);
-            vm_push(vm, result);
-            break;
-        }
-
-        case OP_LIST2: {
-            GC_GUARD;
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
-            protect_and_box2(&a, &b);
-            // Build bottom-up to avoid unspecified evaluation order
-            unsigned tail = alloc_cons(b, 0);
-            gc_protect(&tail);
-            unsigned result = alloc_cons(a, tail);
-            vm_push(vm, result);
-            break;
-        }
-
-        case OP_LIST3: {
-            GC_GUARD;
-            unsigned c = vm_pop(vm);
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
-            protect_and_box3(&a, &b, &c);
-            unsigned t2 = alloc_cons(c, 0);
-            gc_protect(&t2);
-            unsigned t1 = alloc_cons(b, t2);
-            gc_protect(&t1);
-            unsigned result = alloc_cons(a, t1);
-            vm_push(vm, result);
+        case OP_LIST1:
+        case OP_LIST2:
+        case OP_LIST3:
+        case OP_LISTN: {
+            unsigned count = op == OP_LISTN ? vm->code->code[vm->ip++]
+                                            : op - OP_LIST1 + 1;
+            if (!vm_box_stack_args(vm, count))
+                break;
+            vm_build_stack_list(vm, count);
             break;
         }
 
@@ -3674,24 +3615,7 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_LISTP: {
             unsigned val = vm_pop(vm);
-            if (IS_FIXNUM(val)) {
-                vm_push(vm, ctx.atom_false);
-                break;
-            }
-            unsigned slow = val;
-            unsigned fast = val;
-            bool is_list = false;
-            while (!IS_FIXNUM(fast) && IS_PAIR(fast)) {
-                fast = cdr(fast);
-                if (IS_FIXNUM(fast) || !IS_PAIR(fast))
-                    break;
-                fast = cdr(fast);
-                slow = cdr(slow);
-                if (slow == fast)
-                    break;
-            }
-            is_list = fast == 0;
-            vm_push(vm, is_list ? ctx.atom_true : ctx.atom_false);
+            vm_push(vm, proper_list_silent(val) ? ctx.atom_true : ctx.atom_false);
             break;
         }
 

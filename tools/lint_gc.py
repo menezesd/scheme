@@ -1329,7 +1329,7 @@ def harmless_rhs(rhs, base_name):
     return False
 
 
-FRESH_ALLOCATORS = {"make_vector", "make_record", "make_record_type",
+FRESH_ALLOCATORS = {"alloc_vector", "make_vector", "make_record", "make_record_type",
                     "make_vector_like"}
 
 

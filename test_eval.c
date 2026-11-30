@@ -649,6 +649,69 @@ TEST(eval_lambda_rejects_wrong_arity)
     PASS();
 }
 
+TEST(eval_arity_error_uses_relocated_closure)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned fn = eval_string("(lambda (first second) first)", env);
+    ASSERT(IS_FUNCTION(fn));
+    gc_protect(&fn);
+    unsigned args = alloc_cons(store(1), 0);
+    gc_protect(&args);
+    unsigned original_fn = fn;
+    char expected[128];
+    snprintf(expected, sizeof(expected),
+             "#[compound-procedure %u]: expected 2 arguments, got 1",
+             object_hash_number(fn));
+
+    const char *previous_stress = getenv("VESPER_GC_STRESS_MAJOR");
+    char *saved_stress = previous_stress ? strdup(previous_stress) : NULL;
+    ASSERT(!previous_stress || saved_stress);
+    ASSERT_EQ(setenv("VESPER_GC_STRESS_MAJOR", "1", 1), 0);
+    init_gc_stress();
+    set_alloc_gc_root(&env);
+    apply_function(fn, args, env, 0);
+    set_alloc_gc_root(NULL);
+    int restored = saved_stress ? setenv("VESPER_GC_STRESS_MAJOR", saved_stress, 1)
+                                : unsetenv("VESPER_GC_STRESS_MAJOR");
+    free(saved_stress);
+    init_gc_stress();
+
+    ASSERT_EQ(restored, 0);
+    ASSERT(fn != original_fn);
+    ASSERT_STR_EQ(ctx.last_error, expected);
+    discard_error_diagnostic();
+    PASS();
+}
+
+TEST(eval_wrong_arity_reports_the_full_formal_count)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned params = 0;
+    gc_protect(&params);
+    for (unsigned i = 0; i < 100001; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "large-formal-%u", i);
+        unsigned param = atom_from_string(name);
+        params = alloc_cons(param, params);
+    }
+    unsigned body_env = alloc_cons(0, env);
+    unsigned fn = make_typed_cell(BT_FUNCTION, params, body_env);
+    gc_protect(&fn);
+
+    char expected[128];
+    snprintf(expected, sizeof(expected),
+             "#[compound-procedure %u]: expected 100001 arguments, got 0",
+             object_hash_number(fn));
+    apply_function(fn, 0, env, 0);
+    ASSERT_STR_EQ(ctx.last_error, expected);
+    discard_error_diagnostic();
+    PASS();
+}
+
 TEST(eval_rejects_malformed_lambda)
 {
     unsigned env = default_environment();
@@ -2301,6 +2364,22 @@ TEST(eval_special_form_keywords_respect_lexical_bindings)
         "    (1 2) (1 2) (1 2) (1 2) (1 2) (1 2) (1 2)))",
         env);
     ASSERT(result == ctx.atom_true);
+    PASS();
+}
+
+TEST(eval_vector_quasiquote_splice_preserves_suffix_order)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    ASSERT_EQ(eval_string(
+                  "(equal? (let ((n 0))"
+                  "  `#(,(begin (set! n (+ n 1)) n)"
+                  "     ,@(list (begin (set! n (+ n 1)) n))"
+                  "     ,(begin (set! n (+ n 1)) n)"
+                  "     #(,(begin (set! n (+ n 1)) n))))"
+                  " '#(1 2 3 #(4)))", env),
+              ctx.atom_true);
     PASS();
 }
 
@@ -4051,6 +4130,19 @@ TEST(compiled_modulo_int64_min_by_negative_one)
     PASS();
 }
 
+TEST(compiled_call_preserves_interpreted_closure_argument_order)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    ASSERT(eval_string("(define (interpreted-arguments first . rest)"
+                       "  (cons first rest))", env) != TOK_ERROR);
+    ASSERT_EQ(compiled_eval_string(
+                  "(equal? (interpreted-arguments 1 2 3) '(1 2 3))", env),
+              ctx.atom_true);
+    PASS();
+}
+
 TEST(eval_compiled_parity_bignum_promotion)
 {
     ASSERT(eval_compiled_equal(
@@ -4587,6 +4679,33 @@ TEST(compiled_rejects_improper_application)
     PASS();
 }
 
+TEST(compiled_call_uses_validated_argument_count)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned result = compiled_eval_string(
+        "(equal? "
+        "  (list (+ 1 2 3)"
+        "        ((lambda (x . rest) (cons x rest)) 4 5 6)"
+        "        ((if #t list vector) 7 8)"
+        "        (let ((f (lambda (x y z) (list z y x)))) (f 9 10 11))"
+        "        (let loop () 12)"
+        "        (let + ((n (+ 1 2))) (if (= n 0) n (+ (- n 1))))"
+        "        (let loop ((n 3) (acc '()))"
+        "          (if (= n 0) acc (loop (- n 1) (cons n acc)))))"
+        "  '(6 (4 5 6) (7 8) (11 10 9) 12 0 (1 2 3)))",
+        env);
+    ASSERT_EQ(result, ctx.atom_true);
+    result = compiled_eval_string(
+        "(let ((n 0))"
+        "  (let ((f (lambda (a b) (+ a b))))"
+        "    (f (begin (set! n 1) n) (begin (set! n (+ n 2)) n))))",
+        env);
+    ASSERT(is_int(result, 4));
+    PASS();
+}
+
 TEST(compiled_special_form_keywords_respect_lexical_bindings)
 {
     unsigned env = default_environment();
@@ -4908,6 +5027,88 @@ TEST(compiled_quasiquote_unquotes_vector_element)
     gc_protect(&env);
     unsigned result = compiled_eval_string("(vector-ref `#(a ,(+ 1 2)) 1)", env);
     ASSERT(is_int(result, 3));
+    result = compiled_eval_string(
+        "(equal? (let ((source (list 'left 'right))) "
+        "          `#(start ,@source ,(begin (set-car! source 'changed) "
+        "                                   (car source)) ,@'() end)) "
+        "        '#(start left right changed end))",
+        env);
+    ASSERT_EQ(result, ctx.atom_true);
+    PASS();
+}
+
+TEST(compiled_vector_quasiquote_preserves_nested_segment_order)
+{
+    ASSERT(eval_compiled_equal(
+        "(let ((n 0))"
+        "  (let ((result"
+        "    `#(,@(list (begin (set! n (+ n 1)) n))"
+        "        #() #(middle ,(begin (set! n (+ n 1)) n))"
+        "        ,@'() end ,@(list (begin (set! n (+ n 1)) n)))))"
+        "    (list result n)))"));
+    PASS();
+}
+
+TEST(compiled_vector_quasiquote_returns_a_fresh_single_splice)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned result = compiled_eval_string(
+        "(let* ((source (list 'a 'b))"
+        "       (build (lambda () `#(,@source)))"
+        "       (first (build)) (second (build)))"
+        "  (vector-set! first 0 'changed)"
+        "  (and (equal? first '#(changed b))"
+        "       (equal? second '#(a b)) (equal? source '(a b))"
+        "       (equal? `#(,@'()) '#())))",
+        env);
+    ASSERT_EQ(result, ctx.atom_true);
+    PASS();
+}
+
+TEST(compiled_vector_quasiquote_validates_splice_before_later_elements)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    ASSERT(compiled_eval_string("(define later-splice-element-ran? #f)", env) !=
+           TOK_ERROR);
+    ASSERT_EQ(compiled_eval_string(
+                  "`#(,@(cons 1 2) ,(set! later-splice-element-ran? #t))", env),
+              TOK_ERROR);
+    ASSERT(strstr(ctx.last_error, "append: improper list") != NULL);
+    ASSERT_EQ(compiled_eval_string("later-splice-element-ran?", env),
+              ctx.atom_false);
+    PASS();
+}
+
+TEST(compiled_constant_nested_quasiquote_keeps_inactive_splices)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned result = compiled_eval_string(
+        "(equal? ``#(before ,@(missing-procedure) after) "
+        "        '(quasiquote #(before (unquote-splicing (missing-procedure)) "
+        "                             after)))",
+        env);
+    ASSERT_EQ(result, ctx.atom_true);
+    PASS();
+}
+
+TEST(compiled_nested_quasiquote_rebuilds_each_keyword_with_list2)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned expr = read_expr_from_string("``#(,,(+ 1 2) ,@,(list 4))");
+    ASSERT(expr != TOK_ERROR);
+    gc_protect(&expr);
+    code_object *code = compile_toplevel(expr, env);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_LIST2), 3);
+    ASSERT(!code_contains_opcode(code, OP_SWAP));
     PASS();
 }
 
@@ -4953,6 +5154,40 @@ TEST(compiled_quasiquote_splicing_preserves_dotted_tail)
     unsigned result = compiled_eval_string(
         "(equal? `(a ,@(list 1 2) . tail) '(a 1 2 . tail))", env);
     ASSERT(result == ctx.atom_true);
+    PASS();
+}
+
+TEST(compiled_quasiquote_assembles_splices_with_a_plain_dotted_suffix)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned result = compiled_eval_string(
+        "(let ((n 0) (tail (list 'tail))) "
+        "  (let ((value `(start ,@(list 'a 'b) ,@'() "
+        "                       ,(begin (set! n (+ n 1)) n) end . ,tail))) "
+        "    (and (equal? value '(start a b 1 end tail)) "
+        "         (eq? (list-tail value 5) tail) (= n 1))))",
+        env);
+    ASSERT_EQ(result, ctx.atom_true);
+    PASS();
+}
+
+TEST(compiled_quasiquote_builds_a_proper_suffix_with_list3)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned expr = read_expr_from_string("`(,@'(prefix) ,(+ 1 2) a b)");
+    ASSERT(expr != TOK_ERROR);
+    gc_protect(&expr);
+    code_object *code = compile_toplevel(expr, env);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_LIST3), 1);
+    ASSERT(!code_contains_opcode(code, OP_CONS));
+    unsigned result = compiled_eval_string(
+        "(equal? `(,@'(prefix) ,(+ 1 2) a b) '(prefix 3 a b))", env);
+    ASSERT_EQ(result, ctx.atom_true);
     PASS();
 }
 
@@ -5052,6 +5287,8 @@ TEST(compiled_quasiquote_rejects_malformed_subforms)
     ASSERT(compiled_eval_string("`(quasiquote a b)", env) == TOK_ERROR);
     ASSERT(compiled_eval_string("`(a . #((unquote)))", env) == TOK_ERROR);
     ASSERT(compiled_eval_string("`(a . #((unquote 1 2)))", env) == TOK_ERROR);
+    ASSERT(compiled_eval_string("`#(#(,(+ 1 2)) #(#((unquote))))", env) ==
+           TOK_ERROR);
     ASSERT(compiled_eval_string(
                "(let-syntax ((m (syntax-rules () "
                "                 ((m) `(unquote 1 2))))) "
@@ -7154,6 +7391,26 @@ TEST(compiled_recursive_calls_respect_rebinding)
     PASS();
 }
 
+TEST(compiled_long_list_uses_listn_with_a_primitive_guard)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    code_object *code = trmc_compile("(list 1 2 3 4 5)", env);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_LISTN), 1);
+    ASSERT_EQ(code_count_opcode(code, OP_GUARD_PRIMITIVE), 1);
+    ASSERT_EQ(compiled_eval_string(
+                  "(equal? (list 1 2 3 4 5) '(1 2 3 4 5))", env),
+              ctx.atom_true);
+    ASSERT_EQ(compiled_eval_string(
+                  "(equal? (list 1 2 3 4"
+                  "  (begin (set! list (lambda args (reverse args))) 5))"
+                  " '(5 4 3 2 1))", env),
+              ctx.atom_true);
+    PASS();
+}
+
 TEST(compiled_primitive_calls_respect_rebinding)
 {
     const char *cases[] = {
@@ -7364,6 +7621,26 @@ TEST(trmc_uses_fold_mode_when_the_base_case_can_capture)
     PASS();
 }
 
+TEST(trmc_declines_an_improper_binary_application)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    code_object *code = trmc_compile(
+        "(define (trmc-dotted n)"
+        "  (if (= n 0) '() (cons n (trmc-dotted (- n 1)) . bad)))",
+        env);
+    ASSERT(code != NULL);
+    ASSERT(!code_tree_has_opcode(code, OP_TRMC_INIT));
+    code = trmc_compile(
+        "(define (trmc-dotted-self n)"
+        "  (if (= n 0) '() (cons n (trmc-dotted-self (- n 1) . bad))))",
+        env);
+    ASSERT(code != NULL);
+    ASSERT(!code_tree_has_opcode(code, OP_TRMC_INIT));
+    PASS();
+}
+
 TEST(trmc_declines_when_cons_is_rebound)
 {
     unsigned env = default_environment();
@@ -7491,6 +7768,36 @@ TEST(trmc_unwinds_let_frames_before_the_loop_jump)
 static const code_object *first_lambda(const code_object *code)
 {
     return code && code->children_len > 0 ? code->children[0] : NULL;
+}
+
+TEST(inlined_lambda_preserves_fixed_and_rest_bindings)
+{
+    ASSERT(eval_compiled_equal(
+        "(list ((lambda () 'empty)) "
+        "      ((lambda (x y) (list x y)) 1 2)"
+        "      ((lambda args args) 3 4 5)"
+        "      ((lambda (x y . rest) (list x y rest)) 6 7)"
+        "      ((lambda (x . rest) (list x rest)) 8 9 10))"));
+    PASS();
+}
+
+TEST(inlined_lambda_builds_rest_arguments_in_bulk)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    code_object *code = trmc_compile("((lambda (x . rest) rest) 0 1 2 3)", env);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_LIST3), 1);
+    ASSERT(!code_contains_opcode(code, OP_CONS));
+
+    code = trmc_compile("((lambda args args) 1 2 3 4 5)", env);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_LISTN), 1);
+    ASSERT(!code_contains_opcode(code, OP_CONS));
+    ASSERT(eval_compiled_equal(
+        "((lambda (list) ((lambda args args) 1 2 3 4 5)) #f)"));
+    PASS();
 }
 
 TEST(let_slots_hold_inlined_lambda_bindings)
@@ -7809,6 +8116,26 @@ TEST(trmc_append_rejects_an_improper_operand)
                "    (loop n))))",
                env) != TOK_ERROR);
     ASSERT(compiled_eval_string("(trmc-improper 2)", env) == TOK_ERROR);
+    PASS();
+}
+
+TEST(trmc_append_rejects_a_circular_operand)
+{
+    const char *source =
+        "(let ((prefix (list 1)))"
+        "  (set-cdr! prefix prefix)"
+        "  (letrec ((loop (lambda (k xs)"
+        "    (if (= k 0) '() (append xs (loop (- k 1) xs))))))"
+        "    (loop 2 prefix)))";
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    mark_immutable_environment(env);
+    code_object *code = trmc_compile(source, env);
+    ASSERT(code != NULL);
+    ASSERT(code_tree_has_opcode(code, OP_TRMC_SPLICE));
+    ASSERT(compiled_eval_string(source, env) == TOK_ERROR);
+    ASSERT(strstr(ctx.last_error, "append: circular list") != NULL);
     PASS();
 }
 
@@ -8164,6 +8491,15 @@ static unsigned compiled_define_count(const char *src)
 
 TEST(compiled_internal_defines_prebind_only_names_read_early)
 {
+    ASSERT_EQ(compiled_define_count(
+                  "(lambda () (define x 1) (define y \"y\")"
+                  "  (define z #(x y)) (list x y z))"),
+              3);
+    // A literal prefix can still be followed by a forward reference.
+    ASSERT_EQ(compiled_define_count(
+                  "(lambda () (define x 1) (define y z) (define z 3)"
+                  "  (list x y z))"),
+              4);
     // Helpers used only later, and a self-recursive one: no prebinding.
     ASSERT_EQ(compiled_define_count(
                   "(lambda (n) (define (sq x) (* x x)) (define k (+ n 1))"
@@ -8184,6 +8520,13 @@ TEST(compiled_internal_defines_prebind_only_names_read_early)
                   "(lambda () (define (ev n) (od n)) (define (od n) (ev n))"
                   "  (ev 1))"),
               3);
+    // The textual scan sees both names inside the spliced begin and sees
+    // the forward reference in f. Each name is prebound once.
+    ASSERT_EQ(compiled_define_count(
+                  "(lambda () (begin (define a 1) (define b 2))"
+                  "  (define (f) (+ a b later))"
+                  "  (define later 3) (f))"),
+              7);
     // Top-level definitions are globals: nothing is bound ahead of them.
     ASSERT_EQ(compiled_define_count("(begin (define a b) (define b 2))"), 2);
     PASS();
@@ -8474,6 +8817,8 @@ int main(void)
     RUN_TEST(eval_lambda_closure);
     RUN_TEST(eval_lambda_rest_param);
     RUN_TEST(eval_lambda_rejects_wrong_arity);
+    RUN_TEST(eval_arity_error_uses_relocated_closure);
+    RUN_TEST(eval_wrong_arity_reports_the_full_formal_count);
     RUN_TEST(eval_rejects_malformed_lambda);
     RUN_TEST(eval_rejects_malformed_special_forms);
     RUN_TEST(eval_load_rejects_non_string);
@@ -8572,6 +8917,7 @@ int main(void)
     RUN_TEST(eval_apply_lambda);
     RUN_TEST(eval_rejects_improper_application);
     RUN_TEST(eval_special_form_keywords_respect_lexical_bindings);
+    RUN_TEST(eval_vector_quasiquote_splice_preserves_suffix_order);
     RUN_TEST(eval_quasiquote_unquotes_vector_element);
     RUN_TEST(eval_quasiquote_respects_shadowed_keywords);
     RUN_TEST(eval_quasiquote_rejects_top_level_splicing);
@@ -8666,6 +9012,7 @@ int main(void)
     RUN_TEST(compiled_lookup_sub1_int64_min);
     RUN_TEST(compiled_div_int64_min_by_negative_one);
     RUN_TEST(compiled_modulo_int64_min_by_negative_one);
+    RUN_TEST(compiled_call_preserves_interpreted_closure_argument_order);
     RUN_TEST(eval_compiled_parity_bignum_promotion);
     RUN_TEST(eval_compiled_parity_exact_rationals);
     RUN_TEST(eval_compiled_parity_macro_introduced_bindings);
@@ -8703,6 +9050,7 @@ int main(void)
     RUN_TEST(compiled_vector_ref_rejects_non_vector);
     RUN_TEST(compiled_call_rejects_fixnum_operator);
     RUN_TEST(compiled_rejects_improper_application);
+    RUN_TEST(compiled_call_uses_validated_argument_count);
     RUN_TEST(compiled_special_form_keywords_respect_lexical_bindings);
     RUN_TEST(compiled_lambda_optimizations_respect_syntax_binding);
     RUN_TEST(eval_macro_expansion_rejects_recursive_expansion);
@@ -8711,10 +9059,17 @@ int main(void)
     RUN_TEST(compiled_let_lambda_handles_dotted_formals_in_self_reference_check);
     RUN_TEST(compiled_rejects_malformed_special_forms);
     RUN_TEST(compiled_quasiquote_unquotes_vector_element);
+    RUN_TEST(compiled_vector_quasiquote_validates_splice_before_later_elements);
+    RUN_TEST(compiled_vector_quasiquote_preserves_nested_segment_order);
+    RUN_TEST(compiled_vector_quasiquote_returns_a_fresh_single_splice);
+    RUN_TEST(compiled_nested_quasiquote_rebuilds_each_keyword_with_list2);
+    RUN_TEST(compiled_constant_nested_quasiquote_keeps_inactive_splices);
     RUN_TEST(compiled_quasiquote_respects_shadowed_keywords);
     RUN_TEST(compiled_quasiquote_rejects_top_level_splicing);
     RUN_TEST(compiled_quasiquote_splicing_preserves_dotted_tail);
     RUN_TEST(compiled_quasiquote_rejects_improper_splice_value);
+    RUN_TEST(compiled_quasiquote_assembles_splices_with_a_plain_dotted_suffix);
+    RUN_TEST(compiled_quasiquote_builds_a_proper_suffix_with_list3);
     RUN_TEST(compiled_quasiquote_rejects_circular_splice_value);
     RUN_TEST(compiled_quasiquote_rejects_circular_template);
     RUN_TEST(compiled_syntax_rules_rejects_circular_pattern_and_template);
@@ -8791,6 +9146,7 @@ int main(void)
     RUN_TEST(trmc_transforms_cons_over_a_self_tail_call);
     RUN_TEST(trmc_loop_jump_clears_the_accumulator_init);
     RUN_TEST(compiled_recursive_calls_respect_rebinding);
+    RUN_TEST(compiled_long_list_uses_listn_with_a_primitive_guard);
     RUN_TEST(compiled_primitive_calls_respect_rebinding);
     RUN_TEST(compiled_rebinding_preserves_vm_evaluation_order);
     RUN_TEST(compiled_lookup_observes_new_nearer_bindings);
@@ -8800,10 +9156,13 @@ int main(void)
     RUN_TEST(trmc_uses_fold_mode_when_the_element_can_capture);
     RUN_TEST(trmc_uses_fold_mode_when_the_base_case_can_capture);
     RUN_TEST(trmc_declines_when_cons_is_rebound);
+    RUN_TEST(trmc_declines_an_improper_binary_application);
     RUN_TEST(trmc_makes_a_foreign_tail_call_accumulator_conditional);
     RUN_TEST(trmc_declines_for_a_top_level_define);
     RUN_TEST(trmc_follows_cond_clauses);
     RUN_TEST(trmc_unwinds_let_frames_before_the_loop_jump);
+    RUN_TEST(inlined_lambda_preserves_fixed_and_rest_bindings);
+    RUN_TEST(inlined_lambda_builds_rest_arguments_in_bulk);
     RUN_TEST(let_slots_hold_inlined_lambda_bindings);
     RUN_TEST(let_slots_keep_captured_and_assigned_bindings_in_frames);
     RUN_TEST(assigned_bindings_see_assignments_after_reentry);
@@ -8814,6 +9173,7 @@ int main(void)
     RUN_TEST(trmc_transforms_append_over_a_self_tail_call);
     RUN_TEST(trmc_append_shares_its_final_argument);
     RUN_TEST(trmc_append_rejects_an_improper_operand);
+    RUN_TEST(trmc_append_rejects_a_circular_operand);
     RUN_TEST(trmc_result_matches_the_untransformed_function);
     RUN_TEST(trmc_handles_empty_single_and_non_list_base_cases);
     RUN_TEST(trmc_fold_mode_runs_beyond_the_frame_ceiling);

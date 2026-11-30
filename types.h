@@ -265,11 +265,13 @@ typedef struct hash_entry {
     struct hash_entry *next;
 } hash_entry;
 
-typedef struct {
+typedef struct hash_table_data {
     unsigned size;
     unsigned capacity;
     hash_equiv equiv;
     hash_entry **buckets;
+    struct hash_table_data *rehash_next;
+    bool rehash_pending;
 } hash_table_data;
 
 // String port structure (for string I/O with fast appending)
@@ -293,10 +295,12 @@ typedef struct {
     size_t source_end;
     size_t source_pos_chars;
     bool borrowed_data;
-    // Source buffer and string_buffer_epoch at the last successful sync.
-    // While both match, data/len/pos are still current.
+    bool source_ascii;
+    // Identify the last synchronized buffer even when an unrelated string
+    // release changes the global epoch.
     const char *synced_source;
     uint64_t synced_epoch;
+    uint64_t synced_generation;
 } string_port;
 
 // ============================================================================
@@ -837,6 +841,19 @@ enum primitive_id {
     PMAKESYNCLOSURE,
     PIDENTIFIERP,
     PIDENTIFIEREQ,
+    PSTRCOPYRANGE,
+    PSTRRANGETOVEC,
+    PVECRANGETOSTR,
+    PVECAPPEND,
+    PVECCOPYRANGE,
+    PVECSLICE,
+    PBYTEVECCOLLECTCHUNKS,
+    PWRITEU8FILE,
+    PREADU8FILE,
+    PINTEGERLENGTH,
+    PLISTCOPY,
+    PVECSPLICE,
+    PBYTEVECPREPENDCHUNKS,
     PRIM_COUNT // Total number of primitives
 };
 

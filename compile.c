@@ -28,9 +28,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Forward declaration from eval.c
-unsigned qq_expand_cps(unsigned x, unsigned env);
-
 #define MAX_COMPILE_MACRO_EXPANSION_DEPTH 1000
 
 // Forward declaration for helper
@@ -788,6 +785,7 @@ static void cctx_free(compile_ctx *cctx)
     // Unprotect env, known_lambdas and loop_params from cctx_new
     gc_unprotect(3);
     // Note: code is transferred out, not freed here
+    code_release_const_index(cctx->code);
     free(cctx->let_bindings);
     free(cctx->let_scope_bans);
     free(cctx);
@@ -2980,7 +2978,13 @@ static bool trmc_is_self_call(unsigned expr, compile_ctx *cctx)
         return false;
     if ((int64_t)CELL_ID(car(expr)) != cctx->loop_var_id)
         return false;
-    return list_length(cdr(expr)) == cctx->loop_arity;
+    unsigned args = cdr(expr);
+    for (unsigned i = 0; i < cctx->loop_arity; i++) {
+        if (!IS_PAIR(args))
+            return false;
+        args = cdr(args);
+    }
+    return args == 0;
 }
 
 // Only these leave an addressable hole: cons ends in one open cdr, append is
@@ -3014,19 +3018,17 @@ static bool trmc_classify(unsigned expr, compile_ctx *cctx, unsigned *operands,
         return false;
 
     unsigned args = cdr(expr);
-    if (list_length(args) != 2)
+    if (!IS_PAIR(args) || !IS_PAIR(cdr(args)) || cddr(args))
         return false;
 
-    unsigned last = args;
-    while (IS_PAIR(cdr(last)))
-        last = cdr(last);
-    if (!trmc_is_self_call(car(last), cctx))
+    unsigned recursive_call = cadr(args);
+    if (!trmc_is_self_call(recursive_call, cctx))
         return false;
 
     if (operands)
         *operands = args;
     if (call)
-        *call = car(last);
+        *call = recursive_call;
     if (op)
         *op = prim;
     return true;
@@ -3482,13 +3484,14 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     gc_protect(&body);
     gc_protect(&lambda_env);
 
-    // lambda_params_valid allocates, so locals must be protected first
     if (!body || !list_length_checked(body, NULL, "lambda"))
         return emit_syntax_error(cctx, "lambda: invalid syntax");
     if (!lambda_params_valid(params))
         return emit_syntax_error(cctx, "lambda: invalid formals");
 
     // Build a dummy frame with parameters as vars, all bound to 0
+    unsigned arity = 0;
+    bool has_rest = false;
     {
         GC_GUARD;
         unsigned vars = 0, vals = 0;
@@ -3500,9 +3503,9 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
 
         unsigned p = params;
         gc_protect(&p);
-        for (; p; p = IS_PAIR(p) ? cdr(p) : 0) {
-            unsigned var = IS_PAIR(p) ? car(p) : p;
-            gc_protect(&var);
+        for (; p; p = cdr(p)) {
+            has_rest = !IS_PAIR(p);
+            unsigned var = has_rest ? p : car(p);
             unsigned vc = alloc_cons(var, 0);
             gc_protect(&vc);
             unsigned ac = alloc_cons(0, 0); // dummy value
@@ -3515,9 +3518,10 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
             }
             vars_tail = vc;
             vals_tail = ac;
-            gc_unprotect(2);
-            if (!IS_PAIR(p))
-                break; // rest param
+            gc_unprotect(1);
+            if (has_rest)
+                break;
+            arity++;
         }
 
         gc_unprotect(1);
@@ -3549,18 +3553,6 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
         // Clear parent's loop info so it doesn't leak to other children
         cctx->loop_var_id = -1;
         cctx->loop_pending = false;
-    }
-
-    // Count parameters
-    unsigned arity = 0;
-    bool has_rest = false;
-    for (unsigned p = params; p; p = IS_PAIR(p) ? cdr(p) : 0) {
-        if (IS_ATOM(p)) {
-            // Rest parameter
-            has_rest = true;
-            break;
-        }
-        arity++;
     }
 
     note_procedure_source(lambda_cctx->code, name_id, body, cctx);
@@ -3797,35 +3789,30 @@ static unsigned scan_internal_defines(unsigned body, unsigned env)
 }
 
 // Helper to extend compile-time env with a list of variable names
+// Build a frame of non-builtin placeholders from names or binding forms.
+static unsigned extend_compile_env_frame(unsigned env, unsigned entries,
+                                         bool binding_forms)
+{
+    GC_GUARD;
+    gc_protect(&env);
+    gc_protect(&entries);
+    unsigned vars = 0, vals = 0;
+    gc_protect(&vars);
+    gc_protect(&vals);
+    for (; entries; entries = cdr(entries)) {
+        unsigned name = car(entries);
+        if (binding_forms)
+            name = car(name);
+        vars = alloc_cons(name, vars);
+        vals = alloc_cons(0, vals);
+    }
+    unsigned frame = alloc_cons(vars, vals);
+    return alloc_cons(frame, env);
+}
+
 static unsigned extend_compile_env_with_names(unsigned env, unsigned names)
 {
-    if (!names)
-        return env;
-
-    unsigned frame_vars = 0, frame_vals = 0;
-    gc_protect(&frame_vars);
-    gc_protect(&frame_vals);
-    gc_protect(&env);
-    gc_protect(&names);
-
-    unsigned n = names;
-    gc_protect(&n);
-    for (; n; n = cdr(n)) {
-        unsigned var = car(n);
-        gc_protect(&var);
-        unsigned vc = alloc_cons(var, frame_vars);
-        frame_vars = vc;
-        unsigned val = alloc_cons(0, frame_vals); // 0 = non-builtin placeholder
-        frame_vals = val;
-        gc_unprotect(1);
-    }
-    gc_unprotect(1);
-
-    unsigned frame = alloc_cons(frame_vars, frame_vals);
-    gc_protect(&frame);
-    unsigned new_env = alloc_cons(frame, env);
-    gc_unprotect(5);
-    return new_env;
+    return names ? extend_compile_env_frame(env, names, false) : env;
 }
 
 // True if a define-syntax appears among a body's forms, spliced begins
@@ -3929,16 +3916,43 @@ static compile_result compile_body(unsigned body, compile_ctx *cctx)
 // name then finds no binding yet ("undefined variable"), as it always did.
 // Most bodies need nothing here: self-recursive helpers and definitions
 // used only by later ones or by the body's expressions cost no code.
+static bool internal_defines_have_literal_initializers(unsigned exprs,
+                                                       unsigned names,
+                                                       unsigned env)
+{
+    // Each direct define consumes one entry from the leading-definition
+    // scan. A splice or syntax definition falls back to the full analysis.
+    for (; names; names = cdr(names), exprs = cdr(exprs)) {
+        if (!IS_PAIR(exprs))
+            return false;
+        unsigned form = car(exprs);
+        if (!is_internal_define(form, env) || !IS_ATOM(cadr(form)))
+            return false;
+        unsigned init = cddr(form);
+        if (!IS_PAIR(init) || cdr(init) ||
+            IS_PAIR(car(init)) || IS_ATOM(car(init)))
+            return false;
+    }
+    return true;
+}
+
 static void emit_unassigned_prebinds(compile_ctx *cctx, unsigned exprs,
                                      unsigned names, unsigned env)
 {
+    if (internal_defines_have_literal_initializers(exprs, names, env))
+        return;
+
     // Collections move cells: everything held across an allocation below
     // is rooted, loop cursors included.
     GC_GUARD;
     gc_protect(&exprs);
     gc_protect(&env);
-    unsigned later = names; // defined in this form or one after it
+    // Own this spine so each step can remove the names just defined and
+    // reverse the survivors without allocating another copy of the list.
+    unsigned later = 0, later_tail = 0;
     gc_protect(&later);
+    if (!list_append_copy(&later, &later_tail, names, "internal definitions"))
+        return;
     unsigned emitted = 0, defined = 0, kept = 0, scanned = 0, n = 0;
     gc_protect(&emitted);
     gc_protect(&defined); // names the current form defines
@@ -3956,10 +3970,8 @@ static void emit_unassigned_prebinds(compile_ctx *cctx, unsigned exprs,
                      form_is_core(car(cddr(form)), ctx.kw_lambda, env)));
         scanned = own ? cddr(form) : form;
         defined = 0;
-        if (own) {
-            defined = alloc_cons(own, 0);
-        } else if (IS_PAIR(form) && IS_KEYWORD(car(form), ctx.kw_begin) &&
-                   !is_keyword_shadowed(CELL_ID(car(form)), env)) {
+        if (!own && IS_PAIR(form) && IS_KEYWORD(car(form), ctx.kw_begin) &&
+            !is_keyword_shadowed(CELL_ID(car(form)), env)) {
             defined = scan_internal_defines(cdr(form), env);
         }
         for (n = later; IS_PAIR(n); n = cdr(n)) {
@@ -3973,11 +3985,16 @@ static void emit_unassigned_prebinds(compile_ctx *cctx, unsigned exprs,
             emit2(cctx, OP_DEFINE, (unsigned)id);
         }
         // The names this form defines are not "later" for the next one.
-        if (defined) {
+        if (own || defined) {
             kept = 0;
-            for (n = later; IS_PAIR(n); n = cdr(n)) {
-                if (!atom_list_contains_id(defined, CELL_ID(car(n))))
-                    kept = alloc_cons(car(n), kept);
+            for (n = later; n;) {
+                unsigned next = cdr(n);
+                int64_t id = CELL_ID(car(n));
+                if (own ? id != own_id : !atom_list_contains_id(defined, id)) {
+                    cell_set_cdr(n, kept);
+                    kept = n;
+                }
+                n = next;
             }
             later = kept;
         }
@@ -4097,31 +4114,19 @@ static compile_result compile_begin(unsigned exprs, compile_ctx *cctx)
 // This prevents primitive inlining for shadowed variables
 static unsigned extend_compile_env(unsigned env, unsigned bindings)
 {
-    // Build frame with variables -> 0 (non-builtin placeholder)
-    unsigned frame_vars = 0, frame_vals = 0;
-    gc_protect(&frame_vars);
-    gc_protect(&frame_vals);
+    return extend_compile_env_frame(env, bindings, true);
+}
+
+static unsigned extend_compile_env_with_binding(unsigned env, unsigned name)
+{
+    GC_GUARD;
     gc_protect(&env);
-    gc_protect(&bindings);
-
-    unsigned b = bindings;
-    gc_protect(&b);
-    for (; b; b = cdr(b)) {
-        unsigned var = car(car(b));
-        gc_protect(&var);
-        unsigned vc = alloc_cons(var, frame_vars);
-        frame_vars = vc;
-        unsigned val = alloc_cons(0, frame_vals); // 0 = non-builtin
-        frame_vals = val;
-        gc_unprotect(1);
-    }
-    gc_unprotect(1);
-
-    unsigned frame = alloc_cons(frame_vars, frame_vals);
-    gc_protect(&frame);
-    unsigned new_env = alloc_cons(frame, env);
-    gc_unprotect(5);
-    return new_env;
+    gc_protect(&name);
+    unsigned vals = alloc_cons(0, 0);
+    gc_protect(&vals);
+    unsigned vars = alloc_cons(name, 0);
+    unsigned frame = alloc_cons(vars, vals);
+    return alloc_cons(frame, env);
 }
 
 static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
@@ -4144,9 +4149,7 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     unsigned params = 0, args = 0;
     gc_protect(&params);
     gc_protect(&args);
-    let_bindings_split(bindings, &params, &args);
-
-    unsigned argc = list_length(args);
+    unsigned argc = let_bindings_split(bindings, &params, &args);
     bool tail = cctx->tail_position;
     cctx->tail_position = false;
 
@@ -4166,14 +4169,7 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     unsigned saved_env = cctx->env;
     gc_protect(&saved_env);
 
-    unsigned value_list = 0, binding = 0, binding_list = 0;
-    gc_protect(&value_list);
-    gc_protect(&binding);
-    gc_protect(&binding_list);
-    value_list = alloc_cons(0, 0);
-    binding = alloc_cons(name, value_list);
-    binding_list = alloc_cons(binding, 0);
-    cctx->env = extend_compile_env(cctx->env, binding_list);
+    cctx->env = extend_compile_env_with_binding(cctx->env, name);
 
     unsigned lambda_tail = 0, lambda_expr = 0;
     gc_protect(&lambda_tail);
@@ -4336,10 +4332,8 @@ static compile_result compile_letstar(unsigned expr, compile_ctx *cctx)
         emit2(cctx, OP_DEFINE, CELL_ID(car(binding)));
 
         // Extend compile-time env with this binding for next iteration
-        unsigned single_binding = alloc_cons(binding, 0);
-        gc_protect(&single_binding);
-        cctx->env = extend_compile_env(cctx->env, single_binding);
-        gc_unprotect(2);
+        cctx->env = extend_compile_env_with_binding(cctx->env, car(binding));
+        gc_unprotect(1);
     }
     gc_unprotect(1);
 
@@ -4797,7 +4791,6 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         gc_protect(&name);
         gc_protect(&params);
         gc_protect(&body);
-        // lambda_params_valid allocates, so locals must be protected first
         if (!identifier_valid(name) || !body ||
             !list_length_checked(body, NULL, "define") ||
             !lambda_params_valid(params))
@@ -4885,10 +4878,8 @@ static void emit_self_call_loop(unsigned fn, unsigned args, compile_ctx *cctx)
     gc_protect(&fn);
     gc_protect(&args);
     cctx->tail_position = false;
-    unsigned a = args;
-    gc_protect(&a);
-    for (; a; a = cdr(a))
-        compile_expr_internal(car(a), cctx);
+    for (; args; args = cdr(args))
+        compile_expr_internal(car(args), cctx);
     compile_expr_internal(fn, cctx);
     cctx->tail_position = true;
 
@@ -4904,11 +4895,26 @@ static void emit_self_call_loop(unsigned fn, unsigned args, compile_ctx *cctx)
     }
 }
 
+// Build a proper list from the values already on the operand stack.
+static void emit_stack_list(compile_ctx *cctx, unsigned count)
+{
+    if (count == 0)
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
+    else if (count <= 3)
+        emit(cctx, OP_LIST1 + count - 1);
+    else
+        emit2(cctx, OP_LISTN, count);
+}
+
 // Keep argument evaluation separate from opcode selection: a mutable binding
 // is checked only after all arguments have run, and fallback needs them intact.
 static void emit_primitive_operation(compile_ctx *cctx, int64_t prim, unsigned argc,
                                      bool tail)
 {
+    if (prim == PLIST) {
+        emit_stack_list(cctx, argc);
+        return;
+    }
     if (argc == 1) {
         switch (prim) {
         case PCAR: emit(cctx, OP_CAR); return;
@@ -4922,7 +4928,6 @@ static void emit_primitive_operation(compile_ctx *cctx, int64_t prim, unsigned a
         case PNULLP: emit(cctx, OP_NULLP); return;
         case PCONSP: emit(cctx, OP_PAIRP); return;
         case PNOT: emit(cctx, OP_NOT); return;
-        case PLIST: emit(cctx, OP_LIST1); return;
         case PSYMP: emit(cctx, OP_SYMBOLP); return;
         case PNUMP: emit(cctx, OP_NUMBERP); return;
         case PSTRINGP: emit(cctx, OP_STRINGP); return;
@@ -4954,7 +4959,6 @@ static void emit_primitive_operation(compile_ctx *cctx, int64_t prim, unsigned a
         case PEQUAL: emit(cctx, OP_NUMEQ); return;
         case PSETCAR: emit(cctx, OP_SETCAR); return;
         case PSETCDR: emit(cctx, OP_SETCDR); return;
-        case PLIST: emit(cctx, OP_LIST2); return;
         case PAPPEND: emit(cctx, OP_APPEND); return;
         case PVECREF: emit(cctx, OP_VECTORREF); return;
         case PRECORDOFP: emit(cctx, OP_RECORDOF); return;
@@ -4963,7 +4967,6 @@ static void emit_primitive_operation(compile_ctx *cctx, int64_t prim, unsigned a
     }
     if (argc == 3) {
         switch (prim) {
-        case PLIST: emit(cctx, OP_LIST3); return;
         case PVECSET: emit(cctx, OP_VECTORSET); return;
         default: break;
         }
@@ -5011,12 +5014,12 @@ static bool emit_unary_arithmetic(compile_ctx *cctx, int64_t prim,
 // folded to a constant, behind a guard that falls back to an ordinary call
 // unless the binding is immutable.
 static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
-                                             int64_t prim, compile_ctx *cctx)
+                                             unsigned argc, int64_t prim,
+                                             compile_ctx *cctx)
 {
     GC_GUARD;
     gc_protect(&fn_expr);
     gc_protect(&args);
-    unsigned argc = list_length(args);
     bool tail = cctx->tail_position;
     bool immutable = cctx->immutable_base &&
         env_binding_is_immutable(CELL_ID(fn_expr), cctx->env);
@@ -5081,11 +5084,42 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
     return immutable && folded ? const_result(constant) : dynamic_result();
 }
 
+static bool compile_lambda_application(unsigned fn_expr, unsigned args,
+                                       unsigned arg_count, compile_ctx *cctx,
+                                       compile_result *result);
+
+static compile_result compile_general_call(unsigned fn_expr, unsigned args,
+                                           unsigned argc, compile_ctx *cctx)
+{
+    GC_GUARD;
+    gc_protect(&fn_expr);
+    bool tail = cctx->tail_position;
+
+    // Compile arguments first (left to right)
+    cctx->tail_position = false;
+    unsigned a = args;
+    gc_protect(&a);
+    while (a) {
+        compile_expr_internal(car(a), cctx);
+        a = cdr(a);
+    }
+    gc_unprotect(1);
+
+    // Compile function expression
+    compile_expr_internal(fn_expr, cctx);
+
+    // Emit call
+    emit2(cctx, trmc_call_opcode(cctx, tail), argc);
+
+    return dynamic_result();
+}
+
 // (f args ...) where f is a let-bound lambda known at compile time
 // (escape analysis): compiled as ((lambda ...) args ...). False when f's
 // binding may have changed since it was registered.
 static bool compile_known_lambda_call(unsigned fn_expr, unsigned args,
-                                      compile_ctx *cctx, compile_result *result)
+                                      unsigned argc, compile_ctx *cctx,
+                                      compile_result *result)
 {
     int64_t var_id = CELL_ID(fn_expr);
     unsigned reg_env_len = 0;
@@ -5099,10 +5133,8 @@ static bool compile_known_lambda_call(unsigned fn_expr, unsigned args,
         return false;
 
     GC_GUARD;
-    // Found a known lambda - construct ((lambda ...) args) and recurse to use
-    // the existing lambda inlining code. Remove this binding from
-    // known_lambdas to prevent infinite recursion if the lambda calls itself
-    // (recursive functions).
+    // Remove this binding while compiling the lambda to prevent recursive
+    // calls from trying to inline it again.
     unsigned saved_known = cctx->known_lambdas;
     gc_protect(&saved_known);
     gc_protect(&lambda_expr);
@@ -5113,20 +5145,18 @@ static bool compile_known_lambda_call(unsigned fn_expr, unsigned args,
     gc_protect(&entry);
     while (entry) {
         unsigned pair = car(entry);
-        gc_protect(&pair);
         if (!IS_PAIR(pair) || !IS_ATOM(car(pair)) ||
             CELL_ID(car(pair)) != var_id) {
             new_known = alloc_cons(pair, new_known);
         }
-        gc_unprotect(1);
         entry = cdr(entry);
     }
     gc_unprotect(1);
     cctx->known_lambdas = new_known;
 
-    unsigned inlined_call = alloc_cons(lambda_expr, args);
-    gc_protect(&inlined_call);
-    *result = compile_call(inlined_call, cctx);
+    if (!form_is_core(lambda_expr, ctx.kw_lambda, cctx->env) ||
+        !compile_lambda_application(lambda_expr, args, argc, cctx, result))
+        *result = compile_general_call(lambda_expr, args, argc, cctx);
 
     cctx->known_lambdas = saved_known;
     return true;
@@ -5136,7 +5166,7 @@ static bool compile_known_lambda_call(unsigned fn_expr, unsigned args,
 // allocation and function call overhead. False, having compiled nothing,
 // when the arguments do not fit the parameters.
 static bool compile_lambda_application(unsigned fn_expr, unsigned args,
-                                       compile_ctx *cctx,
+                                       unsigned arg_count, compile_ctx *cctx,
                                        compile_result *result)
 {
     if (!syntax_arity_checked(fn_expr, 2, UINT_MAX, "lambda")) {
@@ -5151,50 +5181,24 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     unsigned lambda_body = cddr(fn_expr);
     gc_protect(&lambda_params);
     gc_protect(&lambda_body);
-    // lambda_params_valid allocates, so locals must be protected first
     if (!list_length_checked(lambda_body, NULL, "lambda")) {
         *result = emit_syntax_error(cctx, "lambda: invalid syntax");
         return true;
     }
-    if (!lambda_params_valid(lambda_params)) {
+    unsigned param_count, rest_param;
+    if (!lambda_params_validate(lambda_params, &param_count, &rest_param)) {
         *result = emit_syntax_error(cctx, "lambda: invalid formals");
         return true;
     }
-
-    // Count params and check for rest parameter
-    // Handle two cases:
-    // 1. (lambda args body) - params is just an atom, all args go to rest
-    // 2. (lambda (x y . rest) body) - some fixed params, then rest
-    unsigned param_count = 0;
-    bool has_rest = false;
-    unsigned rest_param = 0;
-
-    if (IS_ATOM(lambda_params)) {
-        // Case 1: (lambda args body) - entire params is the rest param
-        has_rest = true;
-        rest_param = lambda_params;
-        param_count = 0;
-    } else {
-        // Case 2: (lambda (x y ...) body) or (lambda (x y . rest) body)
-        for (unsigned p = lambda_params; p; p = IS_PAIR(p) ? cdr(p) : 0) {
-            if (IS_ATOM(p)) {
-                // Found rest param at end of dotted list
-                has_rest = true;
-                rest_param = p;
-                break;
-            }
-            param_count++;
-        }
-    }
-
-    // Count arguments
-    unsigned arg_count = list_length(args);
+    bool has_rest = rest_param != 0;
 
     // Inline if: exact match, OR rest param with enough args
     bool can_inline = (!has_rest && param_count == arg_count) ||
                       (has_rest && arg_count >= param_count);
     if (!can_inline)
         return false;
+
+    gc_protect(&rest_param);
 
     // Save tail position before compiling arguments
     bool tail = cctx->tail_position;
@@ -5208,33 +5212,10 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
         args_remaining = cdr(args_remaining);
     }
 
-    // For rest parameters, build a list from remaining args
     if (has_rest) {
-        unsigned rest_count = arg_count - param_count;
-        if (rest_count == 0) {
-            // Empty rest list
-            emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-        } else {
-            // Compile rest args and build list
-            // Stack after compiling: [arg1 arg2 arg3]
-            // We want (arg1 arg2 arg3) = (cons arg1 (cons arg2 (cons arg3 '())))
-            unsigned a = args_remaining;
-            gc_protect(&a);
-            while (a) {
-                compile_expr_internal(car(a), cctx);
-                a = cdr(a);
-            }
-            gc_unprotect(1);
-            // Push nil: [arg1 arg2 arg3 nil]
-            emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-            // CONS takes car from second-top, cdr from top
-            // After CONS: [arg1 arg2 (arg3 . nil)] = [arg1 arg2 (arg3)]
-            // After CONS: [arg1 (arg2 . (arg3))] = [arg1 (arg2 arg3)]
-            // After CONS: [(arg1 . (arg2 arg3))] = [(arg1 arg2 arg3)]
-            for (unsigned i = 0; i < rest_count; i++) {
-                emit(cctx, OP_CONS);
-            }
-        }
+        for (; args_remaining; args_remaining = cdr(args_remaining))
+            compile_expr_internal(car(args_remaining), cctx);
+        emit_stack_list(cctx, arg_count - param_count);
     }
     gc_unprotect(1);
 
@@ -5284,7 +5265,6 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
         GC_GUARD;
         gc_protect(&lambda_params);
         gc_protect(&lambda_body);
-        gc_protect(&rest_param);
         unsigned frame_vars = 0, frame_vals = 0;
         gc_protect(&frame_vars);
         gc_protect(&frame_vals);
@@ -5466,22 +5446,31 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     return true;
 }
 
+static compile_result compile_validated_call(unsigned expr, unsigned argc,
+                                             compile_ctx *cctx);
+
 static compile_result compile_call(unsigned expr, compile_ctx *cctx)
 {
-    unsigned fn_expr = car(expr);
-    unsigned args = cdr(expr);
-
-    GC_GUARD;
-    gc_protect(&fn_expr);
-    gc_protect(&args);
-
-    if (!list_length_checked(args, NULL, "application")) {
+    unsigned argc;
+    if (!list_length_checked(cdr(expr), &argc, "application")) {
+        GC_GUARD;
         unsigned msg = make_string_copy("malformed application");
         gc_protect(&msg);
         emit2(cctx, OP_CONST, code_add_const(cctx->code, msg));
         emit3(cctx, OP_PRIM, PERROR, 1);
         return dynamic_result();
     }
+    return compile_validated_call(expr, argc, cctx);
+}
+
+static compile_result compile_validated_call(unsigned expr, unsigned argc,
+                                             compile_ctx *cctx)
+{
+    unsigned fn_expr = car(expr);
+    unsigned args = cdr(expr);
+    GC_GUARD;
+    gc_protect(&fn_expr);
+    gc_protect(&args);
 
     // ========================================================================
     // Tail recursion modulo cons: (cons E (self a1..an)) in tail position
@@ -5517,7 +5506,7 @@ static compile_result compile_call(unsigned expr, compile_ctx *cctx)
     if (IS_ATOM(fn_expr)) {
         unsigned fn = lookup_silent(CELL_ID(fn_expr), cctx->env);
         if (fn != TOK_ERROR && IS_BUILTIN(fn))
-            return compile_primitive_call(fn_expr, args, CELL_ID(fn), cctx);
+            return compile_primitive_call(fn_expr, args, argc, CELL_ID(fn), cctx);
     }
 
     // ========================================================================
@@ -5531,7 +5520,6 @@ static compile_result compile_call(unsigned expr, compile_ctx *cctx)
         cctx->env_depth == 0) {
         // Only safe when not inside nested let/begin frames (env_depth == 0)
         // because JUMP 0 would skip their POPENV instructions
-        unsigned argc = list_length(args);
         if (argc == cctx->loop_arity && cctx->loop_arity <= 16) {
             emit_self_call_loop(fn_expr, args, cctx);
             return dynamic_result();
@@ -5544,7 +5532,7 @@ static compile_result compile_call(unsigned expr, compile_ctx *cctx)
     // If f is bound to a lambda in a let, we can inline it at the call site
     if (IS_ATOM(fn_expr) && cctx->known_lambdas) {
         compile_result result;
-        if (compile_known_lambda_call(fn_expr, args, cctx, &result))
+        if (compile_known_lambda_call(fn_expr, args, argc, cctx, &result))
             return result;
     }
 
@@ -5554,32 +5542,11 @@ static compile_result compile_call(unsigned expr, compile_ctx *cctx)
     // This avoids closure allocation and function call overhead
     if (form_is_core(fn_expr, ctx.kw_lambda, cctx->env)) {
         compile_result result;
-        if (compile_lambda_application(fn_expr, args, cctx, &result))
+        if (compile_lambda_application(fn_expr, args, argc, cctx, &result))
             return result;
     }
 
-    // General case: compile function and arguments
-    unsigned argc = 0;
-    bool tail = cctx->tail_position;
-
-    // Compile arguments first (left to right)
-    cctx->tail_position = false;
-    unsigned a = args;
-    gc_protect(&a);
-    while (a) {
-        compile_expr_internal(car(a), cctx);
-        argc++;
-        a = cdr(a);
-    }
-    gc_unprotect(1);
-
-    // Compile function expression
-    compile_expr_internal(fn_expr, cctx);
-
-    // Emit call
-    emit2(cctx, trmc_call_opcode(cctx, tail), argc);
-
-    return dynamic_result();
+    return compile_general_call(fn_expr, args, argc, cctx);
 }
 
 // True when the rest of a template spine is an unquote/unquote-splicing/
@@ -5595,68 +5562,17 @@ static bool qq_compile_spine_tail_unquote(unsigned l, compile_ctx *cctx)
             !is_keyword_shadowed(CELL_ID(h), cctx->env));
 }
 
-// Check if quasiquote contains unquote or unquote-splicing
-static bool qq_has_unquote(unsigned x, compile_ctx *cctx, int depth)
-{
-    if (IS_VECTOR(x)) {
-        unsigned len = vector_len(x);
-        for (unsigned i = 0; i < len; i++) {
-            if (qq_has_unquote(vector_data_ptr(x)[i], cctx, depth))
-                return true;
-        }
-        return false;
-    }
-
-    if (!IS_PAIR(x))
-        return false;
-
-    unsigned head = car(x);
-
-    // Found unquote at depth 1
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env) && depth == 1)
-        return true;
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env) &&
-        depth == 1)
-        return true;
-
-    // Nested quasiquote increases depth
-    if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env))
-        return qq_has_unquote(cadr(x), cctx, depth + 1);
-
-    // Unquote decreases depth
-    if ((IS_KEYWORD(head, ctx.kw_unquote) &&
-         !is_keyword_shadowed(CELL_ID(head), cctx->env)) ||
-        (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-         !is_keyword_shadowed(CELL_ID(head), cctx->env)))
-        return qq_has_unquote(cadr(x), cctx, depth - 1);
-
-    // Check all elements of list
-    unsigned l = x;
-    for (; IS_PAIR(l); l = cdr(l)) {
-        // (... . ,tail): the rest of the spine is an unquote form
-        if (l != x && qq_compile_spine_tail_unquote(l, cctx))
-            return qq_has_unquote(l, cctx, depth);
-        if (qq_has_unquote(car(l), cctx, depth))
-            return true;
-    }
-    if (l && qq_has_unquote(l, cctx, depth))
-        return true;
-    return false;
-}
-
-static bool qq_syntax_valid(unsigned x, compile_ctx *cctx, int depth,
-                            unsigned structural_depth)
+// Validate the whole template even after finding an active unquote.
+static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
+                                unsigned structural_depth, bool *has_unquote)
 {
     if (structural_depth >= 1024)
         return false;
     if (IS_VECTOR(x)) {
         unsigned len = vector_len(x);
         for (unsigned i = 0; i < len; i++) {
-            if (!qq_syntax_valid(vector_data_ptr(x)[i], cctx, depth,
-                                 structural_depth + 1))
+            if (!qq_analyze_template(vector_data_ptr(x)[i], cctx, depth,
+                                 structural_depth + 1, has_unquote))
                 return false;
         }
         return true;
@@ -5672,25 +5588,29 @@ static bool qq_syntax_valid(unsigned x, compile_ctx *cctx, int depth,
         !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
         if (!syntax_arity_checked(x, 1, 1, "unquote"))
             return false;
-        if (depth == 1)
+        if (depth == 1) {
+            *has_unquote = true;
             return true;
-        return qq_syntax_valid(cadr(x), cctx, depth - 1,
-                               structural_depth + 1);
+        }
+        return qq_analyze_template(cadr(x), cctx, depth - 1,
+                               structural_depth + 1, has_unquote);
     }
     if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
         !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
         if (!syntax_arity_checked(x, 1, 1, "unquote-splicing"))
             return false;
-        if (depth == 1)
+        if (depth == 1) {
+            *has_unquote = true;
             return true;
-        return qq_syntax_valid(cadr(x), cctx, depth - 1,
-                               structural_depth + 1);
+        }
+        return qq_analyze_template(cadr(x), cctx, depth - 1,
+                               structural_depth + 1, has_unquote);
     }
     if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
         !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
         return syntax_arity_checked(x, 1, 1, "quasiquote") &&
-               qq_syntax_valid(cadr(x), cctx, depth + 1,
-                               structural_depth + 1);
+               qq_analyze_template(cadr(x), cctx, depth + 1,
+                               structural_depth + 1, has_unquote);
     }
 
     unsigned l = x;
@@ -5698,11 +5618,14 @@ static bool qq_syntax_valid(unsigned x, compile_ctx *cctx, int depth,
         // (... . ,tail) reads as (... unquote tail): the rest of the spine
         // is an unquote form, not further elements
         if (l != x && qq_compile_spine_tail_unquote(l, cctx))
-            return qq_syntax_valid(l, cctx, depth, structural_depth + 1);
-        if (!qq_syntax_valid(car(l), cctx, depth, structural_depth + 1))
+            return qq_analyze_template(l, cctx, depth, structural_depth + 1,
+                                       has_unquote);
+        if (!qq_analyze_template(car(l), cctx, depth, structural_depth + 1,
+                                 has_unquote))
             return false;
     }
-    if (l && !qq_syntax_valid(l, cctx, depth, structural_depth + 1))
+    if (l && !qq_analyze_template(l, cctx, depth, structural_depth + 1,
+                                  has_unquote))
         return false;
 
     return true;
@@ -5717,6 +5640,22 @@ static void compile_qq_error(compile_ctx *cctx, const char *message)
     gc_unprotect(1);
 }
 
+static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth);
+
+// Compile one segment of a spliced template as a proper list.
+static void compile_qq_segment(unsigned elem, compile_ctx *cctx, int depth)
+{
+    if (qq_is_splice(elem, cctx->env, depth)) {
+        compile_expr_internal(cadr(elem), cctx);
+        // Validate and copy the splice before evaluating the next element.
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
+        emit3(cctx, OP_PRIM, PAPPEND, 2);
+    } else {
+        compile_qq_rec(elem, cctx, depth);
+        emit(cctx, OP_LIST1);
+    }
+}
+
 // Compile quasiquote recursively - generates runtime code
 static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
 {
@@ -5727,28 +5666,31 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
 
     if (IS_VECTOR(x)) {
         unsigned len = vector_len(x);
-        bool has_splice = false;
-        for (unsigned i = 0; i < len && depth == 1; i++) {
-            unsigned elem = vector_data_ptr(x)[i];
-            if (IS_PAIR(elem) &&
-                IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-                !is_keyword_shadowed(CELL_ID(car(elem)), cctx->env))
-                has_splice = true;
-        }
-        if (has_splice) {
-            // `#(a ,@b c) is (list->vector `(a ,@b c)) (R7RS 4.2.8)
-            unsigned elems = 0;
-            gc_protect(&elems);
-            for (unsigned i = len; i > 0; i--)
-                elems = alloc_cons(vector_data_ptr(x)[i - 1], elems);
-            compile_qq_rec(elems, cctx, depth);
-            emit3(cctx, OP_PRIM, PLIST2VEC, 1);
-            return;
-        }
+        unsigned segments = 0, pending = 0;
         for (unsigned i = 0; i < len; i++) {
-            compile_qq_rec(vector_data_ptr(x)[i], cctx, depth);
+            unsigned elem = vector_data_ptr(x)[i];
+            if (qq_is_splice(elem, cctx->env, depth)) {
+                if (pending) {
+                    emit3(cctx, OP_PRIM, PVECTOR, pending);
+                    segments++;
+                    pending = 0;
+                }
+                compile_expr_internal(cadr(elem), cctx);
+                // Validate and snapshot before evaluating later elements.
+                emit3(cctx, OP_PRIM, PVECSPLICE, 1);
+                segments++;
+            } else {
+                compile_qq_rec(elem, cctx, depth);
+                pending++;
+            }
         }
-        emit3(cctx, OP_PRIM, PVECTOR, len);
+        if (pending || segments == 0) {
+            emit3(cctx, OP_PRIM, PVECTOR, pending);
+            segments++;
+        }
+        // A lone segment is already a fresh vector.
+        if (segments > 1)
+            emit3(cctx, OP_PRIM, PVECAPPEND, segments);
         return;
     }
 
@@ -5778,11 +5720,9 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
     // (unquote expr) at depth > 1: decrement depth and wrap result
     if (IS_KEYWORD(head, ctx.kw_unquote) &&
         !is_keyword_shadowed(CELL_ID(head), cctx->env) && depth > 1) {
-        compile_qq_rec(cadr(x), cctx, depth - 1);
         emit2(cctx, OP_CONST, code_add_const(cctx->code, ctx.atom_unquote));
-        emit(cctx, OP_SWAP);
-        emit(cctx, OP_LIST1);
-        emit(cctx, OP_CONS);
+        compile_qq_rec(cadr(x), cctx, depth - 1);
+        emit(cctx, OP_LIST2);
         return;
     }
 
@@ -5790,119 +5730,61 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
     if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
         !is_keyword_shadowed(CELL_ID(head), cctx->env) &&
         depth > 1) {
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, ctx.atom_unquote_splicing));
         compile_qq_rec(cadr(x), cctx, depth - 1);
-        emit2(cctx, OP_CONST,
-              code_add_const(cctx->code, ctx.atom_unquote_splicing));
-        emit(cctx, OP_SWAP);
-        emit(cctx, OP_LIST1);
-        emit(cctx, OP_CONS);
+        emit(cctx, OP_LIST2);
         return;
     }
 
     // Nested quasiquote: keep structure but recurse with depth+1
     if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
         !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
-        compile_qq_rec(cadr(x), cctx, depth + 1);
         emit2(cctx, OP_CONST, code_add_const(cctx->code, ctx.atom_quasiquote));
-        emit(cctx, OP_SWAP);
-        emit(cctx, OP_LIST1);
-        emit(cctx, OP_CONS);
+        compile_qq_rec(cadr(x), cctx, depth + 1);
+        emit(cctx, OP_LIST2);
         return;
     }
 
-    // Handle list by compiling each element and building with cons
-    // Need to handle unquote-splicing specially
-    bool has_splice = false;
-    for (unsigned l = x; IS_PAIR(l); l = cdr(l)) {
-        if (l != x && qq_compile_spine_tail_unquote(l, cctx))
-            break; // (... . ,tail): rest of spine is a tail form
-        unsigned elem = car(l);
-        if (IS_PAIR(elem) && IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-            !is_keyword_shadowed(CELL_ID(car(elem)), cctx->env) &&
-            depth == 1) {
-            has_splice = true;
+    unsigned last_splice = 0;
+    for (unsigned l = x; depth == 1 && IS_PAIR(l); l = cdr(l)) {
+        if (!last_splice && l != x && qq_compile_spine_tail_unquote(l, cctx))
             break;
-        }
+        unsigned elem = car(l);
+        // Once segment assembly is required, keep potentially shadowed
+        // splices in that prefix. An earlier expression may affect scope.
+        if (last_splice ? IS_PAIR(elem) &&
+                              IS_KEYWORD(car(elem), ctx.kw_unquote_splicing)
+                        : qq_is_splice(elem, cctx->env, depth))
+            last_splice = l;
     }
+    gc_protect(&last_splice);
 
-    unsigned cursor = 0;
+    unsigned cursor = x;
     gc_protect(&cursor);
-    if (has_splice) {
-        // Use append-based building for splicing
-        // Start with empty list
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-
-        bool tail_done = false;
-        for (cursor = x; IS_PAIR(cursor); cursor = cdr(cursor)) {
-            if (cursor != x && qq_compile_spine_tail_unquote(cursor, cctx)) {
-                // (... . ,tail): compile the tail form and append it
-                compile_qq_rec(cursor, cctx, depth);
-                emit3(cctx, OP_PRIM, PAPPEND, 2);
-                tail_done = true;
-                break;
-            }
-            unsigned elem = car(cursor);
-            if (IS_PAIR(elem) &&
-                IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-                !is_keyword_shadowed(CELL_ID(car(elem)), cctx->env) &&
-                depth == 1) {
-                // ,@expr: compile expr and append
-                compile_expr_internal(cadr(elem), cctx);
-                emit3(cctx, OP_PRIM, PAPPEND, 2);
-                // append permits its final argument to be improper, but a
-                // quasiquote splice must be a proper list. Appending an empty
-                // list makes the splice result a non-final argument on this
-                // second call, where append validates it.
-                emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-                emit3(cctx, OP_PRIM, PAPPEND, 2);
-            } else {
-                // Regular element: compile, wrap in list, append
-                compile_qq_rec(elem, cctx, depth);
-                emit(cctx, OP_LIST1);
-                emit3(cctx, OP_PRIM, PAPPEND, 2);
-            }
-        }
-
-        if (!tail_done) {
-            unsigned tail = x;
-            while (IS_PAIR(tail))
-                tail = cdr(tail);
-            if (tail) {
-                compile_qq_rec(tail, cctx, depth);
-                emit3(cctx, OP_PRIM, PAPPEND, 2);
-            }
-        }
-    } else {
-        // No splicing: build with cons from the end
-        // First compile all elements, then cons them together
-        unsigned len = 0;
-        bool tail_done = false;
-        for (cursor = x; IS_PAIR(cursor); cursor = cdr(cursor)) {
-            if (cursor != x && qq_compile_spine_tail_unquote(cursor, cctx)) {
-                // (... . ,tail): the rest of the spine is the tail value
-                compile_qq_rec(cursor, cctx, depth);
-                tail_done = true;
-                break;
-            }
+    unsigned segments = 0, suffix = 0;
+    for (; IS_PAIR(cursor); cursor = cdr(cursor)) {
+        if (cursor != x && qq_compile_spine_tail_unquote(cursor, cctx))
+            break;
+        if (last_splice) {
+            compile_qq_segment(car(cursor), cctx, depth);
+            segments++;
+            if (cursor == last_splice)
+                last_splice = 0;
+        } else {
             compile_qq_rec(car(cursor), cctx, depth);
-            len++;
-        }
-        if (!tail_done) {
-            // Handle improper list tail
-            unsigned tail = x;
-            while (IS_PAIR(tail))
-                tail = cdr(tail);
-            if (tail) {
-                compile_qq_rec(tail, cctx, depth);
-            } else {
-                emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-            }
-        }
-        // Now cons them together from right to left
-        for (unsigned i = 0; i < len; i++) {
-            emit(cctx, OP_CONS);
+            suffix++;
         }
     }
+    if (cursor) {
+        // Preserve the identity of a dynamic dotted tail.
+        compile_qq_rec(cursor, cctx, depth);
+        for (unsigned i = 0; i < suffix; i++)
+            emit(cctx, OP_CONS);
+    } else {
+        emit_stack_list(cctx, suffix);
+    }
+    for (unsigned i = 0; i < segments; i++)
+        emit3(cctx, OP_PRIM, PAPPEND, 2);
 }
 
 // Quasiquote expansion
@@ -5912,13 +5794,14 @@ static compile_result compile_quasiquote(unsigned expr, compile_ctx *cctx)
         return emit_syntax_error(cctx, "quasiquote: invalid syntax");
 
     unsigned tmpl = cadr(expr);
-    if (!qq_syntax_valid(tmpl, cctx, 1, 0))
+    bool has_unquote = false;
+    if (!qq_analyze_template(tmpl, cctx, 1, 0, &has_unquote))
         return emit_syntax_error(cctx, "quasiquote: invalid syntax");
 
     // Check if quasiquote has any unquotes that need runtime evaluation
-    if (!qq_has_unquote(tmpl, cctx, 1)) {
+    if (!has_unquote) {
         // No unquotes - can expand at compile time
-        unsigned expanded = qq_expand_cps(tmpl, cctx->env);
+        unsigned expanded = qq_expand_validated(tmpl, cctx->env);
         if (expanded == TOK_ERROR) {
             show_error("quasiquote expansion failed");
             emit(cctx, OP_HALT);

@@ -18,6 +18,19 @@ static void free_string_append_lengths(size_t *lengths, size_t *stack_lengths)
 
 unsigned prim_string_append(unsigned argc, unsigned *argv)
 {
+    if (argc <= 1) {
+        const char *input = argc ? require_string_ptr(argv[0], "string-append")
+                                 : "";
+        if (!input)
+            return TOK_ERROR;
+        char *copy = checked_string_copy(input);
+        if (!copy) {
+            show_error("string-append: out of memory");
+            return TOK_ERROR;
+        }
+        return make_string_immutable_owned(copy);
+    }
+
     // First pass: validate and compute total length, cache individual lengths
     size_t total = 0;
     size_t stack_lengths[STRING_APPEND_STACK_LENGTHS];
@@ -35,7 +48,7 @@ unsigned prim_string_append(unsigned argc, unsigned *argv)
             free_string_append_lengths(lengths, stack_lengths);
             return TOK_ERROR;
         }
-        lengths[i] = strlen(s);
+        lengths[i] = *s ? scheme_utf8_byte_length(s) : 0;
         if (lengths[i] > SIZE_MAX - total - 1) {
             free_string_append_lengths(lengths, stack_lengths);
             show_error("string-append: result too large");
@@ -54,6 +67,8 @@ unsigned prim_string_append(unsigned argc, unsigned *argv)
     // Second pass: copy using cached lengths and memcpy
     char *pos = result;
     for (unsigned i = 0; i < argc; i++) {
+        if (lengths[i] == 0)
+            continue;
         memcpy(pos, GET_STRING_PTR(argv[i]), lengths[i]);
         pos += lengths[i];
     }
@@ -393,29 +408,47 @@ static void compose_codepoints(codepoint_buffer *buf)
 static unsigned make_string_from_codepoints(const codepoint_buffer *codepoints,
                                             const char *name)
 {
-    // No overflow: the buffer already holds four bytes per code point.
-    size_t total = 1;
-    char encoded[4];
-    size_t encoded_len;
+    // Short results fit in a scratch buffer and need only one encoding pass.
+    char scratch[CP_BUFFER_STACK_CAP * 4];
+    char *result = scratch;
+    if (codepoints->length > CP_BUFFER_STACK_CAP) {
+        // No overflow: the input already holds four bytes per code point.
+        size_t total = 1;
+        for (size_t i = 0; i < codepoints->length; i++) {
+            size_t width = scheme_utf8_scalar_width(codepoints->data[i]);
+            if (!width) {
+                show_error("%s: invalid Unicode scalar value", name);
+                return TOK_ERROR;
+            }
+            total += width;
+        }
+        result = checked_malloc_size(total);
+        if (!result) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+    }
+
+    char *out = result;
     for (size_t i = 0; i < codepoints->length; i++) {
-        if (!scheme_utf8_encode_scalar(codepoints->data[i], encoded,
-                                       &encoded_len)) {
+        size_t width;
+        if (!scheme_utf8_encode_scalar(codepoints->data[i], out, &width)) {
+            if (result != scratch)
+                free(result);
             show_error("%s: invalid Unicode scalar value", name);
             return TOK_ERROR;
         }
-        total += encoded_len;
+        out += width;
     }
-    char *result = checked_malloc_size(total);
-    if (!result) {
-        show_error("%s: out of memory", name);
-        return TOK_ERROR;
+    if (result == scratch) {
+        result = checked_string_copy_len(scratch, (size_t)(out - scratch));
+        if (!result) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+    } else {
+        *out = '\0';
     }
-    char *out = result;
-    for (size_t i = 0; i < codepoints->length; i++) {
-        scheme_utf8_encode_scalar(codepoints->data[i], out, &encoded_len);
-        out += encoded_len;
-    }
-    *out = '\0';
     return make_string_immutable_owned(result);
 }
 
@@ -426,9 +459,19 @@ static unsigned normalized_string_value(unsigned arg, bool compatibility,
     if (!s)
         return TOK_ERROR;
 
+    size_t byte_len;
+    if (scheme_utf8_ascii_length(s, &byte_len)) {
+        char *copy = checked_string_copy_len(s, byte_len);
+        if (!copy) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+        return make_string_immutable_owned(copy);
+    }
+
+    byte_len = strlen(s);
     codepoint_buffer decomposed;
     cp_buffer_init(&decomposed);
-    size_t byte_len = strlen(s);
     size_t offset = 0;
     while (offset < byte_len) {
         uint32_t codepoint;
@@ -453,15 +496,50 @@ static unsigned normalized_string_value(unsigned arg, bool compatibility,
     return result;
 }
 
-static unsigned folded_string_value(unsigned arg, const char *name)
-{
-    char *s = require_string_ptr(arg, name);
-    if (!s)
-        return TOK_ERROR;
+typedef enum {
+    STRING_CASE_UP,
+    STRING_CASE_DOWN,
+    STRING_CASE_TITLE
+} string_case_mode;
 
+static unsigned ascii_cased_string(const char *s, size_t len,
+                                   string_case_mode mode,
+                                   const char *name)
+{
+    char *result = checked_malloc_size(len + 1);
+    if (!result) {
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
+    bool at_word_start = true;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        bool lower = ch >= 'a' && ch <= 'z';
+        bool upper = ch >= 'A' && ch <= 'Z';
+        bool want_upper = mode == STRING_CASE_UP ||
+                          (mode == STRING_CASE_TITLE && at_word_start);
+        if (want_upper && lower)
+            ch += 'A' - 'a';
+        else if (!want_upper && upper)
+            ch += 'a' - 'A';
+        result[i] = ch;
+        if (mode == STRING_CASE_TITLE) {
+            if (lower || upper)
+                at_word_start = false;
+            else if (!unicode_is_case_ignorable((unsigned char)ch))
+                at_word_start = true;
+        }
+    }
+    result[len] = '\0';
+    return make_string_immutable_owned(result);
+}
+
+unsigned string_foldcase_non_ascii(const char *s)
+{
+    const char *name = "string-foldcase";
+    size_t byte_len = strlen(s);
     codepoint_buffer folded;
     cp_buffer_init(&folded);
-    size_t byte_len = strlen(s);
     size_t offset = 0;
     while (offset < byte_len) {
         uint32_t codepoint;
@@ -492,11 +570,18 @@ static unsigned folded_string_value(unsigned arg, const char *name)
     return result;
 }
 
-typedef enum {
-    STRING_CASE_UP,
-    STRING_CASE_DOWN,
-    STRING_CASE_TITLE
-} string_case_mode;
+static unsigned folded_string_value(unsigned arg)
+{
+    const char *name = "string-foldcase";
+    const char *s = require_string_ptr(arg, name);
+    if (!s)
+        return TOK_ERROR;
+
+    size_t byte_len;
+    if (scheme_utf8_ascii_length(s, &byte_len))
+        return ascii_cased_string(s, byte_len, STRING_CASE_DOWN, name);
+    return string_foldcase_non_ascii(s);
+}
 
 static bool final_sigma_context(const codepoint_buffer *input, size_t index)
 {
@@ -553,10 +638,10 @@ static bool append_case_mapping(codepoint_buffer *out, uint32_t codepoint,
     return true;
 }
 
-static bool decode_string_to_codepoints(const char *s, codepoint_buffer *out,
+static bool decode_string_to_codepoints(const char *s, size_t byte_len,
+                                       codepoint_buffer *out,
                                         const char *name)
 {
-    size_t byte_len = strlen(s);
     size_t offset = 0;
     while (offset < byte_len) {
         uint32_t codepoint;
@@ -579,9 +664,14 @@ static unsigned cased_string_value(unsigned arg, string_case_mode mode,
     if (!s)
         return TOK_ERROR;
 
+    size_t byte_len;
+    if (scheme_utf8_ascii_length(s, &byte_len))
+        return ascii_cased_string(s, byte_len, mode, name);
+
+    byte_len = strlen(s);
     codepoint_buffer input;
     cp_buffer_init(&input);
-    if (!decode_string_to_codepoints(s, &input, name)) {
+    if (!decode_string_to_codepoints(s, byte_len, &input, name)) {
         cp_buffer_free(&input);
         return TOK_ERROR;
     }
@@ -606,8 +696,6 @@ static unsigned cased_string_value(unsigned arg, string_case_mode mode,
             show_error("%s: out of memory", name);
             return TOK_ERROR;
         }
-        if (mode != STRING_CASE_TITLE && unicode_is_cased(codepoint))
-            at_word_start = false;
     }
 
     unsigned result = make_string_from_codepoints(&mapped, name);
@@ -641,8 +729,7 @@ unsigned prim_string_normalize(unsigned prim_id, unsigned argc,
         compose = true;
         break;
     case PSTRFOLD:
-        name = "string-foldcase";
-        return folded_string_value(argv[0], name);
+        return folded_string_value(argv[0]);
     case PSTRUP:
         name = "string-upcase";
         return cased_string_value(argv[0], STRING_CASE_UP, name);

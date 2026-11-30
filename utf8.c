@@ -19,14 +19,16 @@ bool scheme_utf8_decode_next(const char *s, size_t byte_len, size_t *offset,
                              uint32_t *codepoint, const char **error_msg)
 {
     if (*offset >= byte_len) {
-        *error_msg = "invalid UTF-8 offset";
+        if (error_msg)
+            *error_msg = "invalid UTF-8 offset";
         return false;
     }
 
     const unsigned char *bytes = (const unsigned char *)s;
     unsigned char b0 = bytes[*offset];
     if (b0 == 0) {
-        *error_msg = "null character in string";
+        if (error_msg)
+            *error_msg = "null character in string";
         return false;
     }
     if (b0 < 0x80) {
@@ -37,11 +39,13 @@ bool scheme_utf8_decode_next(const char *s, size_t byte_len, size_t *offset,
 
     size_t needed = scheme_utf8_sequence_length(b0);
     if (needed == 0) {
-        *error_msg = "invalid UTF-8 leading byte";
+        if (error_msg)
+            *error_msg = "invalid UTF-8 leading byte";
         return false;
     }
     if (byte_len - *offset < needed) {
-        *error_msg = "truncated UTF-8 sequence";
+        if (error_msg)
+            *error_msg = "truncated UTF-8 sequence";
         return false;
     }
     // The lead byte keeps 7 - needed payload bits.
@@ -49,17 +53,19 @@ bool scheme_utf8_decode_next(const char *s, size_t byte_len, size_t *offset,
     for (size_t i = 1; i < needed; i++) {
         unsigned char b = bytes[*offset + i];
         if ((b & 0xC0) != 0x80) {
-            *error_msg = "invalid UTF-8 continuation byte";
+            if (error_msg)
+                *error_msg = "invalid UTF-8 continuation byte";
             return false;
         }
         value = (value << 6) | (uint32_t)(b & 0x3F);
     }
 
-    // Overlong two-byte forms are excluded by the lead bytes 0xC0 and 0xC1.
-    if ((needed == 3 && value < 0x800) ||
-        (needed == 4 && value < 0x10000) ||
-        !is_valid_unicode_scalar((int64_t)value)) {
-        *error_msg = "invalid UTF-8 sequence";
+    // Valid two-byte leads and a continuation already imply U+0080–U+07FF.
+    if (needed > 2 &&
+        (((needed == 3) ? value < 0x800 : value < 0x10000) ||
+         !is_valid_unicode_scalar((int64_t)value))) {
+        if (error_msg)
+            *error_msg = "invalid UTF-8 sequence";
         return false;
     }
 
@@ -77,6 +83,19 @@ bool scheme_utf8_count_range(const char *s, size_t byte_len, size_t *chars,
     while (offset < byte_len) {
         unsigned char b = (unsigned char)s[offset];
         if (b != 0 && b < 0x80) {
+            // A word containing only nonzero ASCII bytes contributes one
+            // character per byte. memcpy also permits unaligned ranges.
+            uint64_t word;
+            if (byte_len - offset >= sizeof(word)) {
+                memcpy(&word, s + offset, sizeof(word));
+                const uint64_t ones = UINT64_C(0x0101010101010101);
+                const uint64_t high = UINT64_C(0x8080808080808080);
+                if (!((word | ((word - ones) & ~word)) & high)) {
+                    offset += sizeof(word);
+                    count += sizeof(word);
+                    continue;
+                }
+            }
             offset++;
         } else {
             uint32_t codepoint;
@@ -103,12 +122,49 @@ bool scheme_utf8_count_range(const char *s, size_t byte_len, size_t *chars,
 #define STRING_INFO_ASCII 0x80000000u
 #define STRING_INFO_COUNT_MASK 0x7FFFFFFFu
 
+size_t scheme_utf8_byte_length(const char *s)
+{
+    unsigned *slot = string_buffer_info_slot(s, NULL);
+    if (slot && (*slot & STRING_INFO_ASCII))
+        return (*slot & STRING_INFO_COUNT_MASK) - 1;
+    return strlen(s);
+}
+
+bool scheme_utf8_ascii_length(const char *s, size_t *length)
+{
+    unsigned *slot = string_buffer_info_slot(s, NULL);
+    if (slot && *slot) {
+        if (!(*slot & STRING_INFO_ASCII))
+            return false;
+        if (length)
+            *length = (*slot & STRING_INFO_COUNT_MASK) - 1;
+        return true;
+    }
+
+    const char *end = s;
+    for (; *end; end++)
+        if ((unsigned char)*end >= 0x80)
+            return false;
+    size_t count = (size_t)(end - s);
+    if (slot && count < STRING_INFO_COUNT_MASK)
+        *slot = (unsigned)(count + 1) | STRING_INFO_ASCII;
+    if (length)
+        *length = count;
+    return true;
+}
+
+bool scheme_utf8_is_ascii(const char *s)
+{
+    return scheme_utf8_ascii_length(s, NULL);
+}
+
 // Character count and ASCII-ness of a registered buffer, computed at most
 // once. Returns false for unregistered pointers and invalid UTF-8, leaving
 // the caller to take the uncached path (which reports the error).
-static bool cached_string_info(const char *s, size_t *chars, bool *ascii)
+static bool cached_string_info(const char *s, size_t *chars, bool *ascii,
+                               uint64_t *generation)
 {
-    unsigned *slot = string_buffer_info_slot(s);
+    unsigned *slot = string_buffer_info_slot(s, generation);
     if (!slot)
         return false;
     if (*slot == 0) {
@@ -131,21 +187,21 @@ bool scheme_utf8_count_chars(const char *s, size_t *chars,
                              const char **error_msg)
 {
     bool ascii;
-    if (cached_string_info(s, chars, &ascii))
+    if (cached_string_info(s, chars, &ascii, NULL))
         return true;
     return scheme_utf8_count_range(s, strlen(s), chars, NULL, error_msg);
 }
 
-// The most recent index lookup in a non-ASCII buffer, so a left-to-right
-// loop of string-ref calls resumes from the previous character instead of
-// rescanning from the start. Valid while string_buffer_epoch is unchanged:
-// a buffer address can only be reused after its string is unregistered.
-static struct {
+// Keep the last lookup for two non-ASCII buffers so interleaved scans
+// can both resume. A generation distinguishes a reused buffer address.
+typedef struct {
     const char *s;
-    uint64_t epoch;
+    uint64_t generation;
     size_t index;
     size_t offset;
-} index_cursor;
+} utf8_index_cursor;
+
+static utf8_index_cursor recent_cursor, other_cursor;
 
 static size_t utf8_sequence_length(unsigned char lead)
 {
@@ -164,29 +220,48 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
 {
     size_t chars;
     bool ascii;
-    if (cached_string_info(s, &chars, &ascii)) {
+    uint64_t generation;
+    if (cached_string_info(s, &chars, &ascii, &generation)) {
         if (char_index > chars || (char_index == chars && !allow_end)) {
-            *error_msg = "index out of bounds";
+            if (error_msg)
+                *error_msg = "index out of bounds";
             return false;
         }
         if (ascii) {
             *byte_offset = char_index;
             return true;
         }
-        // The buffer was fully validated when its count was cached, so lead
-        // bytes alone give each character's length.
+        // The buffer was fully validated when its count was cached, so we
+        // can step by lead bytes or back over continuation bytes.
         size_t index = 0, offset = 0;
-        if (index_cursor.s == s && index_cursor.epoch == string_buffer_epoch &&
-            index_cursor.index <= char_index) {
-            index = index_cursor.index;
-            offset = index_cursor.offset;
+        if (recent_cursor.s != s) {
+            utf8_index_cursor previous = recent_cursor;
+            recent_cursor = other_cursor;
+            other_cursor = previous;
         }
-        for (; index < char_index; index++)
-            offset += utf8_sequence_length((unsigned char)s[offset]);
-        index_cursor.s = s;
-        index_cursor.epoch = string_buffer_epoch;
-        index_cursor.index = index;
-        index_cursor.offset = offset;
+        if (recent_cursor.s == s &&
+            recent_cursor.generation == generation) {
+            size_t cached = recent_cursor.index;
+            if (cached <= char_index || cached - char_index < char_index) {
+                index = cached;
+                offset = recent_cursor.offset;
+            }
+        }
+        if (char_index == chars && index != chars) {
+            // strlen can locate the terminator without decoding every lead
+            // byte. Retain the endpoint for subsequent backward lookups.
+            index = chars;
+            offset = strlen(s);
+        } else {
+            for (; index < char_index; index++)
+                offset += utf8_sequence_length((unsigned char)s[offset]);
+        }
+        for (; index > char_index; index--) {
+            do {
+                offset--;
+            } while (((unsigned char)s[offset] & 0xC0) == 0x80);
+        }
+        recent_cursor = (utf8_index_cursor){s, generation, index, offset};
         *byte_offset = offset;
         return true;
     }
@@ -205,32 +280,44 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
         *byte_offset = offset;
         return true;
     }
-    *error_msg = "index out of bounds";
+    if (error_msg)
+        *error_msg = "index out of bounds";
     return false;
+}
+
+size_t scheme_utf8_scalar_width(uint32_t codepoint)
+{
+    if (codepoint <= 0x7F)
+        return codepoint != 0;
+    if (!is_valid_unicode_scalar((int64_t)codepoint))
+        return 0;
+    if (codepoint <= 0x7FF)
+        return 2;
+    if (codepoint <= 0xFFFF)
+        return 3;
+    return 4;
 }
 
 bool scheme_utf8_encode_scalar(uint32_t codepoint, char out[4], size_t *len)
 {
-    if (codepoint == 0 || !is_valid_unicode_scalar((int64_t)codepoint))
+    size_t width = scheme_utf8_scalar_width(codepoint);
+    if (!width)
         return false;
-    if (codepoint <= 0x7F) {
+    if (width == 1) {
         out[0] = (char)codepoint;
-        *len = 1;
-    } else if (codepoint <= 0x7FF) {
+    } else if (width == 2) {
         out[0] = (char)(0xC0 | (codepoint >> 6));
         out[1] = (char)(0x80 | (codepoint & 0x3F));
-        *len = 2;
-    } else if (codepoint <= 0xFFFF) {
+    } else if (width == 3) {
         out[0] = (char)(0xE0 | (codepoint >> 12));
         out[1] = (char)(0x80 | ((codepoint >> 6) & 0x3F));
         out[2] = (char)(0x80 | (codepoint & 0x3F));
-        *len = 3;
     } else {
         out[0] = (char)(0xF0 | (codepoint >> 18));
         out[1] = (char)(0x80 | ((codepoint >> 12) & 0x3F));
         out[2] = (char)(0x80 | ((codepoint >> 6) & 0x3F));
         out[3] = (char)(0x80 | (codepoint & 0x3F));
-        *len = 4;
     }
+    *len = width;
     return true;
 }

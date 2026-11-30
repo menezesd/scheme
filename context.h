@@ -127,6 +127,9 @@ unsigned alloc(void);
 
 // Allocate a cons cell with given car and cdr
 unsigned alloc_cons(unsigned car_val, unsigned cdr_val);
+// The caller keeps argv entries rooted across allocation.
+unsigned make_list_from_argv(unsigned argc, const unsigned *argv);
+unsigned list_reverse_copy(unsigned list);
 
 // Shadow stack of GC roots: addresses of C variables holding cell indices,
 // which every collection updates in place. gc_protect pushes one, and
@@ -259,6 +262,8 @@ void free_bignum_cell(unsigned x);
 
 // Validate the malloc-backed hash table payload before walking buckets.
 bool hash_table_data_well_formed(const hash_table_data *ht);
+// Free entries in a validated table while retaining its bucket storage.
+void hash_table_clear_entries(hash_table_data *table);
 
 // ============================================================================
 // Fixnum Boxing
@@ -280,10 +285,25 @@ static inline unsigned ensure_boxed(unsigned val)
 // Create a character cell
 unsigned make_char(int c);
 
-bool is_valid_unicode_scalar(int64_t code);
+static inline bool is_valid_unicode_scalar(int64_t code)
+{
+    return code >= 0 && code <= 0x10FFFF &&
+           !(code >= 0xD800 && code <= 0xDFFF);
+}
 
 // Create a vector with given length and fill value
 unsigned make_vector(unsigned len, unsigned fill);
+// Initialize every element before another Scheme allocation.
+unsigned alloc_vector(unsigned len);
+// The caller keeps the argument slots rooted across allocation.
+unsigned make_vector_from_rooted_argv(unsigned len, const unsigned *argv);
+unsigned make_vector_from_argv(unsigned len, unsigned *argv);
+unsigned make_vector_from_list(unsigned list, const char *name);
+unsigned make_vector_from_vectors(unsigned argc, unsigned *argv);
+// The caller keeps the vector slots rooted across allocation.
+unsigned make_vector_from_rooted_vectors(unsigned argc, unsigned *argv);
+// The caller validates the source vector and the half-open range.
+unsigned make_vector_slice(unsigned source, unsigned start, unsigned end);
 
 // Get vector length
 unsigned vector_len(unsigned vec);
@@ -494,6 +514,9 @@ bool list_length_checked(unsigned lst, unsigned *len_out, const char *name);
 bool proper_list_silent(unsigned x);
 
 // Check whether following a pair's CDR chain would loop.
+unsigned last_pair(unsigned list);
+// Count pair cells and return the final tail. Returns false on a cycle.
+bool pair_chain_length_and_tail(unsigned lst, unsigned *len, unsigned *tail);
 bool pair_chain_is_circular(unsigned x);
 
 // Validate proper-list arity for special forms.
@@ -503,6 +526,9 @@ bool syntax_arity_checked(unsigned form, unsigned min_args, unsigned max_args,
 // Validate that a datum is an identifier usable as a binding name.
 bool identifier_valid(unsigned x);
 
+// Validate lambda formals and optionally return their fixed count and rest name.
+bool lambda_params_validate(unsigned params, unsigned *fixed_count,
+                            unsigned *rest_param);
 // Validate lambda formal parameter syntax.
 bool lambda_params_valid(unsigned params);
 
@@ -513,7 +539,7 @@ bool binding_list_valid(unsigned bindings, const char *name);
 bool let_binding_has_value(unsigned binding);
 // Split a valid let binding list ((var init) ...) into fresh lists of its
 // variables and of its inits. The caller roots *vars and *inits.
-void let_bindings_split(unsigned bindings, unsigned *vars, unsigned *inits);
+unsigned let_bindings_split(unsigned bindings, unsigned *vars, unsigned *inits);
 
 // Check whether binding/parameter lists bind the identifier with this atom ID.
 bool binding_list_binds_id(unsigned binding_list, int64_t id);
@@ -543,6 +569,7 @@ static inline unsigned list_last(unsigned lst)
 // Check argument count
 
 // Append element to list being built (modifies head/tail pointers)
+unsigned list_copy(unsigned list);
 void list_append(unsigned *head, unsigned *tail, unsigned elem);
 bool list_append_copy(unsigned *head, unsigned *tail, unsigned list,
                       const char *name);
@@ -575,20 +602,24 @@ void bignum_register(bignum *bn);
 void bignum_unregister(bignum *bn);
 bool bignum_is_registered(const bignum *bn);
 extern uint64_t string_buffer_epoch;
+bool string_buffer_generation(const char *string, uint64_t *generation);
 void string_register(char *string);
 void string_unregister(char *string);
 bool string_is_registered(const char *string);
 // Per-buffer cache slot used by utf8.c to remember a string's character count
 // and whether it is all ASCII. NULL unless string is the start of a
 // registered string buffer. Zero means nothing is cached yet.
-unsigned *string_buffer_info_slot(const char *string);
+unsigned *string_buffer_info_slot(const char *string, uint64_t *generation);
 void string_view_register(string_view_data *view);
 void string_view_unregister(string_view_data *view);
 bool string_view_is_registered(const string_view_data *view);
 bool string_cell_is_view(unsigned value);
 char *string_cell_data(unsigned value);
 bool string_cell_is_immutable(unsigned value);
-void string_views_refresh(unsigned parent);
+void string_views_refresh(unsigned parent, size_t start, size_t end);
+// Propagate an edit that preserves this character's UTF-8 width.
+void string_views_replace_char(unsigned parent, size_t index,
+                               const char *bytes, size_t width);
 void string_mark_immutable(char *string);
 bool string_is_immutable(const char *string);
 void vector_register(vector_data *vector);
@@ -678,6 +709,18 @@ static inline void vector_set_elem(unsigned vec, unsigned idx, unsigned value)
 {
     write_barrier(vec, value);
     vector_data_ptr(vec)[idx] = value;
+}
+
+static inline void vector_fill_range(unsigned vec, unsigned start,
+                                     unsigned end, unsigned value)
+{
+    if (start == end)
+        return;
+    unsigned *data = vector_data_ptr(vec);
+    // The remembered set tracks the vector cell, not individual elements.
+    write_barrier(vec, value);
+    for (unsigned i = start; i < end; i++)
+        data[i] = value; // lint-gc: ok the entire vector was marked above
 }
 
 // Check if a cell is in the nursery

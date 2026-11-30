@@ -31,6 +31,8 @@ unsigned prim_append(unsigned argc, unsigned *argv)
 {
     if (argc == 0)
         return 0;
+    if (argc == 1)
+        return argv[0];
     GC_GUARD;
     // Any list argument may be moved while the copied spines are allocated.
     // Root the complete argument vector before the first allocation so both
@@ -42,17 +44,8 @@ unsigned prim_append(unsigned argc, unsigned *argv)
     gc_protect(&tail);
 
     for (unsigned i = 0; i + 1 < argc; i++) {
-        // list_length_checked rejects improper and circular lists, so the
-        // walk below always ends at the empty list
-        unsigned lst = argv[i];
-        if (!list_length_checked(lst, NULL, "append"))
+        if (!list_append_copy(&result, &tail, argv[i], "append"))
             return TOK_ERROR;
-        gc_protect(&lst);
-        while (IS_PAIR(lst)) {
-            list_append(&result, &tail, car(lst));
-            lst = cdr(lst);
-        }
-        gc_unprotect(1);
     }
 
     unsigned last = argv[argc - 1];
@@ -65,16 +58,7 @@ unsigned prim_append(unsigned argc, unsigned *argv)
 unsigned prim_reverse(unsigned argc, unsigned *argv)
 {
     (void)argc; // apply_primitive_argv checked the count
-    GC_GUARD;
-    unsigned lst = argv[0];
-    if (!list_length_checked(lst, NULL, "reverse"))
-        return TOK_ERROR;
-    unsigned result = 0;
-    gc_protect(&lst);
-    gc_protect(&result);
-    for (; IS_PAIR(lst); lst = cdr(lst))
-        result = alloc_cons(car(lst), result);
-    return result;
+    return list_reverse_copy(argv[0]);
 }
 
 // ============================================================================
@@ -124,29 +108,6 @@ unsigned prim_cxr(unsigned prim_id, unsigned argc, unsigned *argv)
 // ============================================================================
 // memq, memv, member, assq, assv, assoc
 // ============================================================================
-
-// equal? where the first level decides it, else deep_equal. deep_equal makes
-// the same first-level decisions, but mallocs a worklist on every call.
-static inline bool values_equal(unsigned a, unsigned b)
-{
-    if (a == b)
-        return true;
-    if (a == 0 || b == 0)
-        return false;
-    if (IS_FIXNUM(a) || IS_FIXNUM(b))
-        return deep_equal(a, b);
-    if (!IS_CELL(a) || !IS_CELL(b) || CELL_TYPE(a) != CELL_TYPE(b))
-        return false;
-    switch (CELL_TYPE(a)) {
-    case BT_NUM:
-    case BT_CHAR:
-    case BT_ATOM:
-    case BT_INEXACT:
-        return CELL_ID(a) == CELL_ID(b);
-    default:
-        return deep_equal(a, b);
-    }
-}
 
 typedef enum { MATCH_IDENTITY, MATCH_EQ, MATCH_EQV, MATCH_EQUAL } match_kind;
 
@@ -206,7 +167,7 @@ static inline bool keys_match(match_kind kind, unsigned key, unsigned x)
     case MATCH_EQV:
         return values_eqv(key, x);
     default:
-        return values_equal(key, x);
+        return deep_equal(key, x);
     }
 }
 

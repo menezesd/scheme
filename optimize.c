@@ -78,6 +78,7 @@ unsigned instruction_size(unsigned op)
     case OP_LOCAL_GET:
     case OP_LOCAL_SET:
     case OP_LOCAL_SET_VOID:
+    case OP_LISTN:
     case OP_RESERVE_LOCALS:
     case OP_CONST:
     case OP_DEFINE:
@@ -674,6 +675,7 @@ static const char *opcode_names[] = {
     [OP_LIST1] = "LIST1",
     [OP_LIST2] = "LIST2",
     [OP_LIST3] = "LIST3",
+    [OP_LISTN] = "LISTN",
     [OP_JUMPIFNULL] = "JUMPIFNULL",
     [OP_JUMPIFNOTNULL] = "JUMPIFNOTNULL",
     [OP_JUMPIFZERO] = "JUMPIFZERO",
@@ -847,6 +849,7 @@ void disassemble(code_object *code, const char *name)
         case OP_LOCAL_SET:
         case OP_LOCAL_SET_VOID:
         case OP_RESERVE_LOCALS:
+        case OP_LISTN:
             printf(" %u", code->code[start + 1]);
             break;
         case OP_JUMP:

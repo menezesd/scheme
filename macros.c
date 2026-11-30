@@ -1244,12 +1244,11 @@ static bool ellipsis_vars_iteration_count(unsigned ellipsis_vars,
             show_error("syntax-rules: invalid ellipsis bindings");
             return false;
         }
-        unsigned values = cdr(binding);
-        if (!proper_list_silent(values)) {
+        unsigned count, tail;
+        if (!pair_chain_length_and_tail(cdr(binding), &count, &tail) || tail) {
             show_error("syntax-rules: invalid ellipsis bindings");
             return false;
         }
-        unsigned count = list_length(values);
         if (!have_count) {
             expected = count;
             have_count = true;
@@ -1475,49 +1474,29 @@ static unsigned unwrap_protected(unsigned expr, bool preserve_identifiers)
 
     if (IS_VECTOR(expr)) {
         unsigned len = vector_len(expr);
-        bool changed = false;
-
-        for (unsigned i = 0; i < len && !changed; i++) {
-            // Refresh data pointer - GC may have moved expr
-            unsigned *data = vector_data_ptr(expr);
-            unsigned orig = data[i];
-            gc_protect(&orig);
-            unsigned unwrapped = unwrap_protected(orig, preserve_identifiers);
-            if (unwrapped == TOK_ERROR)
-                return TOK_ERROR;
-            if (unwrapped != orig)
-                changed = true;
-            gc_unprotect(1);
-        }
-
-        if (!changed) {
-            return expr;
-        }
-
-        // Protect expr across allocation - GC may move vectors
-        gc_protect(&expr);
-        unsigned new_vec = make_vector(len, 0);
-        if (new_vec == TOK_ERROR) {
-            gc_unprotect(1);
-            return TOK_ERROR;
-        }
+        unsigned new_vec = 0;
         gc_protect(&new_vec);
         for (unsigned i = 0; i < len; i++) {
-            // Refresh data pointers - GC may have moved vectors
-            unsigned *data = vector_data_ptr(expr);
-            unsigned elem = data[i];
-            unsigned unwrapped = unwrap_protected(elem, preserve_identifiers);
-            if (unwrapped == TOK_ERROR) {
-                gc_unprotect(2);
+            unsigned orig = vector_data_ptr(expr)[i];
+            gc_protect(&orig);
+            unsigned mapped = unwrap_protected(orig, preserve_identifiers);
+            if (mapped == TOK_ERROR)
                 return TOK_ERROR;
+            if (!new_vec && mapped != orig) {
+                // The prefix already matched the original vector.
+                gc_protect(&mapped);
+                new_vec = make_vector(len, 0);
+                if (new_vec == TOK_ERROR)
+                    return TOK_ERROR;
+                gc_unprotect(1);
+                for (unsigned j = 0; j < i; j++)
+                    vector_set_elem(new_vec, j, vector_data_ptr(expr)[j]);
             }
-            // Through the write barrier: new_vec may have been promoted by a
-            // collection during the recursive call, and a raw store would hide
-            // this nursery element from the next minor GC.
-            vector_set_elem(new_vec, i, unwrapped);
+            if (new_vec)
+                vector_set_elem(new_vec, i, mapped);
+            gc_unprotect(1);
         }
-        gc_unprotect(2);
-        return new_vec;
+        return new_vec ? new_vec : expr;
     }
 
     return expr;
@@ -1811,37 +1790,30 @@ static unsigned map_quasiquote(unsigned tmpl, unsigned depth,
 
     if (IS_VECTOR(tmpl)) {
         unsigned len = vector_len(tmpl);
-        bool changed = false;
-        for (unsigned i = 0; i < len && !changed; i++) {
+        unsigned new_vec = 0;
+        gc_protect(&new_vec);
+        for (unsigned i = 0; i < len; i++) {
             unsigned orig = vector_data_ptr(tmpl)[i];
             gc_protect(&orig);
             unsigned mapped =
                 map_quasiquote(orig, depth, unquoted, arg, no_nesting_id);
             if (mapped == TOK_ERROR)
                 return TOK_ERROR;
-            if (mapped != orig)
-                changed = true;
+            if (!new_vec && mapped != orig) {
+                // The prefix already matched the original vector.
+                gc_protect(&mapped);
+                new_vec = make_vector(len, 0);
+                if (new_vec == TOK_ERROR)
+                    return TOK_ERROR;
+                gc_unprotect(1);
+                for (unsigned j = 0; j < i; j++)
+                    vector_set_elem(new_vec, j, vector_data_ptr(tmpl)[j]);
+            }
+            if (new_vec)
+                vector_set_elem(new_vec, i, mapped);
             gc_unprotect(1);
         }
-        if (!changed)
-            return tmpl;
-
-        unsigned new_vec = make_vector(len, 0);
-        if (new_vec == TOK_ERROR)
-            return TOK_ERROR;
-        gc_protect(&new_vec);
-        for (unsigned i = 0; i < len; i++) {
-            unsigned elem = vector_data_ptr(tmpl)[i];
-            unsigned mapped =
-                map_quasiquote(elem, depth, unquoted, arg, no_nesting_id);
-            if (mapped == TOK_ERROR)
-                return TOK_ERROR;
-            // Through the write barrier: new_vec may have been promoted by a
-            // collection during the recursive call, and a raw store would hide
-            // this nursery element from the next minor GC.
-            vector_set_elem(new_vec, i, mapped);
-        }
-        return new_vec;
+        return new_vec ? new_vec : tmpl;
     }
 
     return tmpl;
@@ -3640,41 +3612,27 @@ static unsigned hygienize_template(unsigned tmpl, unsigned bindings)
 
     if (IS_VECTOR(tmpl)) {
         unsigned len = vector_len(tmpl);
-        bool changed = false;
-
-        for (unsigned i = 0; i < len && !changed; i++) {
-            // Refresh data pointer - GC may have moved tmpl
-            unsigned *data = vector_data_ptr(tmpl);
-            unsigned orig = data[i];
-            gc_protect(&orig);
-            unsigned h = hygienize_template(orig, bindings);
-            if (h == TOK_ERROR)
-                return TOK_ERROR;
-            if (h != orig)
-                changed = true;
-            gc_unprotect(1);
-        }
-
-        if (!changed)
-            return tmpl;
-
-        unsigned new_vec = make_vector(len, 0);
-        if (new_vec == TOK_ERROR)
-            return TOK_ERROR;
+        unsigned new_vec = 0;
         gc_protect(&new_vec);
         for (unsigned i = 0; i < len; i++) {
-            // Refresh data pointers - GC may have moved vectors
-            unsigned *data = vector_data_ptr(tmpl);
-            unsigned elem = data[i];
-            unsigned hygienized = hygienize_template(elem, bindings);
-            if (hygienized == TOK_ERROR)
+            unsigned mapped =
+                hygienize_template(vector_data_ptr(tmpl)[i], bindings);
+            if (mapped == TOK_ERROR)
                 return TOK_ERROR;
-            // Through the write barrier: new_vec may have been promoted by a
-            // collection during the recursive call, and a raw store would hide
-            // this nursery element from the next minor GC.
-            vector_set_elem(new_vec, i, hygienized);
+            if (!new_vec && mapped != vector_data_ptr(tmpl)[i]) {
+                // The prefix already matched the original vector.
+                gc_protect(&mapped);
+                new_vec = make_vector(len, 0);
+                if (new_vec == TOK_ERROR)
+                    return TOK_ERROR;
+                gc_unprotect(1);
+                for (unsigned j = 0; j < i; j++)
+                    vector_set_elem(new_vec, j, vector_data_ptr(tmpl)[j]);
+            }
+            if (new_vec)
+                vector_set_elem(new_vec, i, mapped);
         }
-        return new_vec;
+        return new_vec ? new_vec : tmpl;
     }
 
     return tmpl;
@@ -3684,33 +3642,22 @@ static unsigned hygienize_template(unsigned tmpl, unsigned bindings)
 // Template Expansion
 // ============================================================================
 
-// Fresh list of a vector's elements.
-static unsigned vector_to_list_copy(unsigned vec)
+// Join a vector prefix and a proper list suffix into a fresh vector.
+static unsigned template_vector_with_suffix(unsigned prefix, unsigned suffix)
 {
     GC_GUARD;
-    gc_protect(&vec);
-    unsigned list = 0;
-    gc_protect(&list);
-    for (unsigned i = vector_len(vec); i > 0; i--) {
-        list = alloc_cons(vector_data_ptr(vec)[i - 1], list);
-        if (list == TOK_ERROR)
-            return TOK_ERROR;
-    }
-    return list;
-}
-
-// Fresh vector of a proper list's elements.
-static unsigned list_to_vector_copy(unsigned list)
-{
-    GC_GUARD;
-    gc_protect(&list);
-    unsigned vec = make_vector(list_length(list), 0);
+    gc_protect(&prefix);
+    gc_protect(&suffix);
+    unsigned prefix_len = prefix ? vector_len(prefix) : 0;
+    unsigned vec = alloc_vector(prefix_len + list_length(suffix));
     if (vec == TOK_ERROR)
         return TOK_ERROR;
-    gc_protect(&vec);
-    unsigned i = 0;
-    for (unsigned p = list; IS_PAIR(p); p = cdr(p))
-        vector_set_elem(vec, i++, car(p)); // no allocation in this loop
+    unsigned *data = vector_data_ptr(vec);
+    if (prefix_len)
+        memcpy(data, vector_data_ptr(prefix), prefix_len * sizeof(*data));
+    unsigned i = prefix_len;
+    for (; IS_PAIR(suffix); suffix = cdr(suffix))
+        data[i++] = car(suffix);
     return vec;
 }
 
@@ -3793,49 +3740,49 @@ unsigned syntax_expand(unsigned tmpl, unsigned bindings, unsigned mark,
             gc_protect(&elem_tmpl);
             gc_protect(&rest_tmpl);
 
+            // Keep one private cursor per variable instead of restarting
+            // at the head of each match list for every repetition.
+            unsigned cursors = 0;
+            gc_protect(&cursors);
+            if (iter_count) {
+                GC_GUARD;
+                unsigned cursor_tail = 0, ev = ellipsis_vars;
+                gc_protect(&cursor_tail);
+                gc_protect(&ev);
+                for (; ev; ev = cdr(ev)) {
+                    unsigned key = ellipsis_element_key(caar(ev));
+                    unsigned cursor = alloc_cons(key, cdr(car(ev)));
+                    list_append(&cursors, &cursor_tail, cursor);
+                }
+            }
+
             for (unsigned i = 0; i < iter_count; i++) {
-                // Create iteration bindings for ALL ellipsis variables
                 unsigned iter_bindings = bindings;
                 gc_protect(&iter_bindings);
-
-                // For each ellipsis variable, bind to i-th value
-                unsigned ev = ellipsis_vars;
+                unsigned ev = cursors;
                 gc_protect(&ev);
-                while (ev) {
-                    unsigned binding = car(ev);
-                    unsigned values = cdr(binding);
-
-                    // Get i-th value
-                    unsigned val = values;
-                    for (unsigned j = 0; j < i && val; j++)
-                        val = cdr(val);
-                    if (val)
-                        val = car(val);
-
-                    gc_protect(&val);
-                    // The element is one ellipsis shallower than its sequence
-                    unsigned var = ellipsis_element_key(car(binding));
-                    gc_protect(&var);
-                    unsigned new_binding = alloc_cons(var, val);
-                    gc_protect(&new_binding);
+                for (; ev; ev = cdr(ev)) {
+                    unsigned cursor = car(ev);
+                    unsigned values = cdr(cursor);
+                    unsigned val = car(values);
+                    cell_set_cdr(cursor, cdr(values));
+                    unsigned new_binding = alloc_cons(car(cursor), val);
                     iter_bindings = alloc_cons(new_binding, iter_bindings);
-                    gc_unprotect(3);
-                    ev = cdr(ev);
                 }
                 gc_unprotect(1);
 
                 unsigned expanded =
                     syntax_expand(elem_tmpl, iter_bindings, mark, ellipsis_id);
                 if (expanded == TOK_ERROR) {
-                    gc_unprotect(8);
+                    gc_unprotect(9);
                     return TOK_ERROR;
                 }
                 gc_protect(&expanded);
                 list_append(&result, &result_tail, expanded);
                 gc_unprotect(2); // expanded, iter_bindings
             }
-            gc_unprotect(5); // rest_tmpl, elem_tmpl, result_tail, result,
-                             // ellipsis_vars
+            gc_unprotect(6); // cursors, rest_tmpl, elem_tmpl, result_tail,
+                             // result, ellipsis_vars
 
             // Append expanded rest
             gc_protect(&result);
@@ -3911,55 +3858,47 @@ unsigned syntax_expand(unsigned tmpl, unsigned bindings, unsigned mark,
         }
     }
 
-    // Vector template - expand each element
     if (IS_VECTOR(tmpl)) {
         unsigned len = vector_len(tmpl);
-        unsigned *data = vector_data_ptr(tmpl);
-
-        bool has_ellipsis = false;
-        for (unsigned i = 0; i < len && !has_ellipsis; i++)
-            has_ellipsis = syntax_is_ellipsis(data[i], ellipsis_id);
-
-        if (has_ellipsis) {
-            // #(t ...) is (t ...) as a vector. Expanding the element list
-            // with the list path reuses its handling of any number of
-            // ellipses, each followed by further elements - the old
-            // vector-only path honoured just the first ellipsis. The
-            // validator rejects a leading ellipsis, so the list cannot
-            // read as an escape (... t).
-            unsigned elems = vector_to_list_copy(tmpl);
-            if (elems == TOK_ERROR) {
+        unsigned first_ellipsis = 0;
+        while (first_ellipsis < len &&
+               !syntax_is_ellipsis(vector_data_ptr(tmpl)[first_ellipsis],
+                                   ellipsis_id))
+            first_ellipsis++;
+        bool has_ellipsis = first_ellipsis < len;
+        // Keep the first repeated element with its ellipsis in the suffix.
+        unsigned prefix_len = has_ellipsis && first_ellipsis
+                                  ? first_ellipsis - 1 : first_ellipsis;
+        unsigned prefix = 0;
+        if (prefix_len || !has_ellipsis) {
+            prefix = make_vector(prefix_len, 0);
+            if (prefix == TOK_ERROR) {
                 gc_unprotect(2);
                 return TOK_ERROR;
             }
-            unsigned expanded = syntax_expand(elems, bindings, mark,
-                                              ellipsis_id);
-            gc_unprotect(2); // bindings, tmpl
-            if (expanded == TOK_ERROR)
-                return TOK_ERROR;
-            return list_to_vector_copy(expanded);
         }
-
-        // No ellipsis - expand each element
-        unsigned result = make_vector(len, 0);
-        if (result == TOK_ERROR) {
-            gc_unprotect(2);
-            return TOK_ERROR;
-        }
-        gc_protect(&result); // Protect result from GC
-        for (unsigned i = 0; i < len; i++) {
-            // Refresh pointers - GC may have moved vectors
-            data = vector_data_ptr(tmpl);
-            unsigned elem = data[i];
-            unsigned expanded = syntax_expand(elem, bindings, mark, ellipsis_id);
+        gc_protect(&prefix);
+        for (unsigned i = 0; i < prefix_len; i++) {
+            unsigned expanded = syntax_expand(vector_data_ptr(tmpl)[i],
+                                              bindings, mark, ellipsis_id);
             if (expanded == TOK_ERROR) {
                 gc_unprotect(3);
                 return TOK_ERROR;
             }
-            // Write barrier required - see unwrap_protected.
-            vector_set_elem(result, i, expanded);
+            vector_set_elem(prefix, i, expanded);
         }
-        gc_unprotect(3); // result, tmpl, bindings
+        if (!has_ellipsis) {
+            gc_unprotect(3);
+            return prefix;
+        }
+        // The list expander already handles any number of ellipsis groups.
+        unsigned elems = make_list_from_argv(len - prefix_len,
+                                             vector_data_ptr(tmpl) + prefix_len);
+        unsigned expanded = syntax_expand(elems, bindings, mark, ellipsis_id);
+        unsigned result = expanded == TOK_ERROR
+                              ? TOK_ERROR
+                              : template_vector_with_suffix(prefix, expanded);
+        gc_unprotect(3);
         return result;
     }
 
@@ -4387,15 +4326,25 @@ static unsigned freeze_pattern_atoms(unsigned pat, unsigned map)
         return alloc_cons(a, d);
     }
     if (IS_VECTOR(pat)) {
-        unsigned as_list = vector_to_list_copy(pat);
-        if (as_list == TOK_ERROR)
-            return TOK_ERROR;
-        gc_protect(&as_list);
-        unsigned frozen = freeze_pattern_atoms(as_list, map);
-        if (frozen == as_list)
-            return pat;
+        unsigned result = 0, frozen = 0;
+        gc_protect(&result);
         gc_protect(&frozen);
-        return list_to_vector_copy(frozen);
+        unsigned len = vector_len(pat);
+        for (unsigned i = 0; i < len; i++) {
+            frozen = freeze_pattern_atoms(vector_data_ptr(pat)[i], map);
+            if (frozen == TOK_ERROR)
+                return TOK_ERROR;
+            if (!result && frozen != vector_data_ptr(pat)[i]) {
+                result = make_vector(len, 0);
+                if (result == TOK_ERROR)
+                    return TOK_ERROR;
+                for (unsigned j = 0; j < i; j++)
+                    vector_set_elem(result, j, vector_data_ptr(pat)[j]);
+            }
+            if (result)
+                vector_set_elem(result, i, frozen);
+        }
+        return result ? result : pat;
     }
     return pat;
 }
@@ -4421,11 +4370,10 @@ static unsigned pattern_var_alist(unsigned pattern, unsigned literals,
         return pattern_var_alist(cdr(pattern), literals, ellipsis_id, alist);
     }
     if (IS_VECTOR(pattern)) {
-        unsigned as_list = vector_to_list_copy(pattern);
-        if (as_list == TOK_ERROR)
-            return alist;
-        gc_protect(&as_list);
-        return pattern_var_alist(as_list, literals, ellipsis_id, alist);
+        unsigned len = vector_len(pattern);
+        for (unsigned i = 0; i < len; i++)
+            alist = pattern_var_alist(vector_data_ptr(pattern)[i], literals,
+                                      ellipsis_id, alist);
     }
     return alist;
 }
@@ -4607,15 +4555,16 @@ static unsigned datum_without_core_aliases(unsigned datum)
         return head;
     }
     if (IS_VECTOR(datum)) {
-        unsigned as_list = vector_to_list_copy(datum);
-        if (as_list == TOK_ERROR)
+        unsigned len = vector_len(datum);
+        unsigned result = make_vector(len, 0);
+        if (result == TOK_ERROR)
             return datum;
-        gc_protect(&as_list);
-        unsigned stripped = datum_without_core_aliases(as_list);
-        if (stripped == as_list)
-            return datum;
-        gc_protect(&stripped);
-        return list_to_vector_copy(stripped);
+        gc_protect(&result);
+        for (unsigned i = 0; i < len; i++) {
+            unsigned elem = datum_without_core_aliases(vector_data_ptr(datum)[i]);
+            vector_set_elem(result, i, elem);
+        }
+        return result;
     }
     return datum;
 }

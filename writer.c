@@ -481,7 +481,14 @@ static void write_obj_fp(unsigned s, bool with_quotes, FILE *fp);
 static void write_escaped(FILE *fp, const char *s, char delim)
 {
     fputc(delim, fp);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    const unsigned char *start = (const unsigned char *)s;
+    const unsigned char *p = start;
+    for (; *p; p++) {
+        if (*p >= 0x20 && *p != 0x7f && *p != '\\' &&
+            *p != (unsigned char)delim)
+            continue;
+        if (p != start)
+            fwrite(start, 1, (size_t)(p - start), fp);
         switch (*p) {
         case '\\':
             fputs("\\\\", fp);
@@ -505,14 +512,15 @@ static void write_escaped(FILE *fp, const char *s, char delim)
             if (*p == (unsigned char)delim) {
                 fputc('\\', fp);
                 fputc(delim, fp);
-            } else if (*p < 0x20 || *p == 0x7f) {
-                fprintf(fp, "\\x%02X;", *p);
             } else {
-                fputc(*p, fp);
+                fprintf(fp, "\\x%02X;", *p);
             }
             break;
         }
+        start = p + 1;
     }
+    if (p != start)
+        fwrite(start, 1, (size_t)(p - start), fp);
     fputc(delim, fp);
 }
 
@@ -539,23 +547,32 @@ static bool symbol_looks_numeric(const char *s)
            (s[0] == '.' && s[1] >= '0' && s[1] <= '9');
 }
 
-// True if the default fold-case reader would read this name back as a
-// different symbol, so it must be pipe-escaped for a faithful round-trip
-static bool symbol_folds_differently(const char *s)
+static bool symbol_needs_escape(const char *s)
 {
-    size_t len = strlen(s);
+    if (!s[0] || symbol_looks_numeric(s))
+        return true;
+    // Leading '.' lexes as the dotted-pair marker (only "..." reads back).
+    if ((s[0] == '.' && strcmp(s, "...") != 0) || s[0] == '#')
+        return true;
+
+    size_t len = 0;
     size_t offset = 0;
-    while (offset < len) {
+    while (s[offset]) {
         unsigned char b = (unsigned char)s[offset];
         if (b < 0x80) {
-            if (b >= 'A' && b <= 'Z')
+            if ((b >= 'A' && b <= 'Z') || b <= 0x20 || b == 0x7f ||
+                b == '"' || b == '\'' || b == '`' || b == ',' || b == '(' ||
+                b == ')' || b == ';' || b == '|' || b == '\\')
                 return true;
             offset++;
             continue;
         }
+
+        if (!len)
+            len = strlen(s);
         uint32_t code;
         if (!scheme_utf8_decode_next(s, len, &offset, &code, NULL))
-            return true; // invalid UTF-8: escape to be safe
+            return true;
         const uint32_t *mapping;
         size_t map_len;
         if (unicode_full_foldcase(code, &mapping, &map_len)) {
@@ -568,43 +585,16 @@ static bool symbol_folds_differently(const char *s)
     return false;
 }
 
-static bool symbol_needs_escape(const char *s)
-{
-    if (!s[0] || symbol_looks_numeric(s))
-        return true;
-    // Leading '.' lexes as the dotted-pair marker (only "..." reads back)
-    if (s[0] == '.' && strcmp(s, "...") != 0)
-        return true;
-    if (s[0] == '#')
-        return true;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p <= 0x20 || *p == 0x7f || *p == '"' || *p == '\'' ||
-            *p == '`' || *p == ',' || *p == '(' || *p == ')' ||
-            *p == ';' || *p == '|' || *p == '\\')
-            return true;
-    }
-    return symbol_folds_differently(s);
-}
-
 static void write_utf8_scalar(FILE *fp, int code)
 {
-    if (!is_valid_unicode_scalar(code))
-        return;
-    if (code < 0x80) {
+    if (code >= 0 && code < 0x80) {
         fputc(code, fp);
-    } else if (code < 0x800) {
-        fputc(0xC0 | (code >> 6), fp);
-        fputc(0x80 | (code & 0x3F), fp);
-    } else if (code < 0x10000) {
-        fputc(0xE0 | (code >> 12), fp);
-        fputc(0x80 | ((code >> 6) & 0x3F), fp);
-        fputc(0x80 | (code & 0x3F), fp);
-    } else {
-        fputc(0xF0 | (code >> 18), fp);
-        fputc(0x80 | ((code >> 12) & 0x3F), fp);
-        fputc(0x80 | ((code >> 6) & 0x3F), fp);
-        fputc(0x80 | (code & 0x3F), fp);
+        return;
     }
+    char bytes[4];
+    size_t len;
+    if (scheme_utf8_encode_scalar((uint32_t)code, bytes, &len))
+        fwrite(bytes, 1, len, fp);
 }
 
 static void write_character_literal(FILE *fp, int c)
@@ -812,6 +802,32 @@ static void write_procedure(FILE *fp, unsigned s, bool with_quotes)
         fprintf(fp, "#[compound-procedure %u]", number);
 }
 
+static void write_bytevector_literal(FILE *fp, const bytevec_data *bv)
+{
+    fputs("#u8(", fp);
+    if (bytevec_data_well_formed(bv)) {
+        char buffer[256];
+        size_t used = 0;
+        for (unsigned i = 0; i < bv->len; i++) {
+            if (used + 4 > sizeof(buffer)) {
+                fwrite(buffer, 1, used, fp);
+                used = 0;
+            }
+            if (i)
+                buffer[used++] = ' ';
+            unsigned value = bv->data[i];
+            if (value >= 100)
+                buffer[used++] = (char)('0' + value / 100);
+            if (value >= 10)
+                buffer[used++] = (char)('0' + value / 10 % 10);
+            buffer[used++] = (char)('0' + value % 10);
+        }
+        if (used)
+            fwrite(buffer, 1, used, fp);
+    }
+    fputc(')', fp);
+}
+
 static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp);
 
 static void write_obj_fp(unsigned s, bool with_quotes, FILE *fp)
@@ -1014,18 +1030,9 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         fprintf(fp, ")");
         break;
     }
-    case BT_BYTEVEC: {
-        bytevec_data *bv = (bytevec_data *)CELL_PTR(s);
-        fprintf(fp, "#u8(");
-        if (bytevec_data_well_formed(bv)) {
-            for (unsigned i = 0; i < bv->len; i++) {
-                if (i > 0) fprintf(fp, " ");
-                fprintf(fp, "%u", bv->data[i]);
-            }
-        }
-        fprintf(fp, ")");
+    case BT_BYTEVEC:
+        write_bytevector_literal(fp, CELL_PTR(s));
         break;
-    }
     case BT_HASHTABLE:
         fprintf(fp, "#<hash-table>");
         break;

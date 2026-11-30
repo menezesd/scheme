@@ -141,7 +141,6 @@ static unsigned build_lambda_closure(unsigned params, unsigned body,
 bool handle_lambda(unsigned id, unsigned env, unsigned cont)
 {
     GC_GUARD;
-    // Read before lambda_params_valid allocates: id is not rooted.
     bool pre_expanded = car(id) == CELL_EXPANDED_LAMBDA;
     unsigned rest = cdr(id);
     if (!IS_PAIR(rest)) {
@@ -291,7 +290,6 @@ bool handle_define(unsigned id, unsigned env, unsigned cont)
         gc_protect(&body); // Must protect - used in alloc_cons
         gc_protect(&env);
         gc_protect(&cont);
-        // lambda_params_valid allocates, so locals must be protected first
         if (!identifier_valid(name) || !body ||
             !list_length_checked(body, NULL, "define") ||
             !lambda_params_valid(params)) {
@@ -750,7 +748,6 @@ bool handle_define_macro(unsigned id, unsigned env, unsigned cont)
     unsigned name = car(sig);
     unsigned params = cdr(sig);
     unsigned mbody = cddr(id);
-    // Protect all values before lambda_params_valid, which allocates
     gc_protect(&name);
     gc_protect(&params);
     gc_protect(&mbody); // Must protect - used in alloc_cons

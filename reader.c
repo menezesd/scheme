@@ -83,10 +83,17 @@ static port_reader_state *port_states = NULL;
 
 static port_reader_state *port_state_find(FILE *port)
 {
-    for (port_reader_state *ps = port_states; ps; ps = ps->next)
-        if (ps->port == port)
-            return ps;
-    return NULL;
+    port_reader_state **link = &port_states;
+    while (*link && (*link)->port != port)
+        link = &(*link)->next;
+    port_reader_state *state = *link;
+    // Consecutive reads from a port should find its state at the head.
+    if (state && link != &port_states) {
+        *link = state->next;
+        state->next = port_states;
+        port_states = state;
+    }
+    return state;
 }
 
 static void port_state_reset(port_reader_state *ps)
@@ -99,12 +106,9 @@ static void port_state_reset(port_reader_state *ps)
     ps->fold_case = true;
 }
 
-static port_reader_state *port_state_get(FILE *port)
+static port_reader_state *port_state_create(FILE *port)
 {
-    port_reader_state *ps = port_state_find(port);
-    if (ps)
-        return ps;
-    ps = malloc(sizeof(*ps));
+    port_reader_state *ps = malloc(sizeof(*ps));
     if (!ps)
         lisp_panic("reader: out of memory tracking port state");
     ps->port = port;
@@ -534,31 +538,39 @@ static void sb_init(string_buffer *sb)
     sb->cap = INITIAL_STRING_CAP;
 }
 
-static void sb_append(string_buffer *sb, int ch)
+static void sb_reserve_append(string_buffer *sb, size_t count)
 {
     size_t needed;
-    if (!checked_add_size(sb->len, 2, &needed)) {
+    if (!checked_add_size(sb->len, count + 1, &needed))
         lisp_panic("string buffer too large");
-    }
-    if (needed > sb->cap) {
-        size_t new_cap;
-        if (!checked_grow_capacity_size(sb->cap, 1, &new_cap)) {
+    if (needed <= sb->cap)
+        return;
+
+    size_t new_cap = sb->cap;
+    while (new_cap < needed) {
+        if (!checked_grow_capacity_size(new_cap, 1, &new_cap))
             lisp_panic("string buffer too large");
-        }
-        char *new_data = checked_realloc_size(sb->data, new_cap);
-        if (!new_data) {
-            lisp_panic("failed to grow string buffer");
-        }
-        sb->data = new_data;
-        sb->cap = new_cap;
     }
+    char *new_data = checked_realloc_size(sb->data, new_cap);
+    if (!new_data)
+        lisp_panic("failed to grow string buffer");
+    sb->data = new_data;
+    sb->cap = new_cap;
+}
+
+static void sb_append(string_buffer *sb, int ch)
+{
+    sb_reserve_append(sb, 1);
     sb->data[sb->len++] = (char)ch;
     sb->data[sb->len] = '\0';
 }
 
-static bool valid_string_scalar(int64_t code)
+static void sb_append_bytes(string_buffer *sb, const char *bytes, size_t len)
 {
-    return code > 0 && is_valid_unicode_scalar(code);
+    sb_reserve_append(sb, len);
+    memcpy(sb->data + sb->len, bytes, len);
+    sb->len += len;
+    sb->data[sb->len] = '\0';
 }
 
 // Append CODE's UTF-8 encoding, rejecting (and reporting) anything a string
@@ -567,32 +579,44 @@ static bool sb_append_utf8(string_buffer *sb, int64_t code)
 {
     char bytes[4];
     size_t len;
-    if (!valid_string_scalar(code) ||
+    if ((uint64_t)code > UINT32_MAX ||
         !scheme_utf8_encode_scalar((uint32_t)code, bytes, &len)) {
         show_error("invalid string character scalar value");
         return false;
     }
-    for (size_t i = 0; i < len; i++)
-        sb_append(sb, (unsigned char)bytes[i]);
+    sb_append_bytes(sb, bytes, len);
     return true;
 }
 
-static bool read_hex_scalar_value(const char *digits, int64_t *out,
-                                  const char *name)
+// Consume all digits even when the value is out of range. The callers
+// only need to distinguish no digits, exactly two, and other lengths.
+static int read_hex_digits(int ch, unsigned *scalar, unsigned *digits)
 {
-    if (!digits[0]) {
+    *scalar = 0;
+    *digits = 0;
+    while (isxdigit(ch)) {
+        unsigned digit = ch <= '9' ? (unsigned)(ch - '0')
+                                   : (unsigned)((ch | 32) - 'a' + 10);
+        if (*scalar <= 0x10ffff)
+            *scalar = *scalar * 16 + digit;
+        if (*digits < 3)
+            (*digits)++;
+        ch = reader_getchar();
+    }
+    return ch;
+}
+
+static bool validate_hex_scalar(unsigned scalar, unsigned digits,
+                                const char *name)
+{
+    if (!digits) {
         show_error("%s: empty scalar value", name);
         return false;
     }
-    errno = 0;
-    char *end = NULL;
-    int64_t scalar = strtoll(digits, &end, 16);
-    if (errno == ERANGE || !end || *end != '\0' ||
-        !is_valid_unicode_scalar(scalar)) {
+    if (!is_valid_unicode_scalar(scalar)) {
         show_error("%s: invalid Unicode scalar value", name);
         return false;
     }
-    *out = scalar;
     return true;
 }
 
@@ -664,8 +688,7 @@ static void sb_append_token_char(string_buffer *sb, int c)
     if (needed == 0 || !reader_fold_case ||
         !scheme_utf8_decode_next(bytes, have, &offset, &code, &error_msg) ||
         offset != have) {
-        for (size_t i = 0; i < have; i++)
-            sb_append(sb, (unsigned char)bytes[i]);
+        sb_append_bytes(sb, bytes, have);
         return;
     }
 
@@ -1369,27 +1392,15 @@ static unsigned read_character_literal(void)
             return TOK_ERROR;
         }
 
-        string_buffer hex;
-        sb_init(&hex);
-        do {
-            sb_append(&hex, h);
-            h = reader_getchar();
-        } while (isxdigit(h));
-
+        unsigned scalar, digits;
+        h = read_hex_digits(h, &scalar, &digits);
         if (!is_delimiter(h)) {
-            sb_free(&hex);
             show_error("invalid character scalar literal");
             return TOK_ERROR;
         }
         reader_ungetc(h);
-
-        int64_t scalar;
-        if (!read_hex_scalar_value(hex.data, &scalar,
-                                   "character scalar literal")) {
-            sb_free(&hex);
+        if (!validate_hex_scalar(scalar, digits, "character scalar literal"))
             return TOK_ERROR;
-        }
-        sb_free(&hex);
         return make_char((int)scalar);
     }
 
@@ -1499,56 +1510,36 @@ static unsigned read_string_literal(void)
                 continue;
             }
             case 'x': {
-                string_buffer hex;
-                sb_init(&hex);
-                int h = reader_getchar();
-                while (isxdigit(h)) {
-                    sb_append(&hex, h);
-                    h = reader_getchar();
-                }
+                unsigned scalar, digits;
+                int h = read_hex_digits(reader_getchar(), &scalar, &digits);
                 if (h == ';') {
-                    if (hex.len == 0) {
-                        sb_free(&hex);
+                    if (!digits) {
                         show_error("invalid hex scalar escape: \\x;");
                         sb_free(&sb);
                         return TOK_ERROR;
                     }
-                    int64_t scalar;
-                    if (!read_hex_scalar_value(hex.data, &scalar,
-                                               "hex scalar escape")) {
-                        sb_free(&hex);
+                    if (!validate_hex_scalar(scalar, digits, "hex scalar escape") ||
+                        !sb_append_utf8(&sb, scalar)) {
                         sb_free(&sb);
                         return TOK_ERROR;
                     }
-                    if (!sb_append_utf8(&sb, scalar)) {
-                        sb_free(&hex);
-                        sb_free(&sb);
-                        return TOK_ERROR;
-                    }
-                    sb_free(&hex);
                     continue;
                 }
                 if (h != EOF)
                     reader_ungetc(h);
-                if (hex.len == 2) {
-                    int hi = hex.data[0];
-                    int lo = hex.data[1];
-                    c = (hi <= '9' ? hi - '0' : (hi | 32) - 'a' + 10) * 16 +
-                        (lo <= '9' ? lo - '0' : (lo | 32) - 'a' + 10);
-                    if (c == 0) {
-                        sb_free(&hex);
+                if (digits == 2) {
+                    if (!scalar) {
                         show_error("invalid string character scalar value");
                         sb_free(&sb);
                         return TOK_ERROR;
                     }
-                    sb_free(&hex);
+                    c = (int)scalar;
                     break;
                 }
                 // R7RS requires \xHEX; with a terminating ';'. The only
                 // legacy byte form allowed without ';' is exactly two hex
                 // digits. Anything else is an error rather than a silent
                 // literal "x"+digits.
-                sb_free(&hex);
                 show_error("invalid hex escape: \\x requires ';' or exactly two hex digits");
                 sb_free(&sb);
                 return TOK_ERROR;
@@ -1660,33 +1651,19 @@ static unsigned read_escaped_identifier(void)
                 c = '|';
                 break;
             case 'x': {
-                string_buffer hex;
-                sb_init(&hex);
-                int h = reader_getchar();
-                while (isxdigit(h)) {
-                    sb_append(&hex, h);
-                    h = reader_getchar();
-                }
+                unsigned scalar, digits;
+                int h = read_hex_digits(reader_getchar(), &scalar, &digits);
                 if (h != ';') {
-                    sb_free(&hex);
                     show_error("escaped identifier: invalid hex scalar escape");
                     sb_free(&sb);
                     return TOK_ERROR;
                 }
-                int64_t scalar;
-                if (!read_hex_scalar_value(hex.data, &scalar,
-                                           "escaped identifier")) {
-                    sb_free(&hex);
+                // sb_append_utf8 rejects NUL in an identifier.
+                if (!validate_hex_scalar(scalar, digits, "escaped identifier") ||
+                    !sb_append_utf8(&sb, scalar)) {
                     sb_free(&sb);
                     return TOK_ERROR;
                 }
-                // sb_append_utf8 rejects (and reports) \x0; and the like.
-                if (!sb_append_utf8(&sb, scalar)) {
-                    sb_free(&hex);
-                    sb_free(&sb);
-                    return TOK_ERROR;
-                }
-                sb_free(&hex);
                 continue;
             }
             default:
@@ -1778,7 +1755,7 @@ static unsigned read_number_or_symbol_token(int c)
     if (res == ctx.atom_false) {
         // parse_number_string is the authority on numeric syntax: what it
         // rejects (1/-2, say) is a symbol, unless the denominator is zero.
-        if (token_is_zero_denominator_rational(sb.data)) {
+        if (is_number && token_is_zero_denominator_rational(sb.data)) {
             show_error("division by zero in rational");
             sb_free(&sb);
             return TOK_ERROR;
@@ -1805,38 +1782,72 @@ static unsigned read_bytevector_literal(void)
     unsigned list = read_obj();
     if (list == TOK_ERROR)
         return TOK_ERROR;
+    enum { MAX_LITERAL_BYTES = 1024 * 1024 };
+    uint8_t prefix[128];
+    bytevec_data *bv = NULL;
+    unsigned capacity = sizeof(prefix);
     unsigned count = 0;
-    for (unsigned p = list; p; p = cdr(p)) {
+    unsigned checkpoint = list, checkpoint_end = 1;
+    for (unsigned p = list; p;) {
         uint8_t byte;
         if (!IS_PAIR(p)) {
             show_error("bytevector literal: improper list");
-            return TOK_ERROR;
+            goto fail;
         }
         if (!read_byte_value(car(p), &byte)) {
             show_error("bytevector literal: byte out of range");
+            goto fail;
+        }
+        if (count < sizeof(prefix)) {
+            prefix[count] = byte;
+        } else if (count < MAX_LITERAL_BYTES) {
+            if (count == capacity) {
+                capacity *= 2;
+                bytevec_data *grown =
+                    checked_realloc_size(bv, sizeof(*bv) + capacity);
+                if (!grown) {
+                    show_error("bytevector literal: out of memory");
+                    goto fail;
+                }
+                bv = grown;
+                if (count == sizeof(prefix))
+                    memcpy(bv->data, prefix, sizeof(prefix));
+            }
+            bv->data[count] = byte;
+        }
+        p = cdr(p);
+        if (p == checkpoint) {
+            show_error("bytevector literal: circular list");
+            goto fail;
+        }
+        if (++count == checkpoint_end) {
+            checkpoint = p;
+            checkpoint_end = 2 * checkpoint_end + 1;
+        }
+    }
+    if (count > MAX_LITERAL_BYTES) {
+        show_error("bytevector literal too large");
+        goto fail;
+    }
+    if (!bv) {
+        bv = checked_malloc_flex(sizeof(*bv), count, 1);
+        if (!bv) {
+            show_error("bytevector literal: out of memory");
             return TOK_ERROR;
         }
-        count++;
-    }
-    if (count > 1024 * 1024) {
-        show_error("bytevector literal too large");
-        return TOK_ERROR;
-    }
-    bytevec_data *bv = checked_malloc_flex(sizeof(bytevec_data), count, 1);
-    if (!bv) {
-        show_error("bytevector literal: out of memory");
-        return TOK_ERROR;
+        memcpy(bv->data, prefix, count);
     }
     bv->len = count;
-    unsigned i = 0;
-    for (unsigned p = list; p; p = cdr(p))
-        (void)read_byte_value(car(p), &bv->data[i++]); // checked above
     bytevec_register(bv);
     unsigned cell = alloc();
     CELL_TYPE(cell) = BT_BYTEVEC;
     CELL_PTR(cell) = bv;
     gc_note_external(cell);
     return cell;
+
+fail:
+    free(bv);
+    return TOK_ERROR;
 }
 
 unsigned read_token(void)
@@ -2030,10 +2041,11 @@ unsigned read_token(void)
 unsigned read_vector(void)
 {
     GC_GUARD;
-    unsigned head = 0, tail = 0;
+    enum { INLINE_COUNT = 8, CHUNK_SIZE = 64 };
+    unsigned prefix[INLINE_COUNT];
+    unsigned chunks = 0;
+    unsigned chunk = 0;
     unsigned count = 0;
-    gc_protect(&head);
-    gc_protect(&tail);
 
     for (;;) {
         unsigned elem = read_obj();
@@ -2050,16 +2062,45 @@ unsigned read_vector(void)
             return TOK_ERROR;
         }
 
-        list_append(&head, &tail, elem);
+        if (count < INLINE_COUNT) {
+            prefix[count] = elem;
+            gc_protect(&prefix[count]);
+        } else {
+            if (count == INLINE_COUNT) {
+                gc_protect(&chunks);
+                gc_protect(&chunk);
+            }
+            // One rooted chunk replaces a temporary pair per element.
+            unsigned index = (count - INLINE_COUNT) % CHUNK_SIZE;
+            if (!index) {
+                GC_GUARD;
+                gc_protect(&elem);
+                chunk = make_vector(CHUNK_SIZE, 0);
+                if (chunk == TOK_ERROR)
+                    return TOK_ERROR;
+                chunks = alloc_cons(chunk, chunks);
+            }
+            vector_set_elem(chunk, index, elem);
+        }
         count++;
     }
 
-    unsigned vec = make_vector(count, 0);
+    if (count <= INLINE_COUNT)
+        return make_vector_from_rooted_argv(count, prefix);
+
+    unsigned vec = alloc_vector(count);
     if (vec == TOK_ERROR)
         return TOK_ERROR;
     unsigned *data = vector_data_ptr(vec);
-    unsigned i = 0;
-    FORLIST(l, head) { data[i++] = car(l); }
+    memcpy(data, prefix, sizeof(prefix));
+    // The newest chunk is first and may be partially filled.
+    unsigned end = count;
+    unsigned len = (count - INLINE_COUNT - 1) % CHUNK_SIZE + 1;
+    FORLIST(l, chunks) {
+        end -= len;
+        memcpy(data + end, vector_data_ptr(car(l)), len * sizeof(*data));
+        len = CHUNK_SIZE;
+    }
     return vec;
 }
 
@@ -2379,7 +2420,9 @@ static unsigned read_obj_from_port(FILE *port, bool keep_position,
     COPY_CHAR_STATES(old_history, reader_history, old_history_len);
 
     reader_port = port;
-    port_reader_state *ps = port_state_get(port);
+    port_reader_state *ps = port_state_find(port);
+    if (!ps)
+        ps = port_state_create(port);
     long port_pos = ftell(port);
     // If the underlying stream moved since the reader last touched it
     // (external read or seek), the saved pushback no longer applies
@@ -2450,15 +2493,16 @@ size_t reader_port_pending_bytes(FILE *port)
 
 int reader_port_getc(FILE *port)
 {
-    if (reader_port == port && reader_pushback_len > 0) {
+    bool active = reader_port == port;
+    if (active && reader_pushback_len > 0) {
         reader_char_state state = reader_pushback[--reader_pushback_len];
         int c = state.c;
         advance_position_for_char(c, &reader_line, &reader_col);
         reader_record_history(state);
         return c;
     }
-    port_reader_state *ps = port_state_find(port);
-    if (ps && reader_port != port && ps->pushback_len > 0) {
+    port_reader_state *ps = active ? NULL : port_state_find(port);
+    if (ps && ps->pushback_len > 0) {
         reader_char_state state = ps->pushback[--ps->pushback_len];
         int c = state.c;
         advance_position_for_char(c, &ps->line, &ps->col);
@@ -2470,7 +2514,7 @@ int reader_port_getc(FILE *port)
     if (c == EOF)
         return EOF;
 
-    if (reader_port == port) {
+    if (active) {
         reader_char_state state = {c, reader_line, reader_col};
         advance_position_for_char(c, &reader_line, &reader_col);
         reader_record_history(state);
@@ -2478,7 +2522,7 @@ int reader_port_getc(FILE *port)
     }
 
     if (!ps)
-        ps = port_state_get(port);
+        ps = port_state_create(port);
     reader_char_state state = {c, ps->line, ps->col};
     advance_position_for_char(c, &ps->line, &ps->col);
     port_state_record_history(ps, state);
@@ -2488,10 +2532,11 @@ int reader_port_getc(FILE *port)
 
 int reader_port_peekc(FILE *port)
 {
-    if (reader_port == port && reader_pushback_len > 0)
+    bool active = reader_port == port;
+    if (active && reader_pushback_len > 0)
         return reader_pushback[reader_pushback_len - 1].c;
-    port_reader_state *ps = port_state_find(port);
-    if (ps && reader_port != port && ps->pushback_len > 0)
+    port_reader_state *ps = active ? NULL : port_state_find(port);
+    if (ps && ps->pushback_len > 0)
         return ps->pushback[ps->pushback_len - 1].c;
 
     int c = fgetc(port);

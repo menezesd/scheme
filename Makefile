@@ -137,22 +137,19 @@ run: $(TARGET)
 	./$(TARGET)
 
 # Run Scheme tests
-# The gate is `grep -q '^All tests passed!'`, as in test-r5rs and test-stress.
-# Taking the exit status of the display grep instead would always succeed: that
-# pattern matches the PASS lines present in every run, so a failing suite still
-# reported success.
+# Require a successful process exit and the suite's success marker.
 test: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
-	./$(TARGET) < test.scm >"$$tmp" 2>&1; \
+	./$(TARGET) < test.scm >"$$tmp" 2>&1; rc=$$?; \
 	grep -E '(^===|PASS|FAIL|^Tests:|passed|FAILED)' "$$tmp"; \
-	grep -q '^All tests passed!' "$$tmp"; rc=$$?; \
+	grep -q '^All tests passed!' "$$tmp" || rc=1; \
 	rm -f "$$tmp"; exit $$rc
 
 test-interpreter: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
-	./$(TARGET) --interpreter < test.scm >"$$tmp" 2>&1; \
+	./$(TARGET) --interpreter < test.scm >"$$tmp" 2>&1; rc=$$?; \
 	grep -E '(^===|PASS|FAIL|^Tests:|passed|FAILED)' "$$tmp"; \
-	grep -q '^All tests passed!' "$$tmp"; rc=$$?; \
+	grep -q '^All tests passed!' "$$tmp" || rc=1; \
 	rm -f "$$tmp"; exit $$rc
 
 # C unit tests
@@ -205,9 +202,9 @@ test-prop: $(TARGET)
 test-r5rs: $(TARGET)
 	@for mode in "" "--interpreter"; do \
 		tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
-		./$(TARGET) $$mode r5rs_tests.scm >"$$tmp" 2>&1; \
+		./$(TARGET) $$mode r5rs_tests.scm >"$$tmp" 2>&1; rc=$$?; \
 		grep -E '(^===|FAIL|error|^R5RS Tests:|passed)' "$$tmp"; \
-		grep -q '^All R5RS tests passed!' "$$tmp"; rc=$$?; \
+		grep -q '^All R5RS tests passed!' "$$tmp" || rc=1; \
 		rm -f "$$tmp"; \
 		[ $$rc -eq 0 ] || exit 1; \
 	done
@@ -215,9 +212,9 @@ test-r5rs: $(TARGET)
 # Run stress tests
 test-stress: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
-	./$(TARGET) stress_tests.scm >"$$tmp" 2>&1; \
+	./$(TARGET) stress_tests.scm >"$$tmp" 2>&1; rc=$$?; \
 	grep -E '(^===|FAIL|error|^Stress Tests:|passed)' "$$tmp"; \
-	grep -q '^All stress tests passed!' "$$tmp"; rc=$$?; \
+	grep -q '^All stress tests passed!' "$$tmp" || rc=1; \
 	rm -f "$$tmp"; exit $$rc
 
 # Run bounded sanitizer smoke tests
@@ -307,33 +304,35 @@ test-diff: $(TARGET)
 # roughly never, so a cell held across one survives by luck. Several intervals,
 # because each one lands collections at different points.
 test-gcstress: $(TARGET)
-	@for spec in "VESPER_GC_STRESS=1" "VESPER_GC_STRESS=17" \
+	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-gcstress.XXXXXX") || exit 1; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	for spec in "VESPER_GC_STRESS=1" "VESPER_GC_STRESS=17" \
 	             "VESPER_GC_STRESS=200" "VESPER_GC_STRESS=2000" \
 	             "VESPER_GC_STRESS_MAJOR=200" "VESPER_GC_STRESS_MAJOR=2000"; do \
 		for mode in "" "--interpreter"; do \
 			printf "gcstress %-26s %-14s " "$$spec" "$${mode:-vm}"; \
 			if env $$spec ./$(TARGET) $$mode gc_stress_tests.scm \
-			     > /tmp/vesper-gcstress.$$$$ 2>&1 && \
-			   grep -q "GC stress tests: all passed" /tmp/vesper-gcstress.$$$$; then \
+			     > "$$tmp" 2>&1 && \
+			   grep -q "^GC stress tests: all passed" "$$tmp"; then \
 				echo "ok"; \
 			else \
-				echo "FAILED"; cat /tmp/vesper-gcstress.$$$$; \
-				rm -f /tmp/vesper-gcstress.$$$$; exit 1; \
+				echo "FAILED"; cat "$$tmp"; exit 1; \
 			fi; \
-			rm -f /tmp/vesper-gcstress.$$$$; \
 		done; \
 	done
 
 # A million macro expansions under keyword shadowing in each engine: none may
 # mint a symbol, since the atom table is fixed-size and panics when full.
 test-atom-growth: $(TARGET)
-	@for mode in "" "--interpreter"; do \
+	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-atom-growth.XXXXXX") || exit 1; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	for mode in "" "--interpreter"; do \
 		printf "atom growth %-14s " "$${mode:-vm}"; \
-		if ./$(TARGET) $$mode atom_growth_tests.scm 2>&1 | \
-		   grep -q "^atom growth: all passed"; then \
+		if ./$(TARGET) $$mode atom_growth_tests.scm > "$$tmp" 2>&1 && \
+		   grep -q "^atom growth: all passed" "$$tmp"; then \
 			echo "ok"; \
 		else \
-			echo "FAILED"; exit 1; \
+			echo "FAILED"; cat "$$tmp"; exit 1; \
 		fi; \
 	done
 

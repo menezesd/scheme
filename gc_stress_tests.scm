@@ -208,10 +208,214 @@
 (check "nested quasiquote with unquote" '(a (quasiquote (b (unquote x) (unquote (quote y)) d)) e)
        (let ((name1 'x) (name2 'y))
          `(a `(b ,,name1 ,',name2 d) e)))
+(check "nested vector quasiquote reconstructs keywords around a movable value"
+       '((quasiquote #((unquote "value"))) 1)
+       (let ((runs 0))
+         (let ((value ``#(,,(begin (set! runs (+ runs 1))
+                                    (string-copy "value")))))
+           (list value runs))))
+(check "self-tail calls evaluate allocating arguments in order under GC"
+       '("left" "right" (right left))
+       (let ((seen '()))
+         (let loop ((n 1) (left #f) (right #f))
+           (if (= n 0)
+               (list left right seen)
+               (loop (- n 1)
+                     (begin (set! seen (cons 'left seen)) (string-copy "left"))
+                     (begin (set! seen (cons 'right seen)) (string-copy "right")))))))
+(check "lambda frame construction preserves fixed and rest arity under GC"
+       '(empty 5 (1 2 3 4) (5 6 7))
+       (let ((procedures (vector (lambda () 'empty)
+                                 (lambda (a b) (+ a b))
+                                 (lambda (a b . rest) (cons a (cons b rest)))
+                                 (lambda args args))))
+         (list ((vector-ref procedures 0))
+               ((vector-ref procedures 1) 2 3)
+               ((vector-ref procedures 2) 1 2 3 4)
+               ((vector-ref procedures 3) 5 6 7))))
+(check "compile-time frames preserve an internal definition over a let binding"
+       '(12 6 3)
+       (list (let ((+ *))
+               (define (+ x y) (- x (- y)))
+               (+ 5 7))
+             (let ((+ *)) (+ 2 3))
+             (let () (+ 1 2))))
+(check "let* initializers see the preceding shadowed bindings under GC"
+       '(3 6 9)
+       (let* ((n (+ 1 2))
+              (+ (lambda (x y) (* x y)))
+              (m (+ n 2))
+              (+ (lambda (x y) (- x (- y)))))
+         (list n m (+ n m))))
+(check "proper list quasiquote evaluates elements left to right under GC"
+       '("1" ("2" literal) "3" 3)
+       (let ((n 0))
+         (let ((next (lambda () (set! n (+ n 1)) (number->string n))))
+           (let ((value `(,(next) (,(next) literal) ,(next))))
+             (append value (list n))))))
+(check "constant nested quasiquote retains an inactive splice across collection"
+       '(quasiquote (before (unquote-splicing (list a b)) after))
+       ``(before ,@(list a b) after))
+(check "quasiquote keeps nested vector siblings across collection"
+       '(#(#(left (a b)) #((c d) right))
+         #(#(left "a") #("b" right)))
+       (list `#(#(left (a b)) #((c d) right))
+             `#(#(left ,(string-copy "a")) #(,(string-copy "b") right))))
+(check "macro vector templates preserve ellipsis order across collection"
+       '(#("prefix" #("a") #("b") "suffix") #("prefix" "suffix"))
+       (let-syntax ((build (syntax-rules ()
+                             ((build item ...)
+                              #("prefix" #(item) ... "suffix")))))
+         (list (build "a" "b") (build))))
+(check "reader vector keeps movable elements and shared labels across collection"
+       '("left" "right" #t #t)
+       (let ((v (read (open-input-string
+                       "#1=#(\"left\" #1# 2 3 4 5 6 7 8 #1# \"right\")"))))
+         (list (vector-ref v 0) (vector-ref v 10)
+               (eq? v (vector-ref v 1)) (eq? v (vector-ref v 9)))))
+(check "text bytevector output retains per-byte chunks and shares the old tail"
+       '(#u8(1 206 187 65 2) #t ())
+       (let* ((port (open-output-bytevector))
+              (old (write-u8 1 port))
+              (result (display "λA" port))
+              (chunks (write-u8 2 port)))
+         (list (get-output-bytevector port)
+               (eq? (list-tail chunks 4) old)
+               result)))
+(check "cleared hash tables can be reused after collection"
+       '(0 () #f 1 fresh)
+       (let ((table (make-strong-eq-hash-table))
+             (old (vector 'old))
+             (new (vector 'new)))
+         (hash-table-set! table old (vector 'value))
+         (hash-table-clear! table)
+         (hash-table-clear! table)
+         (gc-flip)
+         (let ((size (hash-table-size table))
+               (keys (hash-table-keys table)))
+           (hash-table-set! table new 'fresh)
+           (list size keys (hash-table-exists? table old)
+                 (hash-table-size table) (hash-table-ref table new)))))
+(check "hash table snapshots retain movable keys and values during allocation"
+       '(#("key") #("value") (#("key") . #("value")))
+       (let ((table (make-strong-eq-hash-table)))
+         (hash-table-set! table (vector (string-copy "key"))
+                          (vector (string-copy "value")))
+         (list (car (hash-table-keys table))
+               (car (hash-table-values table))
+               (car (hash-table->alist table)))))
+(check "hash table updates retain the stored key and the new value under GC"
+       '(1 #t #("new"))
+       (let ((table (make-hash-table))
+             (original (vector 'key)))
+         (hash-table-set! table original 'old)
+         (gc-flip)
+         (hash-table-set! table (vector 'key) (vector (string-copy "new")))
+         (gc-flip)
+         (list (hash-table-size table)
+               (eq? (car (hash-table-keys table)) original)
+               (hash-table-ref table (vector 'key)))))
+(check "hash table finds all identity keys after growth and collection"
+       '(40 780 40 40 (40 39) 39)
+       (let ((table (make-strong-eq-hash-table 1))
+             (keys (make-vector 40)))
+         (do ((i 0 (+ i 1))) ((= i 40))
+           (let ((key (vector i)))
+             (vector-set! keys i key)
+             (hash-table-set! table key i)))
+         (gc-flip)
+         (list (hash-table-size table)
+               (let loop ((i 0) (sum 0))
+                 (if (= i 40)
+                     sum
+                     (loop (+ i 1)
+                           (+ sum (hash-table-ref table
+                                                  (vector-ref keys i))))))
+               (length (hash-table-keys table))
+               (length (hash-table->alist table))
+               (let ((copy (hash-table-copy table)))
+                 (hash-table-delete! table (vector-ref keys 39))
+                 (gc-flip)
+                 (list (hash-table-size copy)
+                       (hash-table-ref copy (vector-ref keys 39))))
+               (hash-table-size table))))
 (check "quasiquote splicing" '(1 2 3 4 5)
        (let ((mid '(2 3 4))) `(1 ,@mid 5)))
+(check "spliced quasiquote vector retains heap objects across collection"
+       '#("left" "middle" "right")
+       (let ((left (string-copy "left"))
+             (middle (list (string-copy "middle"))))
+         `#(,left ,@middle ,(string-copy "right"))))
 (check "quasiquote vector" '#(1 2 3)
        (let ((two 2)) `#(1 ,two 3)))
+(check "small lists retain operands across boxing and allocation"
+       '((1000000001) ("heap" 1000000002) ("heap" 1000000003 (tail)))
+       (let ((n 1000000000)
+             (s (string-copy "heap"))
+             (tail (cons 'tail '())))
+         (list (list (+ n 1))
+               (list s (+ n 2))
+               (list s (+ n 3) tail))))
+(check "variadic lists and multiple values retain argument order across GC"
+       '(("one" "two" "three" "four" "five")
+         ("five" "four" "three" "two" "one"))
+       (let ((a (string-copy "one")) (b (string-copy "two"))
+             (c (string-copy "three")) (d (string-copy "four"))
+             (e (string-copy "five")))
+         (list (list a b c d e)
+               (call-with-values (lambda () (values e d c b a)) list))))
+(check "reverse copies pairs and retains their elements across collection"
+       '(#t ("three" "two" "changed") ("one" "two" "three"))
+       (let* ((one (string-copy "one"))
+              (source (list one (string-copy "two") (string-copy "three")))
+              (result (reverse source))
+              (shared? (eq? (caddr result) one)))
+         (set-car! (cddr result) "changed")
+         (list shared? result source)))
+(check "list-copy retains a movable element and dotted tail across collections"
+       '(#f #f #t #t)
+       (let* ((element (vector 'element))
+              (tail (vector 'tail))
+              (source (cons element (cons 'middle tail)))
+              (copy (list-copy source)))
+         (list (eq? copy source) (eq? (cdr copy) (cdr source))
+               (eq? (car copy) element) (eq? (cddr copy) tail))))
+(check "case-insensitive comparisons mix ASCII views and Unicode folds under GC"
+       '(#t #t #f)
+       (let ((view (string-slice (string-copy "λSTRASSE雪") 1 8)))
+         (list (string-ci=? view "Straße" "strasse" "STRAẞE")
+               (string-ci<? "A" "ß" "z")
+               (string-ci<? "S" "a" 'unreached))))
+(check "string->vector handles an ASCII range inside multibyte text under GC"
+       '#(#\A #\b #\Z)
+       (string->vector (string-copy "λAbZ雪") 1 4))
+(check "string->list preserves ASCII and mixed-width slice order under GC"
+       '((#\A #\b #\Z) (#\λ #\A #\b #\Z #\雪))
+       (let ((s (string-copy "λAbZ雪")))
+         (list (string->list s 1 4) (string->list s))))
+(check "string->vector retains characters across collections" #t
+       (let* ((ch (integer->char #x1D11E))
+              (vec (string->vector (make-string 300 ch) 1 299)))
+         (and (= (vector-length vec) 298)
+              (let loop ((i 0))
+                (or (= i 298)
+                    (and (char=? (vector-ref vec i) ch)
+                         (loop (+ i 1))))))))
+(check "vector->list retains movable values from a temporary vector"
+       '("one" "two" "three")
+       (vector->list (vector (string-copy "zero") (string-copy "one")
+                             (string-copy "two") (string-copy "three")
+                             (string-copy "four"))
+                     1 4))
+(check "vector->list copies the slice spine and shares its elements"
+       '(#t ("changed" "up") #("outside" "up" "up") ())
+       (let* ((item (string-copy "up"))
+              (v (vector "outside" item item))
+              (slice (vector->list v 1 3))
+              (shared? (and (eq? (car slice) item)
+                            (eq? (cadr slice) item))))
+         (set-car! slice "changed")
+         (list shared? slice v (vector->list v 3 3))))
 
 ;; R7RS import environments are built by walking the pristine stdlib
 ;; environment and defvar-ing selected bindings into a fresh one. Those
@@ -555,6 +759,93 @@
                               (lambda (f r c)
                                 `(,(r 'gc-procedural-macros) ,(cadr f))))))
                (m 8))))
+
+(define (gc-capture-fixed-arguments first second third)
+  (lambda () (list first second third)))
+(define (gc-capture-rest-arguments first . rest)
+  (lambda () (cons first rest)))
+(check "closures retain environment-backed argument order"
+       '(("first" "second" "third") ("first" "second" "third") ("first"))
+       (let ((fixed (gc-capture-fixed-arguments
+                     (string-copy "first") (string-copy "second")
+                     (string-copy "third")))
+             (rest (gc-capture-rest-arguments
+                    (string-copy "first") (string-copy "second")
+                    (string-copy "third")))
+             (empty-rest (gc-capture-rest-arguments (string-copy "first"))))
+         (list (fixed) (rest) (empty-rest))))
+
+(define (gc-capture-all-arguments . args)
+  (lambda () args))
+(check "rest-only closures retain fresh arguments across collection"
+       '(("one" "two") ())
+       (let ((capture (gc-capture-all-arguments
+                       (string-copy "one") (string-copy "two")))
+             (empty (gc-capture-all-arguments)))
+         (list (capture) (empty))))
+
+(define (gc-arity-target first second) (list first second))
+(check "arity errors retain the called procedure name across collection"
+       "gc-arity-target: expected 2 arguments, got 1"
+       (gc-unassigned (lambda () (gc-arity-target (string-copy "first")))))
+
+(check "inlined rest list keeps stack operands rooted"
+       '("a" 10001000 "b" 20002000 "c")
+       ((lambda args args) (string-copy "a") (+ 10000000 1000)
+        (string-copy "b") (+ 20000000 2000) (string-copy "c")))
+
+(check "first-class list builds from rooted arguments"
+       '(() ("first" "second" 10000000 "last"))
+       (let ((build list))
+         (list (apply build '())
+               (apply build (string-copy "first")
+                      (list (string-copy "second") (+ 9999999 1)
+                            (string-copy "last"))))))
+
+(check "quasiquote retains nested forms when an unquote invokes a continuation"
+       '(head (quasiquote #((unquote "value"))) tail)
+       (let ((value (string-copy "value")))
+         `(head `#(,,value)
+                . ,(call/cc (lambda (return) (return (list 'tail)))))))
+
+(check "direct and first-class vector calls keep operands rooted"
+       '(#("left" 10000000 "right") #("left" 10000000 "right") #())
+       (list (vector (string-copy "left") (+ 9999999 1)
+                     (string-copy "right"))
+             (apply vector (string-copy "left")
+                    (list (+ 9999999 1) (string-copy "right")))
+             (apply vector '())))
+
+(check "vector append retains values between empty segments"
+       '(#("left" "right") #())
+       (list (vector-append #() (vector (string-copy "left")) #()
+                            (vector (string-copy "right")) #() #())
+             (vector-append #() #())))
+
+(check "string conversions retain temporary multibyte views"
+       '((#\λ #\雪) #(#\λ #\雪) ())
+       (list (string->list (string-slice (string-copy "aλ雪z") 1 3))
+             (string->vector (string-slice (string-copy "aλ雪z") 1 3))
+             (string->list (string-slice (string-copy "aλ雪z") 1 3) 2 2)))
+
+(check "case-insensitive comparison preserves folds across a mixed chain"
+       '(#t #t #f)
+       (list (string-ci=? (string-copy "Straße") (string-copy "STRASSE")
+                          (string-copy "straẞe"))
+             (string-ci<? (string-copy "ﬀ") "FG" (string-copy "Σ"))
+             (string-ci<? (string-copy "ﬀ") "FF")))
+
+(check "large vector literals survive collection across reader chunks"
+       #t
+       (let ((source (make-vector 140 "middle")))
+         (vector-set! source 7 "inline end")
+         (vector-set! source 8 "first chunk")
+         (vector-set! source 72 "second chunk")
+         (vector-set! source 139 "last element")
+         (equal? source
+                 (read (open-input-string
+                        (call-with-output-string
+                         (lambda (port) (write source port))))))))
 
 ;; (command-line) is the script's own view of its invocation - its name and
 ;; arguments - without vesper's options. make test-gcstress runs this file as

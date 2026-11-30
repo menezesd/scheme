@@ -827,7 +827,15 @@ extern const cont_handler_t cont_handlers[CONT_COUNT];
 // Quasiquote Expansion
 // ============================================================================
 
-unsigned qq_expand_cps(unsigned x, unsigned env);
+static inline bool qq_is_splice(unsigned elem, unsigned env, int depth)
+{
+    return depth == 1 && IS_PAIR(elem) &&
+           IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
+           !is_keyword_shadowed(CELL_ID(car(elem)), env);
+}
+
+// Expand a template the compiler has validated and found to be constant.
+unsigned qq_expand_validated(unsigned x, unsigned env);
 
 // Transform a quasiquote template into an equivalent expression to be
 // evaluated by the normal trampoline (keeps call/cc working in unquotes)

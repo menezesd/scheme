@@ -15,8 +15,10 @@
 #include "bytecode.h"
 #include "compile_internal.h"
 #include "context.h"
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 // ============================================================================
 // Code Object Registry
@@ -227,6 +229,7 @@ static void code_destroy_shallow(code_object *code)
         return;
     free(code->code);
     free(code->constants);
+    free(code->const_slots);
     free(code->children);
     free(code->instruction_boundaries);
     free(code->ic_entries);
@@ -307,15 +310,80 @@ void code_emit(code_object *code, unsigned instr)
     code->code[code->code_len++] = instr;
 }
 
+void code_release_const_index(code_object *code)
+{
+    free(code->const_slots);
+    code->const_slots = NULL;
+    code->const_slot_cap = 0;
+    code->const_slots_stale = false;
+}
+
+// A zero slot is empty. Occupied slots store the pool offset plus one.
+static unsigned *code_const_slot(code_object *code, unsigned val)
+{
+    unsigned mask = code->const_slot_cap - 1;
+    uint32_t hash = (uint32_t)val;
+    hash ^= hash >> 16;
+    hash *= UINT32_C(0x7feb352d);
+    hash ^= hash >> 15;
+    unsigned pos = hash & mask;
+    while (code->const_slots[pos] &&
+           code->constants[code->const_slots[pos] - 1] != val)
+        pos = (pos + 1) & mask;
+    return &code->const_slots[pos];
+}
+
+static bool code_prepare_const_index(code_object *code)
+{
+    if (code->const_len < 32)
+        return false;
+
+    unsigned capacity = code->const_slot_cap;
+    if (code->const_len >= capacity / 2) {
+        capacity = 128;
+        while (code->const_len >= capacity / 2) {
+            if (capacity > UINT_MAX / 2) {
+                code_release_const_index(code);
+                return false;
+            }
+            capacity *= 2;
+        }
+        unsigned *slots = checked_calloc_array(capacity, sizeof(*slots));
+        code_release_const_index(code);
+        if (!slots)
+            return false;
+        code->const_slots = slots;
+        code->const_slot_cap = capacity;
+    } else if (code->const_slots_stale) {
+        memset(code->const_slots, 0, capacity * sizeof(*code->const_slots));
+    } else {
+        return true;
+    }
+
+    for (unsigned i = 0; i < code->const_len; i++) {
+        unsigned *slot = code_const_slot(code, code->constants[i]);
+        if (!*slot)
+            *slot = i + 1;
+    }
+    code->const_slots_stale = false;
+    return true;
+}
+
 unsigned code_add_const(code_object *code, unsigned val)
 {
     if (!code)
         lisp_panic("code_add_const: null code object");
     code->verified = false;
-    // Check if constant already exists
-    for (unsigned i = 0; i < code->const_len; i++) {
-        if (code->constants[i] == val)
-            return i;
+    unsigned *slot = NULL;
+    if (code_prepare_const_index(code)) {
+        slot = code_const_slot(code, val);
+        if (*slot)
+            return *slot - 1;
+    } else {
+        for (unsigned i = 0; i < code->const_len; i++) {
+            if (code->constants[i] == val)
+                return i;
+        }
     }
     if (code->const_len >= code->const_cap) {
         unsigned new_cap =
@@ -330,6 +398,8 @@ unsigned code_add_const(code_object *code, unsigned val)
         code->const_cap = new_cap;
     }
     code->constants[code->const_len] = val;
+    if (slot)
+        *slot = code->const_len + 1;
     return code->const_len++;
 }
 
@@ -437,6 +507,17 @@ unsigned code_line_at(const code_object *code, unsigned ip)
 // GC Integration
 // ============================================================================
 
+static void gc_move_code_constants(code_object *code, unsigned (*move)(unsigned))
+{
+    for (unsigned i = 0; i < code->const_len; i++) {
+        unsigned before = code->constants[i];
+        unsigned after = move(before);
+        code->constants[i] = after;
+        if (code->const_slots && before != after)
+            code->const_slots_stale = true;
+    }
+}
+
 static void gc_collect_code_inner(code_object *code)
 {
     if (!code || !code_object_is_registered(code) ||
@@ -446,9 +527,7 @@ static void gc_collect_code_inner(code_object *code)
     code->gc_updating = true;
 
     // Collect constants
-    for (unsigned i = 0; i < code->const_len; i++) {
-        code->constants[i] = collect(code->constants[i]);
-    }
+    gc_move_code_constants(code, collect);
 
     // Recursively collect children
     for (unsigned i = 0; i < code->children_len; i++) {
@@ -475,9 +554,7 @@ void gc_update_all_code_objects(void)
         if (!code_arrays_well_formed(code))
             continue;
         // Collect constants - the scan phase will then process their CAR/CDR
-        for (unsigned i = 0; i < code->const_len; i++) {
-            code->constants[i] = collect(code->constants[i]);
-        }
+        gc_move_code_constants(code, collect);
     }
 }
 
@@ -486,9 +563,7 @@ void minor_gc_update_all_code_objects(void)
     for (code_object *code = code_object_registry; code; code = code->gc_next) {
         if (!code_arrays_well_formed(code))
             continue;
-        for (unsigned i = 0; i < code->const_len; i++) {
-            code->constants[i] = collect_to_old(code->constants[i]);
-        }
+        gc_move_code_constants(code, collect_to_old);
     }
 }
 

@@ -58,6 +58,31 @@ static int is_fixnum_value(unsigned x, int64_t val)
 // Pattern Matching Tests - Basic (via production apply_syntax)
 // ============================================================================
 
+TEST(strip_core_aliases_copies_nested_vectors_directly)
+{
+    GC_GUARD;
+    unsigned alias = core_alias_cell(CF_IF);
+    unsigned inner = make_vector(2, alias);
+    gc_protect(&inner);
+    unsigned source = make_vector(1, inner);
+    gc_protect(&source);
+
+    unsigned result = macros_strip_core_aliases(source);
+    ASSERT(IS_VECTOR(result) && result != source);
+    ASSERT_EQ(vector_len(result), 1);
+    unsigned stripped_inner = vector_data_ptr(result)[0];
+    ASSERT(IS_VECTOR(stripped_inner) && stripped_inner != inner);
+    ASSERT_EQ(vector_len(stripped_inner), 2);
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned element = vector_data_ptr(stripped_inner)[i];
+        ASSERT(IS_SYMBOL(element));
+        ASSERT_EQ(CELL_ID(element), ctx.kw_if);
+        ASSERT_EQ(vector_data_ptr(inner)[i], alias);
+    }
+    ASSERT_EQ(macros_strip_core_aliases(result), result);
+    PASS();
+}
+
 TEST(match_empty_pattern)
 {
     // Zero-argument rule matches exactly-zero arguments
@@ -213,6 +238,60 @@ TEST(match_vector_simple)
     PASS();
 }
 
+TEST(hygienized_vector_template_preserves_neighbors_of_renamed_binder)
+{
+    unsigned result = expand_with(
+        "(syntax-rules () ((_ v) #(v (lambda (scratch) scratch) v)))",
+        "(m 17)");
+    ASSERT(IS_VECTOR(result));
+    ASSERT_EQ(vector_len(result), 3);
+    ASSERT(is_fixnum_value(vector_data_ptr(result)[0], 17));
+    ASSERT(is_fixnum_value(vector_data_ptr(result)[2], 17));
+    unsigned lambda = vector_data_ptr(result)[1];
+    ASSERT(IS_PAIR(lambda) && IS_PAIR(cadr(lambda)));
+    unsigned formal = car(cadr(lambda));
+    ASSERT(IS_SYMBOL(formal));
+    ASSERT(CELL_ID(formal) != intern("scratch"));
+    ASSERT(IS_SYMBOL(caddr(lambda)));
+    ASSERT_EQ(CELL_ID(formal), CELL_ID(caddr(lambda)));
+    PASS();
+}
+
+TEST(vector_template_expands_fixed_prefix_and_multiple_ellipsis_groups)
+{
+    unsigned result = expand_with(
+        "(syntax-rules () ((_ (x ...) (y ...)) #(7 #(8) x ... 9 y ... 10)))",
+        "(m () (1 2))");
+    ASSERT(IS_VECTOR(result));
+    ASSERT_EQ(vector_len(result), 6);
+    unsigned *data = vector_data_ptr(result);
+    ASSERT(is_fixnum_value(data[0], 7));
+    ASSERT(IS_VECTOR(data[1]) && vector_len(data[1]) == 1);
+    ASSERT(is_fixnum_value(vector_data_ptr(data[1])[0], 8));
+    ASSERT(is_fixnum_value(data[2], 9));
+    ASSERT(is_fixnum_value(data[3], 1));
+    ASSERT(is_fixnum_value(data[4], 2));
+    ASSERT(is_fixnum_value(data[5], 10));
+    PASS();
+}
+
+TEST(ellipsis_groups_advance_parallel_match_lists)
+{
+    unsigned result = expand_with(
+        "(syntax-rules () ((_ (x ...) (y ...)) #((x y) ... (x y) ...)))",
+        "(m (1 2 3) (4 5 6))");
+    ASSERT(IS_VECTOR(result));
+    ASSERT_EQ(vector_len(result), 6);
+    for (unsigned i = 0; i < 6; i++) {
+        unsigned item = vector_data_ptr(result)[i];
+        ASSERT(IS_PAIR(item) && IS_PAIR(cdr(item)));
+        ASSERT(is_fixnum_value(car(item), i % 3 + 1));
+        ASSERT(is_fixnum_value(cadr(item), i % 3 + 4));
+        ASSERT_EQ(cddr(item), 0);
+    }
+    PASS();
+}
+
 TEST(match_vector_length_mismatch)
 {
     // Pattern #(_ _) doesn't match input #(1)
@@ -294,6 +373,27 @@ TEST(expand_vector)
     ASSERT(IS_VECTOR(result));
     ASSERT_EQ(vector_len(result), 1);
     ASSERT_EQ(CELL_ID(vector_data_ptr(result)[0]), 42);
+    PASS();
+}
+
+TEST(expand_rejects_malformed_ellipsis_match_lists)
+{
+    GC_GUARD;
+    unsigned tmpl = read_from_string("(ellipsis-item ...)");
+    gc_protect(&tmpl);
+    unsigned key = alloc_cons(car(tmpl), store(1));
+    gc_protect(&key);
+    unsigned values = alloc_cons(store(42), store(17));
+    gc_protect(&values);
+    unsigned binding = alloc_cons(key, values);
+    unsigned bindings = alloc_cons(binding, 0);
+    gc_protect(&bindings);
+
+    ASSERT_EQ(syntax_expand(tmpl, bindings, 0, ctx.kw_ellipsis), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "syntax-rules: invalid ellipsis bindings");
+    cell_set_cdr(values, values);
+    ASSERT_EQ(syntax_expand(tmpl, bindings, 0, ctx.kw_ellipsis), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "syntax-rules: invalid ellipsis bindings");
     PASS();
 }
 
@@ -451,6 +551,28 @@ TEST(apply_syntax_renames_rebound_keyword_to_core_alias)
     PASS();
 }
 
+TEST(freeze_core_literals_and_collect_variables_in_nested_vector_patterns)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    unsigned form = read_from_string(
+        "(syntax-rules (else) ((_ #(if #(else x) y)) (list if x y)))");
+    gc_protect(&form);
+    macros_freezing_core_keywords = true;
+    unsigned transformer = make_syntax_transformer(form, env);
+    macros_freezing_core_keywords = false;
+    ASSERT(transformer != TOK_ERROR);
+    gc_protect(&transformer);
+    unsigned input = read_from_string("(m #(7 #(else 8) 9))");
+    unsigned result = apply_syntax(transformer, input, env, NULL);
+    ASSERT(IS_PAIR(result));
+    ASSERT(is_fixnum_value(cadr(result), 7));
+    ASSERT(is_fixnum_value(caddr(result), 8));
+    ASSERT(is_fixnum_value(cadr(cddr(result)), 9));
+    PASS();
+}
+
 TEST(freeze_core_keywords_in_stdlib_transformers)
 {
     // While the stdlib loads, a transformer's core keywords become their
@@ -494,6 +616,7 @@ int main(void)
     printf("=== Macro Unit Tests ===\n");
 
     // Pattern matching through the production path
+    RUN_TEST(strip_core_aliases_copies_nested_vectors_directly);
     RUN_TEST(match_empty_pattern);
     RUN_TEST(match_atom_binds_value);
     RUN_TEST(match_literal_exact);
@@ -515,6 +638,9 @@ int main(void)
 
     // Vector pattern matching
     RUN_TEST(match_vector_simple);
+    RUN_TEST(hygienized_vector_template_preserves_neighbors_of_renamed_binder);
+    RUN_TEST(vector_template_expands_fixed_prefix_and_multiple_ellipsis_groups);
+    RUN_TEST(ellipsis_groups_advance_parallel_match_lists);
     RUN_TEST(match_vector_length_mismatch);
 
     // Template expansion
@@ -523,6 +649,7 @@ int main(void)
     RUN_TEST(expand_list);
     RUN_TEST(expand_nested_list);
     RUN_TEST(expand_vector);
+    RUN_TEST(expand_rejects_malformed_ellipsis_match_lists);
     RUN_TEST(expand_malformed_binding_list_ignores_bindings);
     RUN_TEST(expand_malformed_binding_entry_ignores_entry);
     RUN_TEST(apply_syntax_rejects_non_syntax_transformer);
@@ -531,6 +658,7 @@ int main(void)
     RUN_TEST(apply_syntax_rejects_unregistered_compiled_pattern);
     RUN_TEST(internal_define_body_expands_once);
     RUN_TEST(apply_syntax_renames_rebound_keyword_to_core_alias);
+    RUN_TEST(freeze_core_literals_and_collect_variables_in_nested_vector_patterns);
     RUN_TEST(freeze_core_keywords_in_stdlib_transformers);
 
     TEST_SUMMARY("macros");

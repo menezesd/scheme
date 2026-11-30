@@ -163,13 +163,11 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
             return TOK_ERROR;
         gc_protect(&result);
         for (unsigned i = 0; i < len; i++) {
-            unsigned elem = vector_data_ptr(x)[i];
-            gc_protect(&elem);
-            unsigned expanded = qq_expand_depth(elem, env, depth);
+            unsigned expanded = qq_expand_depth(vector_data_ptr(x)[i], env,
+                                                depth);
             if (expanded == TOK_ERROR)
                 return TOK_ERROR;
             vector_set_elem(result, i, expanded);
-            gc_unprotect(1);
         }
         return result;
     }
@@ -257,15 +255,9 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
                 if (spliced == TOK_ERROR) {
                     return spliced;
                 }
-                gc_protect(&spliced);
-                if (!list_length_checked(spliced, NULL,
-                                         "unquote-splicing")) {
+                if (!list_append_copy(&result, &tail, spliced,
+                                      "unquote-splicing"))
                     return TOK_ERROR;
-                }
-                for (; IS_PAIR(spliced); spliced = cdr(spliced)) {
-                    list_append(&result, &tail, car(spliced));
-                }
-                gc_unprotect(1); // spliced - per-iteration cleanup
             } else {
                 // Keep but expand inside. Rebuild with the original head
                 // atom cell (consing the raw keyword id would put an
@@ -277,7 +269,8 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
                 gc_protect(&inner);
                 unsigned kept_tail = alloc_cons(inner, 0);
                 gc_protect(&kept_tail);
-                unsigned kept = alloc_cons(car(elem), kept_tail);
+                // Expansion and allocation may have moved the element.
+                unsigned kept = alloc_cons(caar(l), kept_tail);
                 gc_unprotect(2); // kept_tail, inner - per-iteration cleanup
                 list_append(&result, &tail, kept);
             }
@@ -301,10 +294,8 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
     return result;
 }
 
-unsigned qq_expand_cps(unsigned x, unsigned env)
+unsigned qq_expand_validated(unsigned x, unsigned env)
 {
-    if (!qq_syntax_valid(x, env, 1, 0))
-        return TOK_ERROR;
     return qq_expand_depth(x, env, 1);
 }
 
@@ -320,42 +311,35 @@ unsigned qq_expand_cps(unsigned x, unsigned env)
 
 static unsigned qq_quote_expr(unsigned x)
 {
-    GC_GUARD;
-    gc_protect(&x);
     unsigned tail = alloc_cons(x, 0);
-    gc_protect(&tail);
     return alloc_cons(ctx.atom_quote, tail);
+}
+
+static unsigned qq_call_args(int64_t prim, unsigned args)
+{
+    GC_GUARD;
+    gc_protect(&args);
+    unsigned op = mk_primop(prim);
+    return alloc_cons(op, args);
 }
 
 // Build (op a b) with op a builtin primitive value, immune to shadowing
 static unsigned qq_call2(int64_t prim, unsigned a, unsigned b)
 {
     GC_GUARD;
-    gc_protect(&a);
-    gc_protect(&b);
-    unsigned args = alloc_cons(b, 0);
-    gc_protect(&args);
-    args = alloc_cons(a, args);
-    gc_protect(&args);
-    unsigned op = mk_primop(prim);
-    gc_protect(&op);
-    return alloc_cons(op, args);
+    unsigned argv[] = {a, b};
+    gc_protect(&argv[0]);
+    gc_protect(&argv[1]);
+    return qq_call_args(prim, make_list_from_argv(2, argv));
 }
 
-// Build code producing (sym . (inner-value . ())) for reconstructing
-// nested unquote/quasiquote forms at depth > 1
+// Rebuild nested unquote/quasiquote forms with a single list call.
 static unsigned qq_keyword_pair_expr(unsigned sym_atom, unsigned inner_expr)
 {
     GC_GUARD;
-    gc_protect(&sym_atom);
     gc_protect(&inner_expr);
-    unsigned nil_expr = qq_quote_expr(0);
-    gc_protect(&nil_expr);
-    unsigned tail_expr = qq_call2(PCONS, inner_expr, nil_expr);
-    gc_protect(&tail_expr);
     unsigned sym_expr = qq_quote_expr(sym_atom);
-    gc_protect(&sym_expr);
-    return qq_call2(PCONS, sym_expr, tail_expr);
+    return qq_call2(PLIST, sym_expr, inner_expr);
 }
 
 // True when the rest of a template spine is an unquote/unquote-splicing/
@@ -371,53 +355,57 @@ static bool qq_spine_tail_unquote(unsigned l, unsigned env)
             !is_keyword_shadowed(CELL_ID(h), env));
 }
 
+static unsigned qq_transform(unsigned x, unsigned env, int depth);
+
+static unsigned qq_prepend_element(unsigned elem, unsigned tail, unsigned env,
+                                   int depth)
+{
+    if (qq_is_splice(elem, env, depth))
+        return qq_call2(PAPPEND, cadr(elem), tail);
+
+    GC_GUARD;
+    gc_protect(&tail);
+    unsigned expr = qq_transform(elem, env, depth);
+    if (expr == TOK_ERROR)
+        return TOK_ERROR;
+    return qq_call2(PCONS, expr, tail);
+}
+
 static unsigned qq_transform(unsigned x, unsigned env, int depth)
 {
     if (IS_VECTOR(x)) {
         GC_GUARD;
         gc_protect(&x);
         gc_protect(&env);
-        unsigned len = vector_len(x);
-        bool has_splice = false;
-        for (unsigned i = 0; i < len && depth == 1; i++) {
-            unsigned elem = vector_data_ptr(x)[i];
-            if (IS_PAIR(elem) &&
-                IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-                !is_keyword_shadowed(CELL_ID(car(elem)), env))
-                has_splice = true;
-        }
-        if (has_splice) {
-            // `#(a ,@b c) is (list->vector `(a ,@b c)) (R7RS 4.2.8)
-            unsigned elems = 0;
-            gc_protect(&elems);
-            for (unsigned i = len; i > 0; i--)
-                elems = alloc_cons(vector_data_ptr(x)[i - 1], elems);
-            unsigned list_expr = qq_transform(elems, env, depth);
-            if (list_expr == TOK_ERROR)
-                return TOK_ERROR;
-            gc_protect(&list_expr);
-            unsigned args = alloc_cons(list_expr, 0);
-            gc_protect(&args);
-            unsigned op = mk_primop(PLIST2VEC);
-            gc_protect(&op);
-            return alloc_cons(op, args);
-        }
-        unsigned args = 0, args_tail = 0;
+        unsigned args = 0, list_expr = 0;
         gc_protect(&args);
-        gc_protect(&args_tail);
-        for (unsigned i = 0; i < len; i++) {
-            unsigned elem = vector_data_ptr(x)[i];
-            gc_protect(&elem);
-            unsigned e = qq_transform(elem, env, depth);
-            if (e == TOK_ERROR)
-                return TOK_ERROR;
-            gc_protect(&e);
-            list_append(&args, &args_tail, e);
-            gc_unprotect(2);
+        gc_protect(&list_expr);
+        for (unsigned i = vector_len(x); i > 0; i--) {
+            unsigned elem = vector_data_ptr(x)[i - 1];
+            bool splice = qq_is_splice(elem, env, depth);
+            if (splice) {
+                if (!list_expr) {
+                    // The suffix has already been transformed, in argument
+                    // order. Turn it into the tail of the splice expression.
+                    list_expr = args ? qq_call_args(PLIST, args)
+                                     : qq_quote_expr(0);
+                    args = 0;
+                    elem = vector_data_ptr(x)[i - 1];
+                }
+                list_expr = qq_call2(PAPPEND, cadr(elem), list_expr);
+            } else {
+                unsigned expr = qq_transform(elem, env, depth);
+                if (expr == TOK_ERROR)
+                    return TOK_ERROR;
+                if (list_expr)
+                    list_expr = qq_call2(PCONS, expr, list_expr);
+                else
+                    args = alloc_cons(expr, args);
+            }
         }
-        unsigned op = mk_primop(PVECTOR);
-        gc_protect(&op);
-        return alloc_cons(op, args);
+        if (list_expr)
+            return qq_call_args(PLIST2VEC, alloc_cons(list_expr, 0));
+        return qq_call_args(PVECTOR, args);
     }
 
     if (!IS_PAIR(x))
@@ -463,11 +451,31 @@ static unsigned qq_transform(unsigned x, unsigned env, int depth)
     gc_protect(&rev_elems);
     unsigned l = x;
     gc_protect(&l);
+    bool has_splice = false;
     while (IS_PAIR(l)) {
         if (l != x && qq_spine_tail_unquote(l, env))
             break; // (... . ,tail) - the rest is an unquote form
+        if (!has_splice)
+            has_splice = qq_is_splice(car(l), env, depth);
         rev_elems = alloc_cons(car(l), rev_elems);
         l = cdr(l);
+    }
+
+    if (!l && !has_splice) {
+        // Reuse the private spine as a list call's argument expressions.
+        unsigned args = 0;
+        gc_protect(&args);
+        while (rev_elems) {
+            unsigned expr = qq_transform(car(rev_elems), env, depth);
+            if (expr == TOK_ERROR)
+                return TOK_ERROR;
+            unsigned next = cdr(rev_elems);
+            cell_set_car(rev_elems, expr);
+            cell_set_cdr(rev_elems, args);
+            args = rev_elems;
+            rev_elems = next;
+        }
+        return qq_call_args(PLIST, args);
     }
 
     // A vector tail, as in `(a . #(,x)), is a template too.
@@ -477,31 +485,12 @@ static unsigned qq_transform(unsigned x, unsigned env, int depth)
         return TOK_ERROR;
     gc_protect(&result);
 
-    // rev_elems is rooted, but the cursor walking it was a by-value copy
-    // that nothing updated. Each iteration allocates (the recursive
-    // transform and the cons/append call), so after a collection r pointed
-    // at the old location of a cell that had moved - and its cdr was
-    // whatever now lived there. Under GC stress the output contained
-    // reclaimed cells spliced in as elements.
-    unsigned r = 0;
+    unsigned r = rev_elems;
     gc_protect(&r);
-    for (r = rev_elems; r; r = cdr(r)) {
-        unsigned elem = car(r);
-        gc_protect(&elem);
-        if (depth == 1 && IS_PAIR(elem) &&
-            IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-            !is_keyword_shadowed(CELL_ID(car(elem)), env)) {
-            // ,@e: splice - append validates e is a proper list
-            result = qq_call2(PAPPEND, cadr(elem), result);
-        } else {
-            unsigned elem_expr = qq_transform(elem, env, depth);
-            if (elem_expr == TOK_ERROR)
-                return TOK_ERROR;
-            gc_protect(&elem_expr);
-            result = qq_call2(PCONS, elem_expr, result);
-            gc_unprotect(1);
-        }
-        gc_unprotect(1);
+    for (; r; r = cdr(r)) {
+        result = qq_prepend_element(car(r), result, env, depth);
+        if (result == TOK_ERROR)
+            return TOK_ERROR;
     }
     return result;
 }
@@ -977,40 +966,31 @@ static void apply_apply(unsigned args, unsigned env, unsigned cont)
     unsigned proc = car(args);
     args = cdr(args);
 
-    // Find the last argument (must be a list) and collect preceding
-    // args
-    unsigned proc_args = 0;
     gc_protect(&proc);
-    gc_protect(&proc_args);
     gc_protect(&args);
     gc_protect(&env);
     gc_protect(&cont);
 
-    // Build list of all args except last, then append last
-    unsigned prefix = 0;
+    unsigned prefix = 0, tail = 0;
     gc_protect(&prefix);
+    gc_protect(&tail);
     while (cdr(args)) {
-        prefix = alloc_cons(car(args), prefix);
+        list_append(&prefix, &tail, car(args));
         args = cdr(args);
     }
-    // args is now the last element, car(args) is the final list
-    proc_args = car(args);
+    unsigned final_list = car(args);
     // Every apply target, including a continuation, must receive a
     // proper argument list.  Builtins and closures validate this
     // later, but continuations otherwise turn a cyclic list into an
     // invalid multiple-values object.
-    if (!list_length_checked(proc_args, NULL, "apply")) {
+    if (!list_length_checked(final_list, NULL, "apply")) {
         cps_signal_current_error(env, cont);
         return;
     }
 
-    // Prepend the reversed prefix to proc_args
-    while (prefix) {
-        proc_args = alloc_cons(car(prefix), proc_args);
-        prefix = cdr(prefix);
-    }
-
-    apply_function(proc, proc_args, env, cont);
+    if (tail)
+        cell_set_cdr(tail, final_list);
+    apply_function(proc, tail ? prefix : final_list, env, cont);
 }
 
 // (load filename): read the whole file, then evaluate its forms in env.
@@ -1275,29 +1255,27 @@ void apply_function(unsigned fn, unsigned args, unsigned env, unsigned cont)
         unsigned body = car(body_env);
         unsigned def_env = cdr(body_env);
 
-        // Protect all values across allocations (including params and args for
-        // bind_params)
+        // Binding can collect before an arity diagnostic names the closure.
+        gc_protect(&fn);
         gc_protect(&params);
         gc_protect(&args);
         gc_protect(&body);
         gc_protect(&def_env);
         gc_protect(&env);
         gc_protect(&cont);
-        unsigned frame = 0;
-        gc_protect(&frame);
-        frame = bind_params(params, args);
+        unsigned frame = bind_params(params, args);
         if (frame == TOK_ERROR) {
             // bind_params reports a wrong argument count without saying
             // whose; name the procedure, as the VM does.
-            unsigned required = 0, argc = 0;
-            unsigned p = params;
-            for (; IS_PAIR(p) && required < 100000; p = cdr(p))
-                required++;
-            if (strstr(ctx.last_error, " arguments") &&
-                list_length_checked(args, &argc, "procedure") &&
-                (p ? argc < required : argc != required))
-                format_arity_error(ctx.last_error, sizeof(ctx.last_error), fn,
-                                   argc, required, p != 0);
+            if (strcmp(ctx.last_error, "procedure: too few arguments") == 0 ||
+                strcmp(ctx.last_error, "procedure: too many arguments") == 0) {
+                unsigned required, tail, argc;
+                if (pair_chain_length_and_tail(params, &required, &tail) &&
+                    list_length_checked(args, &argc, "procedure") &&
+                    (tail ? argc < required : argc != required))
+                    format_arity_error(ctx.last_error, sizeof(ctx.last_error),
+                                       fn, argc, required, tail != 0);
+            }
             cps_signal_current_error(env, cont);
             return;
         }

@@ -465,29 +465,8 @@
               bit-num
               (loop (+ bit-num 1)))))))
 
-; Bit length of a nonnegative exact integer n: the least k with n < 2^k
-; (0 for 0).  Doubling and then bisecting the exponent takes O(log k) big
-; shifts and comparisons; shifting one bit at a time is quadratic in k
-; (0.65s for (expt 10 20000)).
-(define (%exact-nonnegative-bit-length n)
-  (if (= n 0)
-      0
-      (let grow ((hi 1))
-        (if (< n (arithmetic-shift 1 hi))
-            ; Invariant: 2^lo <= n < 2^hi.
-            (let search ((lo (quotient hi 2)) (hi hi))
-              (if (= (+ lo 1) hi)
-                  hi
-                  (let ((mid (quotient (+ lo hi) 2)))
-                    (if (< n (arithmetic-shift 1 mid))
-                        (search lo mid)
-                        (search mid hi)))))
-            (grow (* hi 2))))))
-
 (define (integer-length value)
-  (let ((value (%require-bit-integer "integer-length" value)))
-    (%exact-nonnegative-bit-length
-     (if (< value 0) (bitwise-not value) value))))
+  (%integer-length (%require-bit-integer "integer-length" value)))
 
 (define (bitwise-andc1 first second)
   (bitwise-and (bitwise-not (%require-bit-integer "bitwise-andc1" first))
@@ -593,7 +572,7 @@
       ((bytevector-output-port? port)
        (error "write-u8: port is closed"))
       ((binary-port? port)
-       (write-bytevector (bytevector byte) port))
+       (%write-u8-file byte port))
       (else
        (error "write-u8: not a binary output port")))))
 
@@ -612,10 +591,7 @@
       ((bytevector-input-port? port)
        (error "read-u8: port is closed"))
       ((binary-port? port)
-       (let ((bv (read-bytevector 1 port)))
-         (if (eof-object? bv)
-             bv
-             (bytevector-u8-ref bv 0))))
+       (%read-u8-file port))
       (else
        (error "read-u8: not a binary input port")))))
 
@@ -629,13 +605,22 @@
       (primitive-write-simple write-simple)
       (primitive-write-char write-char)
       (primitive-newline newline))
+  (define (write-byte-to-bytevector-port byte port)
+    (if (bytevector-output-port-open? port)
+        (%bvout-add-chunk! port (bytevector byte))
+        (error "write-u8: port is closed")))
   (define (write-text-to-bytevector-port string port)
-    (let ((bytes (string->utf8 string)))
-      (let loop ((index 0))
-        (if (< index (bytevector-length bytes))
-            (begin
-              (write-u8 (bytevector-u8-ref bytes index) port)
-              (loop (+ index 1)))))))
+    (let ((end (string-length string)))
+      (if (> end 0)
+          (begin
+            (if (not (bytevector-output-port-open? port))
+                (error "write-u8: port is closed"))
+            ;; Retain the single-byte chunks returned by later write-u8 calls.
+            (let ((bytes (string->utf8 string 0 end)))
+              (%record-set! port %binary-output-port-type 1
+                            (%bytevector-prepend-chunks bytes (%bvout-chunks port))
+                            'binary-output-port)
+              '())))))
   (define (render-object-to-bytevector-port writer object port)
     (let ((temporary (open-output-string)))
       (writer object temporary)
@@ -645,9 +630,12 @@
       (if (> (length opt-port) 1)
           (error "display: expected at most one port"))
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (render-object-to-bytevector-port primitive-display object port)
-            (apply primitive-display (cons object opt-port))))))
+        (cond ((not (bytevector-output-port? port))
+               (primitive-display object port))
+              ((string? object)
+               (write-text-to-bytevector-port object port))
+              (else
+               (render-object-to-bytevector-port primitive-display object port))))))
   (set! write
     (lambda (object . opt-port)
       (if (> (length opt-port) 1)
@@ -655,7 +643,7 @@
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
         (if (bytevector-output-port? port)
             (render-object-to-bytevector-port primitive-write object port)
-            (apply primitive-write (cons object opt-port))))))
+            (primitive-write object port)))))
   (set! write-shared
     (lambda (object . opt-port)
       (if (> (length opt-port) 1)
@@ -663,7 +651,7 @@
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
         (if (bytevector-output-port? port)
             (render-object-to-bytevector-port primitive-write-shared object port)
-            (apply primitive-write-shared (cons object opt-port))))))
+            (primitive-write-shared object port)))))
   (set! write-simple
     (lambda (object . opt-port)
       (if (> (length opt-port) 1)
@@ -671,23 +659,26 @@
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
         (if (bytevector-output-port? port)
             (render-object-to-bytevector-port primitive-write-simple object port)
-            (apply primitive-write-simple (cons object opt-port))))))
+            (primitive-write-simple object port)))))
   (set! write-char
     (lambda (char . opt-port)
       (if (> (length opt-port) 1)
           (error "write-char: expected at most one port"))
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
         (if (bytevector-output-port? port)
-            (write-text-to-bytevector-port (string char) port)
-            (apply primitive-write-char (cons char opt-port))))))
+            (let ((code (if (char? char) (char->integer char) 0)))
+              (if (< 0 code 128)
+                  (begin (write-byte-to-bytevector-port code port) '())
+                  (write-text-to-bytevector-port (string char) port)))
+            (primitive-write-char char port)))))
   (set! newline
     (lambda opt-port
       (if (> (length opt-port) 1)
           (error "newline: expected at most one port"))
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
         (if (bytevector-output-port? port)
-            (write-u8 10 port)
-            (apply primitive-newline opt-port))))))
+            (write-byte-to-bytevector-port 10 port)
+            (primitive-newline port))))))
 
 ;;; ============================================================================
 ;;; Binary I/O helpers
@@ -711,7 +702,7 @@
 
 (define (get-output-bytevector port)
   (if (bytevector-output-port? port)
-      (apply bytevector-append (reverse (%bvout-chunks port)))
+      (%bytevector-collect-chunks (%bvout-chunks port))
       (error "get-output-bytevector: not an output bytevector port")))
 
 ;; A bytevector input port reads the half-open range [position, end) of the
@@ -755,7 +746,7 @@
       ((bytevector-output-port? port)
        (error "write-bytevector: port is closed"))
       (else
-       (primitive-write-bytevector (bytevector-copy bv start end) port)))))
+       (primitive-write-bytevector bv port start end)))))
 
 ;; Wrap read-bytevector to support bytevector input ports
 (let ((prim-read-bytevector read-bytevector))
@@ -767,17 +758,17 @@
      (let ((port (if (pair? args) (car args) (current-input-port))))
       (cond
         ((bytevector-input-port-open? port)
-         (let* ((pos (%bvin-position port))
-                (available (- (%bvin-end port) pos)))
-           (if (= k 0)
-               (bytevector)
+         (if (= k 0)
+             (bytevector)
+             (let* ((pos (%bvin-position port))
+                    (available (- (%bvin-end port) pos)))
                (if (<= available 0)
-               (eof-object)
-               (let* ((n (min k available))
-                      (result (bytevector-copy (%bvin-bytevector port)
-                                               pos (+ pos n))))
-                 (%bvin-set-position! port (+ pos n))
-                 result)))))
+                   (eof-object)
+                   (let* ((next (+ pos (min k available)))
+                          (result (bytevector-copy (%bvin-bytevector port)
+                                                   pos next)))
+                     (%bvin-set-position! port next)
+                     result)))))
         ((bytevector-input-port? port)
          (error "read-bytevector: port is closed"))
         (else
@@ -804,29 +795,23 @@
             (error "read-bytevector!: invalid bytevector range"))
         (cond
           ((bytevector-input-port-open? port)
-           (let* ((bv (%bvin-bytevector port))
-                  (pos (%bvin-position port))
-                  (available (- (%bvin-end port) pos))
-                  (count (- end start)))
+           (let ((count (- end start)))
              (if (= count 0)
                  0
-                 (if (<= available 0)
-                     (eof-object)
-                     (let ((n (min count available)))
-                       (let loop ((i 0))
-                         (if (= i n)
-                             #t
-                             (begin
-                               (bytevector-u8-set!
-                                target (+ start i)
-                                (bytevector-u8-ref bv (+ pos i)))
-                               (loop (+ i 1)))))
-                       (%bvin-set-position! port (+ pos n))
-                       n)))))
+                 (let* ((pos (%bvin-position port))
+                        (available (- (%bvin-end port) pos)))
+                   (if (<= available 0)
+                       (eof-object)
+                       (let* ((n (min count available))
+                              (next (+ pos n)))
+                         (bytevector-copy! target start (%bvin-bytevector port)
+                                           pos next)
+                         (%bvin-set-position! port next)
+                         n))))))
           ((bytevector-input-port? port)
            (error "read-bytevector!: port is closed"))
           (else
-           (apply prim-read-bytevector! (cons target args))))))))
+           (prim-read-bytevector! target port start end)))))))
 
 ;; peek-u8/u8-ready? are C primitives that only understand real ports;
 ;; wrap them the same way read-u8/read-bytevector are wrapped above so
@@ -849,7 +834,7 @@
           ((not (binary-port? port))
            (error "peek-u8: not a binary input port"))
           (else
-           (apply primitive-peek-u8 opt-port))))))
+           (primitive-peek-u8 port))))))
   (set! u8-ready?
     (lambda opt-port
       (if (> (length opt-port) 1)
@@ -862,7 +847,7 @@
           ((not (binary-port? port))
            (error "u8-ready?: not a binary input port"))
           (else
-           (apply primitive-u8-ready? opt-port)))))))
+           (primitive-u8-ready? port)))))))
 
 (let ((primitive-input-port? input-port?)
       (primitive-output-port? output-port?)
@@ -1853,15 +1838,7 @@
 
 ; list-copy - shallow copy of list; R7RS explicitly documents this on
 ; improper (dotted) lists too, preserving the non-null final cdr
-(define (list-copy lst)
-  (if (not (pair? lst))
-      lst
-      (begin
-        (%require-finite-list "list-copy" lst)
-        (let loop ((lst lst))
-          (if (pair? lst)
-              (cons (car lst) (loop (cdr lst)))
-              lst)))))
+(define (list-copy lst) (%list-copy lst))
 
 ;;; ============================================================================
 ;;; Additional SRFI-1 Predicates
@@ -4678,14 +4655,7 @@
                                                  (vector-length vec)
                                                  0))))
     (%require-vector-range "vector-copy" vec start end)
-    (let* ((len (- end start))
-           (out (make-vector len)))
-    (let loop ((i 0))
-      (if (= i len)
-          out
-          (begin
-            (vector-set! out i (vector-ref vec (+ start i)))
-            (loop (+ i 1))))))))
+    (%vector-slice vec start end)))
 
 (define (vector-copy! to at from . rest)
   (if (> (length rest) 2)
@@ -4705,18 +4675,10 @@
           (error "vector-copy!: destination index out of bounds"))
       (if (> len (- to-len at))
           (error "vector-copy!: destination too short"))
-      ; Copy through a temporary vector so overlapping source and destination
-      ; ranges have the same well-defined behavior as the documented API.
-      (let ((tmp (vector-copy from start end)))
-      (let loop ((i 0))
-        (if (= i len)
-           '()
-          (begin
-            (vector-set! to (+ at i) (vector-ref tmp i))
-            (loop (+ i 1)))))))))
+      (%vector-copy-range! to at from start end))))
 
 (define (vector-append . vecs)
-  (list->vector (apply append (map vector->list vecs))))
+  (apply %vector-append vecs))
 
 (define (vector-map proc vec . vecs)
   (list->vector (apply map proc (vector->list vec) (map vector->list vecs))))
@@ -5208,15 +5170,7 @@
           (error "string-copy!: destination index out of bounds"))
       (if (> count (- (string-length to) at))
           (error "string-copy!: destination too short"))
-      ; Read the source before writing so overlapping source/destination
-      ; ranges behave as if the source were copied to a temporary string.
-      (let ((temp (string-copy from start end)))
-    (let loop ((i 0) (j at))
-      (if (= i (string-length temp))
-          j
-          (begin
-            (string-set! to j (string-ref temp i))
-            (loop (+ i 1) (+ j 1)))))))))
+      (%string-copy-range! to at from start end))))
 
 ;;; ============================================================================
 ;;; Additional R7RS compatibility procedures
@@ -5270,7 +5224,7 @@
           ; over a minute for (expt 10 20000).)
           (let loop ((x (arithmetic-shift
                          1
-                         (quotient (+ (%exact-nonnegative-bit-length n) 1) 2))))
+                         (quotient (+ (%integer-length n) 1) 2))))
             (let ((y (quotient (+ x (quotient n x)) 2)))
               (if (>= y x)
                   (values x (- n (* x x)))
@@ -5806,7 +5760,7 @@
                   (string-length str)
                   (cadr rest))))
     (%require-string-range "string->vector" str start end)
-    (list->vector (string->list str start end))))
+    (%string-range->vector str start end)))
 
 (define (symbol=? first second . rest)
   (and (symbol? first)
@@ -5826,7 +5780,7 @@
                   (vector-length vec)
                   (cadr rest))))
     (%require-vector-range "vector->string" vec start end)
-    (string-copy (list->string (vector->list vec start end)))))
+    (%vector-range->string vec start end)))
 
 ;;; ============================================================================
 ;;; SRFI-2: and-let* (guarded evaluation)

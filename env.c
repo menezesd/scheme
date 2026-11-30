@@ -853,22 +853,28 @@ unsigned lookup_silent(int64_t var, unsigned env)
 unsigned bind_params(unsigned params, unsigned args)
 {
     GC_GUARD;
+    if (identifier_valid(params)) {
+        // A rest-only formal binds the existing list as a single value.
+        note_binder(params);
+        gc_protect(&args);
+        unsigned vars = alloc_cons(params, 0);
+        gc_protect(&vars);
+        unsigned vals = alloc_cons(args, 0);
+        return alloc_cons(vars, vals);
+    }
+
     unsigned vars = 0, vals = 0;
     unsigned vars_tail = 0, vals_tail = 0;
-    unsigned var = 0, val = 0, vc = 0, ac = 0;
+    unsigned vc = 0;
 
-    // Protect all variables once at function entry (not per-iteration).
-    // lambda_params_valid may allocate while checking duplicate formals.
+    // Protect the frame and traversal state across pair allocations.
     gc_protect(&vars);
     gc_protect(&vals);
     gc_protect(&vars_tail);
     gc_protect(&vals_tail);
     gc_protect(&params);
     gc_protect(&args);
-    gc_protect(&var);
-    gc_protect(&val);
     gc_protect(&vc);
-    gc_protect(&ac);
 
     if (!lambda_params_valid(params)) {
         show_error("procedure: invalid formals");
@@ -880,12 +886,11 @@ unsigned bind_params(unsigned params, unsigned args)
             show_error("procedure: too few arguments");
             return TOK_ERROR;
         }
-        var = car(params);
-        val = car(args);
+        unsigned var = car(params);
         note_binder(var);
 
         vc = alloc_cons(var, 0);
-        ac = alloc_cons(val, 0);
+        unsigned ac = alloc_cons(car(args), 0);
 
         if (!vars) {
             vars = vc;
@@ -901,19 +906,13 @@ unsigned bind_params(unsigned params, unsigned args)
         args = cdr(args);
     }
 
-    // Handle rest parameter (dotted notation)
+    // A dotted rest formal follows at least one positional formal.
     if (IS_ATOM(params)) {
         note_binder(params);
         vc = alloc_cons(params, 0);
-        ac = alloc_cons(args, 0);
-
-        if (!vars) {
-            vars = vc;
-            vals = ac;
-        } else {
-            cell_set_cdr(vars_tail, vc);
-            cell_set_cdr(vals_tail, ac);
-        }
+        unsigned ac = alloc_cons(args, 0);
+        cell_set_cdr(vars_tail, vc);
+        cell_set_cdr(vals_tail, ac);
     } else if (args) {
         show_error("procedure: too many arguments");
         return TOK_ERROR;

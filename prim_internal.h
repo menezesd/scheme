@@ -1137,8 +1137,13 @@ static inline bool strport_sync_source(string_port *sp)
         return true;
     // The type tag alone is not enough: corrupted string cells can contain
     // arbitrary pointers, and the UTF-8 helpers dereference the buffer.
-    if (!s || !string_is_registered(s))
+    uint64_t generation;
+    if (!s || !string_buffer_generation(s, &generation))
         return false;
+    if (s == sp->synced_source && generation == sp->synced_generation) {
+        sp->synced_epoch = string_buffer_epoch;
+        return true;
+    }
     if (sp->source_start > sp->source_end)
         return false;
     const char *utf8_error = NULL;
@@ -1161,30 +1166,28 @@ static inline bool strport_sync_source(string_port *sp)
     if (pos_byte < start_byte || pos_byte > end_byte)
         return false;
     sp->pos = pos_byte - start_byte;
+    // A validated slice has one byte per character exactly when it is ASCII.
+    sp->source_ascii = sp->len == sp->source_end - sp->source_start;
     sp->synced_source = s;
     sp->synced_epoch = string_buffer_epoch;
-    return true;
-}
-
-static inline bool strport_grow(string_port *sp)
-{
-    size_t new_cap;
-    if (!checked_grow_capacity_size(sp->cap, 1, &new_cap))
-        return false;
-    char *new_data = checked_realloc_size(sp->data, new_cap);
-    if (!new_data)
-        return false;
-    sp->data = new_data;
-    sp->cap = new_cap;
+    sp->synced_generation = generation;
     return true;
 }
 
 static inline bool strport_ensure_capacity(string_port *sp, size_t min_cap)
 {
-    while (sp->cap < min_cap) {
-        if (!strport_grow(sp))
+    if (sp->cap >= min_cap)
+        return true;
+    size_t new_cap = sp->cap;
+    do {
+        if (!checked_grow_capacity_size(new_cap, 1, &new_cap))
             return false;
-    }
+    } while (new_cap < min_cap);
+    char *new_data = checked_realloc_size(sp->data, new_cap);
+    if (!new_data)
+        return false;
+    sp->data = new_data;
+    sp->cap = new_cap;
     return true;
 }
 
@@ -1417,6 +1420,7 @@ unsigned prim_list_ref(unsigned argc, unsigned *argv);
 unsigned prim_string_append(unsigned argc, unsigned *argv);
 unsigned prim_substring(unsigned argc, unsigned *argv);
 unsigned prim_string_slice(unsigned argc, unsigned *argv);
+unsigned string_foldcase_non_ascii(const char *s);
 unsigned prim_string_normalize(unsigned prim_id, unsigned argc,
                                unsigned *argv);
 

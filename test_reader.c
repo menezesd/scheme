@@ -5,6 +5,7 @@
 #include "test_framework.h"
 #include "writer.h"
 #include "types.h"
+#include "utf8.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -270,6 +271,10 @@ TEST(read_malformed_rational_as_symbol)
 {
     unsigned x = read_from_string("12abc/2");
     ASSERT(CELL_TYPE(x) == BT_ATOM);
+    x = read_from_string("rate/0");
+    ASSERT(IS_SYMBOL(x));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(x)], "rate/0");
+    ASSERT_EQ(read_from_string("-12/000"), TOK_ERROR);
     PASS();
 }
 
@@ -320,6 +325,52 @@ TEST(read_string_hex_scalar_escape)
     ASSERT_EQ(str[2], 0x84);
     ASSERT_EQ(str[3], 0x9E);
     ASSERT_EQ(str[4], 0);
+    PASS();
+}
+
+TEST(read_string_multibyte_escape_grows_the_token_buffer)
+{
+    char literal[INITIAL_STRING_CAP + 16];
+    const size_t prefix_len = INITIAL_STRING_CAP - 2;
+    literal[0] = '"';
+    memset(literal + 1, 'a', prefix_len);
+    strcpy(literal + 1 + prefix_len, "\\x1D11E;z\"");
+
+    unsigned value = read_from_string(literal);
+    ASSERT(IS_STRING(value));
+    const char *text = GET_STRING_PTR(value);
+    ASSERT_EQ(strlen(text), prefix_len + 5);
+    ASSERT_EQ(text[prefix_len - 1], 'a');
+    ASSERT_STR_EQ(text + prefix_len, "𝄞z");
+    PASS();
+}
+
+TEST(read_hex_scalar_escapes_accept_many_leading_zeroes)
+{
+    char digits[1025];
+    memset(digits, '0', sizeof(digits) - 1);
+    digits[sizeof(digits) - 1] = '\0';
+    char literal[sizeof(digits) + 24];
+
+    snprintf(literal, sizeof(literal), "\"\\x%s1D11E;\"", digits);
+    unsigned value = read_from_string(literal);
+    ASSERT(IS_STRING(value));
+    ASSERT_STR_EQ(GET_STRING_PTR(value), "𝄞");
+
+    snprintf(literal, sizeof(literal), "#\\x%s1D11E", digits);
+    value = read_from_string(literal);
+    ASSERT(IS_CHAR(value));
+    ASSERT_EQ(CELL_ID(value), 0x1d11e);
+
+    snprintf(literal, sizeof(literal), "|\\x%s41;|", digits);
+    value = read_from_string(literal);
+    ASSERT(IS_SYMBOL(value));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(value)], "A");
+
+    memset(digits, 'f', sizeof(digits) - 1);
+    snprintf(literal, sizeof(literal), "\"\\x%s;\"", digits);
+    ASSERT_EQ(read_from_string(literal), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "hex scalar escape: invalid Unicode scalar value");
     PASS();
 }
 
@@ -849,6 +900,17 @@ TEST(read_vector)
     ASSERT_EQ(CELL_ID(data[0]), 1);
     ASSERT_EQ(CELL_ID(data[1]), 2);
     ASSERT_EQ(CELL_ID(data[2]), 3);
+    x = read_from_string("#(1 2 3 4 5 6 7 8 9 () \"tail\")");
+    ASSERT(IS_VECTOR(x));
+    ASSERT_EQ(vector_len(x), 11);
+    data = vector_data_ptr(x);
+    for (unsigned i = 0; i < 9; i++) {
+        ASSERT(IS_NUM(data[i]));
+        ASSERT_EQ(CELL_ID(data[i]), i + 1);
+    }
+    ASSERT_EQ(data[9], 0);
+    ASSERT(IS_STRING(data[10]));
+    ASSERT_STR_EQ(GET_STRING_PTR(data[10]), "tail");
     PASS();
 }
 
@@ -920,11 +982,50 @@ TEST(read_bytevector_rejects_incomplete_prefix)
     PASS();
 }
 
+TEST(read_bytevector_literal_keeps_bytes_across_buffer_growth)
+{
+    char source[2100] = "#u8(";
+    size_t end = strlen(source);
+    for (unsigned i = 0; i < 513; i++)
+        end += (size_t)snprintf(source + end, sizeof(source) - end,
+                                "%u ", i % 256);
+    strcpy(source + end, ")");
+    unsigned result = read_from_string(source);
+    ASSERT(CELL_TYPE(result) == BT_BYTEVEC);
+    const bytevec_data *bytes = CELL_PTR(result);
+    ASSERT_EQ(bytes->len, 513);
+    for (unsigned i = 0; i < bytes->len; i++)
+        ASSERT_EQ(bytes->data[i], i % 256);
+
+    strcpy(source + end, "256)");
+    ASSERT_EQ(read_from_string(source), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "bytevector literal: byte out of range");
+    PASS();
+}
+
+TEST(read_bytevector_rejects_a_cycle_in_a_labelled_tail)
+{
+    reader_reset_labels();
+    unsigned result = read_from_string("#u8(1 . #0=(2 . #0#))");
+    reader_reset_labels();
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "bytevector literal: circular list");
+    PASS();
+}
+
 TEST(read_bytevector_literal_shapes)
 {
     unsigned x = read_from_string("#u8()");
     ASSERT(CELL_TYPE(x) == BT_BYTEVEC);
     ASSERT_EQ(((bytevec_data *)CELL_PTR(x))->len, 0);
+    x = read_from_string("#u8(1 . #0=(2 3))");
+    reader_reset_labels();
+    ASSERT(CELL_TYPE(x) == BT_BYTEVEC);
+    const bytevec_data *bytes = CELL_PTR(x);
+    ASSERT_EQ(bytes->len, 3);
+    ASSERT_EQ(bytes->data[0], 1);
+    ASSERT_EQ(bytes->data[1], 2);
+    ASSERT_EQ(bytes->data[2], 3);
     ASSERT(read_from_string("#u8(1 . 2)") == TOK_ERROR);
     ASSERT_STR_EQ(ctx.last_error, "bytevector literal: improper list");
     ASSERT(read_from_string("#u8(1 -1)") == TOK_ERROR);
@@ -938,9 +1039,123 @@ TEST(read_bytevector_literal_shapes)
     PASS();
 }
 
+TEST(read_bytevector_preserves_bytes_across_the_cached_prefix)
+{
+    char literal[512] = "#u8(";
+    size_t used = 4;
+    for (unsigned i = 0; i < 140; i++)
+        used += (size_t)snprintf(literal + used, sizeof(literal) - used,
+                                 "%u ", i < 130 ? i : 255);
+    ASSERT(used + 2 <= sizeof(literal));
+    literal[used++] = ')';
+    literal[used] = '\0';
+    unsigned obj = read_from_string(literal);
+    ASSERT(IS_BYTEVEC(obj));
+    const bytevec_data *bytes = CELL_PTR(obj);
+    ASSERT_EQ(bytes->len, 140);
+    for (unsigned i = 0; i < bytes->len; i++)
+        ASSERT_EQ(bytes->data[i], i < 130 ? i : 255);
+    PASS();
+}
+
 // Multi-byte sequences are decoded from the reader's byte stream in three
 // places - symbol tokens (which fold case), character literals, and string
 // literals (whose escapes can assemble UTF-8 one byte at a time).
+TEST(utf8_validation_accepts_an_omitted_diagnostic)
+{
+    const char invalid[] = "\xe2";
+    size_t offset = 0;
+    uint32_t scalar;
+    ASSERT(!scheme_utf8_decode_next(invalid, 1, &offset, &scalar, NULL));
+    ASSERT_EQ(offset, 0);
+    ASSERT(!scheme_utf8_count_range(invalid, 1, NULL, NULL, NULL));
+    ASSERT(!scheme_utf8_byte_offset_for_index("abc", 4, true, &offset, NULL));
+    PASS();
+}
+
+TEST(utf8_scalar_width_and_encoding_at_boundaries)
+{
+    ASSERT(!is_valid_unicode_scalar(-1));
+    ASSERT(!is_valid_unicode_scalar(INT64_MAX));
+    ASSERT(is_valid_unicode_scalar(0));
+    const struct {
+        uint32_t scalar;
+        size_t width;
+    } cases[] = {
+        {0, 0}, {1, 1}, {0x7f, 1}, {0x80, 2}, {0x7ff, 2},
+        {0x800, 3}, {0xd7ff, 3}, {0xd800, 0}, {0xdfff, 0},
+        {0xe000, 3}, {0xffff, 3}, {0x10000, 4}, {0x10ffff, 4},
+        {0x110000, 0}, {UINT32_MAX, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char bytes[4];
+        size_t len = 0;
+        ASSERT_EQ(scheme_utf8_scalar_width(cases[i].scalar), cases[i].width);
+        ASSERT_EQ(scheme_utf8_encode_scalar(cases[i].scalar, bytes, &len),
+                  cases[i].width != 0);
+        if (len) {
+            size_t offset = 0;
+            uint32_t decoded;
+            const char *error = NULL;
+            ASSERT_EQ(len, cases[i].width);
+            ASSERT(scheme_utf8_decode_next(bytes, len, &offset, &decoded,
+                                           &error));
+            ASSERT_EQ(decoded, cases[i].scalar);
+            ASSERT_EQ(offset, len);
+        }
+    }
+    PASS();
+}
+
+TEST(utf8_two_byte_sequences_decode_only_valid_continuations)
+{
+    for (unsigned lead = 0xc2; lead <= 0xdf; lead++) {
+        for (unsigned next = 0; next <= 0xff; next++) {
+            char bytes[] = {(char)lead, (char)next};
+            size_t offset = 0;
+            uint32_t scalar;
+            const char *error = NULL;
+            bool valid = next >= 0x80 && next <= 0xbf;
+            ASSERT_EQ(scheme_utf8_decode_next(bytes, sizeof(bytes), &offset,
+                                               &scalar, &error), valid);
+            if (valid) {
+                ASSERT_EQ(offset, 2);
+                ASSERT_EQ(scalar, ((lead & 0x1f) << 6) | (next & 0x3f));
+            } else {
+                ASSERT_EQ(offset, 0);
+                ASSERT_STR_EQ(error, "invalid UTF-8 continuation byte");
+            }
+        }
+    }
+    PASS();
+}
+
+TEST(utf8_count_range_checks_every_byte_in_ascii_chunks)
+{
+    char storage[] = "_abcdefghijklmnop";
+    char *data = storage + 1;
+    size_t count;
+    bool ascii;
+    const char *error = NULL;
+    ASSERT(scheme_utf8_count_range(data, 16, &count, &ascii, &error));
+    ASSERT_EQ(count, 16);
+    ASSERT(ascii);
+    for (unsigned i = 0; i < 16; i++) {
+        char saved = data[i];
+        data[i] = 0;
+        ASSERT(!scheme_utf8_count_range(data, 16, &count, &ascii, &error));
+        ASSERT_STR_EQ(error, "null character in string");
+        data[i] = saved;
+    }
+
+    data[7] = (char)0xc3;
+    data[8] = (char)0xa9;
+    ASSERT(scheme_utf8_count_range(data, 16, &count, &ascii, &error));
+    ASSERT_EQ(count, 15);
+    ASSERT(!ascii);
+    PASS();
+}
+
 TEST(read_utf8_sequences_in_literals)
 {
     unsigned x = read_from_string("\xC3\x84" "BC");
@@ -1014,6 +1229,41 @@ TEST(read_datum_label_cyclic_vector)
     ASSERT(CELL_TYPE(x) == BT_VECTOR);
     ASSERT_EQ(vector_len(x), 1);
     ASSERT_EQ(vector_data_ptr(x)[0], x);
+    PASS();
+}
+
+TEST(read_vector_releases_chunk_roots_after_a_dotted_element)
+{
+    int roots = gc_mark();
+    ASSERT_EQ(read_from_string("#(1 2 3 4 5 6 7 8 9 . 10)"), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "dot not allowed in vector literal");
+    ASSERT_EQ(gc_mark(), roots);
+    unsigned vec = read_from_string("#(11 12 13 14 15 16 17 18 19)");
+    ASSERT(IS_VECTOR(vec));
+    ASSERT_EQ(vector_len(vec), 9);
+    ASSERT_EQ(CELL_ID(vector_data_ptr(vec)[8]), 19);
+    ASSERT_EQ(gc_mark(), roots);
+    PASS();
+}
+
+TEST(read_shared_vector_labels_across_chunks)
+{
+    char source[256] = "#0=#(#1=(a)";
+    size_t end = strlen(source);
+    for (unsigned i = 1; i < 72; i++) {
+        source[end++] = ' ';
+        source[end++] = '0';
+    }
+    strcpy(source + end, " #1# #0#)");
+    reader_reset_labels();
+    unsigned result = read_from_string(source);
+    reader_reset_labels();
+    ASSERT(IS_VECTOR(result));
+    ASSERT_EQ(vector_len(result), 74);
+    const unsigned *data = vector_data_ptr(result);
+    ASSERT(IS_PAIR(data[0]));
+    ASSERT_EQ(data[72], data[0]);
+    ASSERT_EQ(data[73], result);
     PASS();
 }
 
@@ -1181,10 +1431,14 @@ TEST(reader_preserves_multi_char_pushback_across_port_reads)
 
     ASSERT(reader_port_ungetc(f, 'b'));
     ASSERT_EQ(reader_port_pending_bytes(f), 2);
+    ASSERT_EQ(reader_port_peekc(f), 'b');
+    ASSERT_EQ(reader_port_pending_bytes(f), 2);
 
     unsigned second = read_obj_port(f);
     ASSERT(IS_SYMBOL(second));
     ASSERT_STR_EQ(ctx.atom_table[CELL_ID(second)], "b");
+    ASSERT_EQ(reader_port_getc(f), ' ');
+    ASSERT_EQ(reader_port_peekc(f), 'c');
 
     unsigned third = read_obj_port(f);
     ASSERT(IS_SYMBOL(third));
@@ -1192,6 +1446,41 @@ TEST(reader_preserves_multi_char_pushback_across_port_reads)
 
     reader_forget_port(f);
     fclose(f);
+    PASS();
+}
+
+TEST(first_character_read_can_be_unread_before_a_datum_read)
+{
+    FILE *f = fmemopen((void *)"fresh", 5, "r");
+    ASSERT(f != NULL);
+    ASSERT_EQ(reader_port_getc(f), 'f');
+    ASSERT(reader_port_ungetc(f, 'f'));
+    unsigned datum = read_obj_port(f);
+    ASSERT(IS_SYMBOL(datum));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(datum)], "fresh");
+    ASSERT_EQ(reader_port_getc(f), EOF);
+    reader_forget_port(f);
+    fclose(f);
+    PASS();
+}
+
+TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten)
+{
+    FILE *first = fmemopen((void *)"ab", 2, "r");
+    FILE *second = fmemopen((void *)"xy", 2, "r");
+    ASSERT(first != NULL && second != NULL);
+    ASSERT_EQ(reader_port_getc(first), 'a');
+    ASSERT_EQ(reader_port_getc(second), 'x');
+    ASSERT(reader_port_ungetc(first, 'a'));
+    ASSERT(reader_port_ungetc(second, 'x'));
+    ASSERT_EQ(reader_port_peekc(first), 'a');
+    reader_forget_port(second);
+    fclose(second);
+    ASSERT_EQ(reader_port_getc(first), 'a');
+    ASSERT_EQ(reader_port_getc(first), 'b');
+    ASSERT_EQ(reader_port_getc(first), EOF);
+    reader_forget_port(first);
+    fclose(first);
     PASS();
 }
 
@@ -1431,6 +1720,17 @@ TEST(display_does_not_escape_symbols)
     PASS();
 }
 
+TEST(writer_handles_a_non_utf8_symbol_from_the_c_api)
+{
+    unsigned sym = atom_from_string("\xff");
+    bool ok = false;
+    char *text = render(write_obj_port_checked, sym, &ok);
+    ASSERT(ok && text);
+    ASSERT_STR_EQ(text, "|\xff|");
+    free(text);
+    PASS();
+}
+
 TEST(written_dotted_symbols_read_back)
 {
     const char *names[] = {"-a.", "+.", "->.", "1+."};
@@ -1524,6 +1824,8 @@ int main(void)
     RUN_TEST(read_simple_string);
     RUN_TEST(read_string_with_escapes);
     RUN_TEST(read_string_hex_scalar_escape);
+    RUN_TEST(read_string_multibyte_escape_grows_the_token_buffer);
+    RUN_TEST(read_hex_scalar_escapes_accept_many_leading_zeroes);
     RUN_TEST(read_string_rejects_invalid_scalar_escapes);
     RUN_TEST(read_string_rejects_invalid_utf8);
     RUN_TEST(read_token_rejects_null_character);
@@ -1595,12 +1897,21 @@ int main(void)
     RUN_TEST(read_bytevector_rejects_unterminated_literal);
     RUN_TEST(read_unknown_dispatch_has_valid_error_text);
     RUN_TEST(read_bytevector_rejects_incomplete_prefix);
+    RUN_TEST(read_bytevector_literal_keeps_bytes_across_buffer_growth);
+    RUN_TEST(read_bytevector_rejects_a_cycle_in_a_labelled_tail);
     RUN_TEST(read_bytevector_literal_shapes);
+    RUN_TEST(read_bytevector_preserves_bytes_across_the_cached_prefix);
+    RUN_TEST(utf8_validation_accepts_an_omitted_diagnostic);
+    RUN_TEST(utf8_scalar_width_and_encoding_at_boundaries);
+    RUN_TEST(utf8_two_byte_sequences_decode_only_valid_continuations);
+    RUN_TEST(utf8_count_range_checks_every_byte_in_ascii_chunks);
     RUN_TEST(read_utf8_sequences_in_literals);
     RUN_TEST(read_datum_label_number);
     RUN_TEST(read_datum_label_empty_list);
     RUN_TEST(read_datum_label_cyclic_pair);
     RUN_TEST(read_datum_label_cyclic_vector);
+    RUN_TEST(read_vector_releases_chunk_roots_after_a_dotted_element);
+    RUN_TEST(read_shared_vector_labels_across_chunks);
     RUN_TEST(read_chained_labels_in_large_shared_graph);
     RUN_TEST(read_datum_label_rejects_missing_datum);
     RUN_TEST(read_datum_label_rejects_bare_self_reference);
@@ -1623,6 +1934,8 @@ int main(void)
     // Position tracking
     RUN_TEST(reader_tracks_line);
     RUN_TEST(reader_preserves_multi_char_pushback_across_port_reads);
+    RUN_TEST(first_character_read_can_be_unread_before_a_datum_read);
+    RUN_TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten);
     RUN_TEST(read_trailing_dot_decimal);
     RUN_TEST(read_labeled_booleans_stay_booleans);
     RUN_TEST(read_dot_inside_token_is_a_constituent);
@@ -1635,6 +1948,7 @@ int main(void)
     RUN_TEST(read_many_and_large_datum_labels);
     RUN_TEST(write_labels_cycles_only);
     RUN_TEST(display_does_not_escape_symbols);
+    RUN_TEST(writer_handles_a_non_utf8_symbol_from_the_c_api);
     RUN_TEST(written_dotted_symbols_read_back);
     RUN_TEST(write_reports_nesting_failure);
     RUN_TEST(reader_recovers_after_panic_state);

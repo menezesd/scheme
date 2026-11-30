@@ -127,6 +127,7 @@ enum opcode {
     OP_LIST1,  // Make 1-element list: pop a, push (a)
     OP_LIST2,  // Make 2-element list: pop b, pop a, push (a b)
     OP_LIST3,  // Make 3-element list: pop c, pop b, pop a, push (a b c)
+    OP_LISTN,  // Build a proper list from the next operand's count of values
 
     // Fused compare-and-jump opcodes (common loop patterns)
     OP_JUMPIFNULL,    // Jump if top is null: pop, if null jump to offset
@@ -275,6 +276,9 @@ typedef struct code_object {
     unsigned *constants; // Constant pool (cell indices)
     unsigned const_len;  // Number of constants
     unsigned const_cap;  // Allocated capacity
+    unsigned *const_slots; // Temporary index of constant pool offsets
+    unsigned const_slot_cap;
+    bool const_slots_stale; // Collection changed the indexed cell values
 
     struct code_object **children; // Nested code objects (for lambdas)
     unsigned children_len;
@@ -569,6 +573,7 @@ code_object *code_new(void);
 void code_free(code_object *code);
 void code_emit(code_object *code, unsigned instr);
 unsigned code_add_const(code_object *code, unsigned val);
+void code_release_const_index(code_object *code);
 unsigned code_add_child(code_object *code, code_object *child);
 unsigned code_current_pos(code_object *code);
 void code_patch(code_object *code, unsigned pos, unsigned val);

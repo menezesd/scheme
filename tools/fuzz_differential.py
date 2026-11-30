@@ -797,11 +797,11 @@ class Gen:
         return [["lambda", params, self.gen(ty, e2, b)]] + \
             [self.g_int(env, b) for _ in range(n)]
 
-    def deep_tail_loop(self, env, b):
-        """A loop long enough to overflow any stack unless the call in each
-        tail context really is a tail call."""
+    def deep_tail_loop(self, env, b, standalone=False):
+        """Exercise tail calls, including stack depth in standalone forms."""
         lp, i, acc = self.fresh("lp"), self.fresh("i"), self.fresh("acc")
-        n = self.r.choice(["1000", "20000", "100000"])
+        n = self.r.choice(["1000", "20000", "100000"] if standalone
+                          else ["64", "128", "256"])
         call = [lp, ["-", i, "1"], ["+", acc, "1"]]
         done = ["=", i, "0"]
         body = self.r.choice([
@@ -819,9 +819,10 @@ class Gen:
         ])
         return ["-", ["let", lp, [[i, n], [acc, "0"]], body], n]
 
-    def deep_recursion(self, env, b):
+    def deep_recursion(self, env, b, standalone=False):
         f, n = self.fresh("f"), self.fresh("n")
-        depth = self.r.choice(["500", "3000", "10000"])
+        depth = self.r.choice(["500", "3000", "10000"] if standalone
+                              else ["32", "64", "128"])
         return ["letrec", [[f, ["lambda", [n], ["if", ["=", n, "0"], "0",
                                                ["+", "1", [f, ["-", n, "1"]]]]]]],
                 ["-", [f, depth], self.g_int(env, b)]]
@@ -1467,6 +1468,12 @@ class Gen:
         # Statements
         for _ in range(self.r.randint(3, 10)):
             forms.append(self.statement(env, top))
+        # Long recursion probes run once. The shorter embedded versions can
+        # be multiplied by enclosing loops, generators and procedure calls.
+        if self.chance(0.05):
+            probe = self.r.choice([self.deep_tail_loop, self.deep_recursion])
+            forms.append(["%p", ["lambda", [],
+                                 probe(env, Budget(0, 0), standalone=True)]])
         return forms
 
     def statement(self, env, b):

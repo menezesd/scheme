@@ -5,6 +5,7 @@
 
 #include "prim_internal.h"
 #include <limits.h>
+#include <string.h>
 
 static bool require_vector(unsigned value, const char *name)
 {
@@ -18,22 +19,6 @@ static bool vector_index(unsigned value, unsigned vec, int64_t *idx,
                          const char *name)
 {
     return expect_index(value, vector_len(vec), idx, name);
-}
-
-static unsigned make_vector_from_argv(unsigned len, unsigned *argv)
-{
-    GC_GUARD;
-    // make_vector may trigger GC.  Keep every argument current until it has
-    // been copied into the newly allocated vector.
-    for (unsigned i = 0; i < len; i++)
-        gc_protect(&argv[i]);
-    unsigned vec = make_vector(len, 0);
-    if (vec == TOK_ERROR)
-        return TOK_ERROR;
-    unsigned *data = vector_data_ptr(vec);
-    for (unsigned i = 0; i < len; i++)
-        data[i] = argv[i];
-    return vec;
 }
 
 static unsigned make_filled_vector(unsigned len_arg, unsigned fill,
@@ -70,35 +55,54 @@ static bool vector_range(unsigned argc, unsigned *argv, unsigned first,
     return true;
 }
 
-static unsigned make_vector_from_list(unsigned lst, const char *name)
-{
-    GC_GUARD;
-    gc_protect(&lst);
-    unsigned len = 0;
-    if (!list_length_checked(lst, &len, name))
-        return TOK_ERROR;
-    unsigned vec = make_vector(len, 0);
-    if (vec == TOK_ERROR)
-        return TOK_ERROR;
-    unsigned *data = vector_data_ptr(vec);
-    for (unsigned i = 0; lst; lst = cdr(lst), i++)
-        data[i] = car(lst);
-    return vec;
-}
-
 static unsigned make_list_from_vector(unsigned vec, int64_t start,
                                       int64_t end)
 {
+    if (start == end)
+        return 0;
     GC_GUARD;
     gc_protect(&vec);
-    unsigned result = 0;
-    gc_protect(&result);
-    // Build from the end so each element is simply consed on the front.
-    // alloc_cons roots its arguments, and the data pointer is re-read after
-    // every allocation because a collection can move the vector.
-    for (int64_t i = end; i > start; i--)
-        result = alloc_cons(vector_data_ptr(vec)[i - 1], result);
-    return result;
+    // GC can move the vector cell, but its rooted external payload stays
+    // in place and its elements are updated before allocation resumes.
+    const unsigned *data = vector_data_ptr(vec);
+    return make_list_from_argv((unsigned)(end - start), data + start);
+}
+
+static unsigned copy_vector_range(unsigned argc, unsigned *argv)
+{
+    const char *name = "vector-copy!";
+    unsigned to = argv[0], from = argv[2];
+    int64_t at, start, end;
+    if (!require_vector(from, name) ||
+        !vector_range(argc, argv, 3, from, &start, &end, name) ||
+        !require_vector(to, name) ||
+        !expect_nonneg_int64(argv[1], &at, name))
+        return TOK_ERROR;
+    int64_t count = end - start;
+    if (at > vector_len(to) || count > vector_len(to) - at) {
+        show_error("%s: destination range out of bounds", name);
+        return TOK_ERROR;
+    }
+    if (!count || (to == from && at == start))
+        return 0;
+
+    unsigned *dst = vector_data_ptr(to);
+    const unsigned *src = vector_data_ptr(from) + start;
+    // Self-copies only move tracked references. A dirty destination card
+    // will already be scanned in full by the next minor collection. A
+    // clean old source card cannot contain nursery references.
+    if (to != from && ctx.card_table && is_in_old_gen(to) &&
+        !CARD_IS_DIRTY(ctx.card_table, to / CARD_SIZE) &&
+        (!is_in_old_gen(from) || CARD_IS_DIRTY(ctx.card_table, from / CARD_SIZE))) {
+        for (int64_t i = 0; i < count; i++) {
+            if (is_in_nursery(src[i])) {
+                write_barrier(to, src[i]);
+                break;
+            }
+        }
+    }
+    memmove(dst + at, src, (size_t)count * sizeof(*dst));
+    return 0;
 }
 
 unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
@@ -111,6 +115,20 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
     }
     case PVECTOR: {
         return make_vector_from_argv(argc, argv);
+    }
+    case PVECSPLICE:
+        return make_vector_from_list(argv[0], "append");
+    case PVECAPPEND:
+        return make_vector_from_vectors(argc, argv);
+    case PVECCOPYRANGE:
+        return copy_vector_range(argc, argv);
+    case PVECSLICE: {
+        unsigned vec = argv[0];
+        int64_t start, end;
+        if (!require_vector(vec, "vector-copy") ||
+            !vector_range(argc, argv, 1, vec, &start, &end, "vector-copy"))
+            return TOK_ERROR;
+        return make_vector_slice(vec, (unsigned)start, (unsigned)end);
     }
     case PVECREF: {
         unsigned vec = argv[0];
@@ -145,9 +163,11 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
         int64_t start, end;
         if (!vector_range(argc, argv, 2, vec, &start, &end, "vector-fill!"))
             return TOK_ERROR;
-        unsigned fill = argv[1];
-        for (int64_t i = start; i < end; i++)
-            vector_set_elem(vec, (unsigned)i, fill);
+        if (argv[1])
+            vector_fill_range(vec, (unsigned)start, (unsigned)end, argv[1]);
+        else if (start != end)
+            memset(vector_data_ptr(vec) + start, 0, // lint-gc: ok zero adds no nursery references
+                   (size_t)(end - start) * sizeof(unsigned));
         return 0;
     }
     case PLIST2VEC: {

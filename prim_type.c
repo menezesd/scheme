@@ -159,11 +159,13 @@ unsigned procedure_arity_value(unsigned proc)
         min = max = code->arity;
         bounded = !code->has_rest;
     } else if (IS_FUNCTION(proc)) {
-        unsigned p = car(proc);
-        for (; IS_PAIR(p); p = cdr(p))
-            min++;
+        unsigned tail;
+        if (!pair_chain_length_and_tail(car(proc), &min, &tail)) {
+            show_error("procedure-arity: circular formals");
+            return TOK_ERROR;
+        }
         max = min;
-        bounded = IS_NIL(p);
+        bounded = IS_NIL(tail);
     } else if (IS_CONT(proc) || is_vm_continuation_object(proc)) {
         bounded = false;
     } else {

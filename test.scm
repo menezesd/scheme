@@ -101,6 +101,15 @@
 (test "list" '(1 2 3) (list 1 2 3))
 (test "length" 3 (length '(1 2 3)))
 (test "append" '(1 2 3 4) (append '(1 2) '(3 4)))
+(test "append copies its prefixes and shares its final tail"
+      '(#t #t (1 2 . tail) (changed 2 . tail) (0 1 2 . tail))
+      (let* ((prefix (list 0 1))
+             (last (cons 2 'tail))
+             (joined (append prefix '() last)))
+        (set-car! prefix 'changed)
+        (list (eq? (cddr joined) last)
+              (eq? (append last) last)
+              (cdr joined) (cons (car prefix) last) joined)))
 (test "reverse" '(3 2 1) (reverse '(1 2 3)))
 (test "list-ref" 'b (list-ref '(a b c) 1))
 (test "list-tail" '(c d) (list-tail '(a b c d) 2))
@@ -145,6 +154,17 @@
 (test "pair? false" #f (pair? 5))
 (test "list? true" #t (list? '(1 2 3)))
 (test "list? false" #f (list? '(1 . 2)))
+(test "list? handles proper, dotted, and offset cyclic chains"
+      '(#t #f #f #f)
+      (let* ((n (+ 1 2))
+             (tail (cons 'tail '()))
+             (cycle (list 'entry 'middle))
+             (prefix (cons 'prefix cycle)))
+        (set-cdr! (cdr cycle) cycle)
+        (list (list? (cons n tail))
+              (list? (cons 'head n))
+              (list? prefix)
+              (list? n))))
 (test "symbol? true" #t (symbol? 'foo))
 (test "symbol? false" #f (symbol? 5))
 (test "number? true" #t (number? 42))
@@ -178,6 +198,16 @@
 (test "memq found" '(b c) (memq 'b '(a b c)))
 (test "memq not found" #f (memq 'd '(a b c)))
 (test "member found" '((2) 3) (member '(2) '(1 (2) 3)))
+(test "member and assoc find equal strings and bytevectors among mixed keys"
+      '(#t #t #f)
+      (let* ((key (string-copy "λ"))
+             (entry (cons (bytevector 0 255) 'found))
+             (entries (list '(0 . other) entry))
+             (tail (list (string-copy key) 'last))
+             (items (cons 'λ tail)))
+        (list (eq? (member key items) tail)
+              (eq? (assoc #u8(0 255) entries) entry)
+              (member key '(λ 955 #\λ)))))
 (test "member-procedure" '((2) 3)
       ((member-procedure (lambda (a b) (equal? a b))) '(2) '(1 (2) 3)))
 (test "assq found" '(b . 2) (assq 'b '((a . 1) (b . 2) (c . 3))))
@@ -370,6 +400,63 @@
          (let ((s (write-to-string 12))) (string-set! s 0 #\x) #f))))
 (test "string->list" '(#\a #\b #\c) (string->list "abc"))
 (test "list->string" "abc" (list->string '(#\a #\b #\c)))
+(test "list->string preserves ASCII control bytes and their order"
+      #u8(1 65 10 127)
+      (string->utf8 (list->string
+                      (map integer->char '(1 65 10 127)))))
+(test "string constructors agree at UTF-8 width boundaries"
+      '#u8(127 194 128 223 191 224 160 128 239 191 191
+           240 144 128 128 244 143 191 191)
+      (let* ((chars (map integer->char '(127 128 2047 2048 65535 65536 1114111)))
+             (s (apply string chars)))
+        (and (string=? s (list->string chars)
+                      (vector->string (list->vector chars)))
+             (string->utf8 s))))
+(test "make-string and string-fill! repeat UTF-8 scalars over odd lengths"
+      '("" "ééééé" "雪雪雪雪雪雪雪" "𝄞𝄞𝄞𝄞𝄞𝄞𝄞𝄞𝄞" "xλλλλλx")
+      (let ((s (make-string 7 #\x)))
+        (string-fill! s #\λ 1 6)
+        (list (make-string 0 #\𝄞) (make-string 5 #\é)
+              (make-string 7 #\雪) (make-string 9 #\𝄞) s)))
+(test "list->string validates list shape and element types before encoding"
+      '("Aλ雪𝄞" "list->string: list elements must be characters"
+        "list->string: improper list"
+        "list->string: character cannot be stored in a string")
+      (let ((nul (integer->char 0))
+            (convert (lambda (xs)
+                       (guard (e (else (error-object-message e)))
+                         (list->string xs)))))
+        (list (convert '(#\A #\λ #\雪 #\𝄞))
+              (convert (list nul 'bad))
+              (convert (cons nul 'tail))
+              (convert (list nul)))))
+(test "list->string gives shape errors priority over bad elements"
+      '("list->string: circular list" "list->string: improper list")
+      (let* ((cycle (list 'bad #\λ))
+             (convert (lambda (xs)
+                        (guard (e (else (error-object-message e)))
+                          (list->string xs)))))
+        (set-cdr! (cdr cycle) cycle)
+        (list (convert (cons #\a cycle))
+              (convert (cons 'bad 'tail)))))
+(test "Unicode casing encodes short and long results with the same widths"
+      '(#t #t #t)
+      (list (string=? (string-foldcase (make-string 64 #\ß))
+                      (make-string 128 #\s))
+            (string=? (string-foldcase (make-string 65 #\ß))
+                      (make-string 130 #\s))
+            (string=? (string-upcase (make-string 128 #\𝄞))
+                      (make-string 128 #\𝄞))))
+(test "normalization and casing refresh cached ASCII lengths after mutation"
+      '("abc" "AλC" "aλc" "axc" "AXC")
+      (let* ((s (string-copy "AbC"))
+             (ascii (string-foldcase s)))
+        (string-set! s 1 #\λ)
+        (let ((normalized (string-normalize-nfc s))
+              (lower (string-downcase s)))
+          (string-set! s 1 #\x)
+          (list ascii normalized lower (string-foldcase s)
+                (string-upcase s)))))
 (test "string->symbol" 'hello (string->symbol "hello"))
 (test "symbol->string" "hello" (symbol->string 'hello))
 (test "gensym is distinct from an interned symbol of the same name" '(#t #f #t)
@@ -379,6 +466,68 @@
               (eq? ordinary (string->symbol (symbol->string fresh))))))
 (test "string<? multiple" #t (string<? "a" "b" "c"))
 (test "string-ci=? unicode foldcase" #t (string-ci=? "straße" "STRASSE"))
+(test "case-insensitive comparisons honor cached widths after string mutation"
+      '(3 #t #t #t)
+      (let ((s (string-copy "AbC")))
+        (list (string-length s)
+              (string-ci=? s "abc")
+              (begin (string-set! s 1 #\ẞ) (string-ci=? s "assc"))
+              (begin (string-length s)
+                     (string-set! s 1 #\B) (string-ci=? s "abc")))))
+(test "repeated string operands preserve ordering and validation"
+      '(#t #t #f #t)
+      (let ((s (string-copy "Straße")))
+        (list (string-ci=? s s "STRASSE" s s)
+              (string<=? s s s)
+              (string<? s s 'unreached)
+              (guard (e (else #t)) (string=? 1 1) #f))))
+(test "string comparisons validate arguments only as far as needed"
+      '(#t #f #t #t)
+      (let ((view (string-slice "λabc雪" 1 4)))
+        (list (string<? "ab" view "abd")
+              (string<? "z" view 'unreached)
+              (guard (e (else #t)) (string<? "ab" view 'reached) #f)
+              (string-ci=? "STRASSE" "Straße" "strasse"))))
+(test "ASCII foldcase preserves punctuation and compares with Unicode folds"
+      '("" "az[!9" #t #t #t)
+      (list (string-foldcase "") (string-foldcase "AZ[!9")
+            (string-ci=? (make-string 300 #\A) (make-string 300 #\a))
+            (string-ci=? "STRASSE" "Straße")
+            (string-ci<? "A!" "a[")))
+(test "ASCII classification agrees across cached and uncached string operations"
+      '(#t "a\x7f;" "A\x7f;" #t "é" "É")
+      (let* ((ascii (string-copy "A\x7f;"))
+             (unicode (string-copy "é"))
+             (uncached (string-ci=? ascii "a\x7f;")))
+        (string-length ascii)
+        (string-length unicode)
+        (list uncached (string-foldcase ascii) (string-normalize-nfc ascii)
+              (string-ci=? unicode "É")
+              (string-normalize-nfd unicode) (string-upcase unicode))))
+(test "normalization and casing refresh ASCII classification for changed views"
+      '(1 "A" "é" "É" 1 "B")
+      (let* ((source (string-copy "λa雪"))
+             (view (string-slice source 1 2))
+             (ascii-length (string-length view))
+             (ascii-upper (string-upcase view)))
+        (string-set! source 1 #\é)
+        (let ((decomposed (string-normalize-nfd view))
+              (upper (string-upcase view))
+              (unicode-length (string-length view)))
+          (string-set! source 1 #\b)
+          (list ascii-length ascii-upper decomposed upper unicode-length
+                (string-upcase view)))))
+(test "all Unicode normalization forms preserve ASCII and snapshot views"
+      '("x!" ("A!" "A!" "A!" "A!") #t)
+      (let* ((source (string-copy "λA!雪"))
+             (view (string-slice source 1 3))
+             (results (list (string-normalize-nfc view)
+                            (string-normalize-nfd view)
+                            (string-normalize-nfkc view)
+                            (string-normalize-nfkd view))))
+        (string-set! view 0 #\x)
+        (list view results
+              (guard (e (else #t)) (string-set! (car results) 0 #\q) #f))))
 (test "search and byte I/O validate arguments"
       '(#t #t #t #t #t)
       (list
@@ -685,6 +834,25 @@
       (pair-fold (lambda (pair acc) (set-cdr! pair acc) pair)
                  '() (list 1 2 3)))
 (test "apply" 6 (apply + '(1 2 3)))
+(test "apply combines a prefix with empty and nonempty final lists"
+      '((prefix) (prefix middle tail) (tail) ())
+      (let ((collect (lambda args args))
+            (tail (list 'tail)))
+        (list (apply collect 'prefix '())
+              (apply collect 'prefix 'middle tail)
+              (apply collect tail)
+              (apply collect '()))))
+(test "apply preserves middle arguments when its stack grows"
+      #t
+      (let* ((middle (map number->string (iota 96)))
+             (suffix (iota 2048 96))
+             (expected (append middle suffix))
+             (form (cons 'apply
+                         (cons 'list
+                               (append middle (list (list 'quote suffix)))))))
+        (and (equal? (eval form (interaction-environment)) expected)
+             (equal? (apply apply (cons list (append middle (list suffix))))
+                     expected))))
 (test "for-each" 6 (let ((sum 0)) (for-each (lambda (x) (set! sum (+ sum x))) '(1 2 3)) sum))
 (test "for-each multiple stops at shortest" '(5 7)
       (let ((seen '()))
@@ -768,17 +936,41 @@
       (let ((port (open-binary-input-file "/dev/null")))
         (list (u8-ready? port)
               (eof-object? (read-u8 port)))))
-(test "read/write-u8 binary file preserves bytes" '(195 169)
+(test "read/write-u8 binary file preserves bytes and port errors"
+      '(0 195 169 255 "write-bytevector: not an output port")
       (let ((path (temporary-file-path)))
         (let ((out (open-binary-output-file path)))
+          (write-u8 0 out)
           (write-u8 195 out)
           (write-u8 169 out)
+          (write-u8 255 out)
           (close-output-port out))
         (let ((in (open-binary-input-file path)))
-          (let ((result (list (read-u8 in) (read-u8 in))))
+          (let ((result (list (read-u8 in) (read-u8 in)
+                              (read-u8 in) (read-u8 in)
+                              (guard (e (else (error-object-message e)))
+                                (write-u8 0 in)))))
             (close-input-port in)
             (delete-file path)
             result))))
+(test "read-u8 consumes a peeked byte and reports EOF on binary files"
+      '((#t 0) 0 0 0 255 #t #t "read-bytevector: not an input port")
+      (let ((path (temporary-file-path)) (wrong-direction #f))
+        (call-with-binary-output-file path
+          (lambda (p)
+            (set! wrong-direction
+                  (guard (e (else (error-object-message e))) (read-u8 p)))
+            (write-bytevector #u8(0 255) p)))
+        (let ((result
+               (call-with-binary-input-file path
+                 (lambda (p)
+                   (list (parameterize ((current-input-port p))
+                           (list (u8-ready?) (peek-u8)))
+                         (peek-u8 p) (peek-u8 p) (read-u8 p) (read-u8 p)
+                         (eof-object? (peek-u8 p)) (eof-object? (read-u8 p))
+                         wrong-direction)))))
+          (delete-file path)
+          result)))
 (test "call-with-binary-output-file writes and closes" '(#u8(0 255) #f)
       (let ((path (temporary-file-path))
             (port #f))
@@ -858,6 +1050,17 @@
             (list (char=? char (integer->char 955))
                   (begin (unread-char char port)
                          (char=? (read-char port) char)))))))
+(test "Unicode string-port peeks preserve position and unread history"
+      '(#\λ #\λ #\λ #\𝄞 #\λ #\λ #\𝄞 #\雪 #t)
+      (let ((p (open-input-string "zλ𝄞雪x" 1 4)))
+        (let* ((first-peek (peek-char p))
+               (second-peek (peek-char p))
+               (first (read-char p))
+               (next (peek-char p))
+               (unread (unread-char first p)))
+          (list first-peek second-peek first next unread
+                (read-char p) (read-char p) (read-char p)
+                (eof-object? (read-char p))))))
 (test "unread-char follows a re-encoded source prefix" '(#\b #\c)
       (let* ((source (string-copy "abc"))
              (port (open-input-string source)))
@@ -894,6 +1097,46 @@
         #f))
 (test "call-with-output-string" "test"
       (call-with-output-string (lambda (p) (display "test" p))))
+(test "string-port write-char handles ASCII and Unicode and still rejects NUL"
+      '("Aλ" "write-char: null character cannot be stored in a string")
+      (let ((p (open-output-string)))
+        (write-char #\A p)
+        (write-char #\λ p)
+        (let ((message (guard (e (else (error-object-message e)))
+                         (write-char (integer->char 0) p))))
+          (list (get-output-string p) message))))
+(test "large string-port writes preserve the existing prefix and later writes"
+      '(20002 #\λ #\雪 #\𝄞)
+      (let ((p (open-output-string)))
+        (write-char #\λ p)
+        (display (make-string 20000 #\雪) p)
+        (write-char #\𝄞 p)
+        (let ((s (get-output-string p)))
+          (list (string-length s) (string-ref s 0)
+                (string-ref s 20000) (string-ref s 20001)))))
+(test "display uses the current byte width of a cached string"
+      "abc|a𝄞c|azc"
+      (let ((s (string-copy "abc")) (p (open-output-string)))
+        (string-length s)
+        (display s p)
+        (display "|" p)
+        (string-set! s 1 #\𝄞)
+        (string-length s)
+        (display s p)
+        (display "|" p)
+        (string-set! s 1 #\z)
+        (display s p)
+        (get-output-string p)))
+(test "empty display leaves the output string and return value intact"
+      '("" "" "λ!" #t)
+      (let ((p (open-output-string)) (empty (string-copy "")))
+        (display empty p)
+        (let ((before (get-output-string p)))
+          (display "λ" p)
+          (let ((returned (display empty p)))
+            (display "!" p)
+            (list before returned (get-output-string p)
+                  (eq? returned empty))))))
 (test "closed output string port retains text and rejects writes" '("λ𝄞" #f #t)
       (let ((p (open-output-string)))
         (display "λ𝄞" p)
@@ -1072,6 +1315,11 @@
 
 (test "values/call-with-values" 3
       (call-with-values (lambda () (values 1 2)) +))
+(test "call-with-values forwards a large ordered argument list"
+      #t
+      (let ((expected (iota 5000)))
+        (equal? expected
+                (call-with-values (lambda () (apply values expected)) list))))
 (test "call/cc continuation accepts multiple values" '(1 2)
       (call-with-values
         (lambda () (call/cc (lambda (k) (k 1 2))))
@@ -1269,6 +1517,16 @@
        (guard (e (#t #t)) (drop '(1 2 3) 4) #f)))
 (test "list-copy preserves dotted tail" '(1 2 3 . end)
       (list-copy (cons 1 (cons 2 (cons 3 'end)))))
+(test "list-copy creates fresh pairs and shares elements and the dotted tail"
+      '(#f #f #t #t)
+      (let* ((element (vector 'element))
+             (tail (vector 'tail))
+             (source (cons element (cons 'middle tail)))
+             (copy (list-copy source)))
+        (list (eq? copy source) (eq? (cdr copy) (cdr source))
+              (eq? (car copy) element) (eq? (cddr copy) tail))))
+(test "list-copy rejects a circular spine" #t
+      (guard (e (#t #t)) (list-copy (circular-list 'a 'b)) #f))
 (test "count-pairs handles proper, dotted, circular, prefixed, and atomic objects"
       '(3 3 3 4 0)
       (let ((cycle (circular-list 'a 'b 'c)))
@@ -1640,8 +1898,42 @@
 ; Empty strings
 (test "empty string length" 0 (string-length ""))
 (test "empty string->list" '() (string->list ""))
+(test "string->list validates empty multibyte ranges"
+      '(() () () "string->list: invalid indices")
+      (let ((s "aλ雪"))
+        (list (string->list s 0 0)
+              (string->list s 2 2)
+              (string->list s 3)
+              (guard (e (else (error-object-message e)))
+                (string->list s 4 4)))))
 (test "empty list->string" "" (list->string '()))
 (test "empty string append" "hello" (string-append "" "hello" ""))
+(test "one-argument string-append takes an immutable snapshot"
+      '("" "x𝄞" "λ𝄞" #f #t)
+      (let* ((source (string-copy "aλ𝄞b"))
+             (view (string-slice source 1 3))
+             (snapshot (string-append view)))
+        (string-set! view 0 #\x)
+        (list (string-append) view snapshot (eq? snapshot view)
+              (guard (e (else #t)) (string-set! snapshot 0 #\y) #f))))
+(test "string-append uses current byte widths after a cached source changes"
+      '(3 "[abc]" 3 "[a𝄞c]" "[azc]")
+      (let ((source (string-copy "abc")))
+        (let* ((before-length (string-length source))
+               (before (string-append "[" source "]")))
+          (string-set! source 1 #\𝄞)
+          (let* ((after-length (string-length source))
+                 (wide (string-append "[" source "]")))
+            (string-set! source 1 #\z)
+            (list before-length before after-length wide
+                  (string-append "[" source "]"))))))
+(test "string-append preserves order across many empty arguments"
+      '("λ雪" "" #t)
+      (let ((empty (make-list 70 "")))
+        (list (apply string-append "λ" (append empty (list "雪" "")))
+              (apply string-append empty)
+              (guard (e (else #t))
+                (apply string-append (append empty '(not-a-string))) #f))))
 (test "empty substring" "" (substring "hello" 2 2))
 
 ; Long strings
@@ -1653,7 +1945,20 @@
 
 ; Empty vectors
 (test "empty vector length" 0 (vector-length '#()))
+(test "empty vector constructors allocate fresh vectors"
+      '((0 0 0) #f #f #f)
+      (let ((a (make-vector 0 (list 'unused)))
+            (b (vector))
+            (c (vector-copy (vector 'source) 1 1)))
+        (list (map vector-length (list a b c))
+              (eq? a b) (eq? b c) (eq? a c))))
 (test "empty vector->list" '() (vector->list '#()))
+(test "vector->list accepts an empty range at any valid position"
+      '(() () () ())
+      (list (vector->list '#() 0 0)
+            (vector->list '#(a b c) 0 0)
+            (vector->list '#(a b c) 1 1)
+            (vector->list '#(a b c) 3)))
 (test "empty list->vector" '#() (list->vector '()))
 
 ; Vector modification
@@ -1750,6 +2055,42 @@
 (hash-table-set! ht "answer" 42)
 (hash-table-set! ht '(a b) 'list-key)
 (test "hash-table-ref string key" 42 (hash-table-ref ht "answer"))
+(test "equal? handles distinct pairs sharing both fields"
+      '(#t #t #f)
+      (let* ((tail (list 'cycle))
+             (item (vector 'shared))
+             (a (cons item tail))
+             (b (cons item tail)))
+        (set-cdr! tail tail)
+        (let ((direct (equal? a b))
+              (nested (equal? (vector a) (vector b))))
+          (set-car! b 'different)
+          (list direct nested (equal? a b)))))
+(test "equal? compares independently constructed bignums by value"
+      '(#t #t #f #f)
+      (let ((a (expt 2 90))
+            (b (string->number "1237940039285380274899124224")))
+        (list (equal? a b) (equal? (vector a) (vector b))
+              (equal? a (+ b 1)) (equal? a (- b)))))
+(test "equal? scalar comparisons preserve type and value distinctions"
+      '(#t #f #t #f #t #f #f)
+      (list (equal? (integer->char 955) #\λ)
+            (equal? #\λ 955)
+            (equal? (string->symbol "alpha") 'alpha)
+            (equal? 'alpha "alpha")
+            (equal? (string->number "1.25") 1.25)
+            (equal? 1.0 1)
+            (equal? '() (vector))))
+(test "equal? compares string views by their current contents"
+      '(#t #t #f #f #t)
+      (let* ((source (string-copy "aλ雪z"))
+             (view (string-slice source 1 3))
+             (copy (string-copy view)))
+        (let ((direct (equal? view copy))
+              (nested (equal? (vector view) (vector copy))))
+          (string-set! source 1 #\x)
+          (list direct nested (equal? view copy)
+                (equal? view 'not-a-string) (equal? "x雪" view)))))
 (test "hash-table-ref equal list key" 'list-key (hash-table-ref ht '(a b)))
 
 (test "hash tables recognize equal cycles of different lengths"
@@ -1782,6 +2123,18 @@
             (= (hash left) (hash right))
             (loop (- depth 1) (vector left left)
                   (vector right right)))))
+(test "hash tables find separately computed bignum keys after GC"
+      '(#t positive negative)
+      (let* ((a (+ (expt 2 1024) 3))
+             (b (- (expt 2 1024) -3))
+             (eqv-table (make-strong-eqv-hash-table))
+             (equal-table (make-equal-hash-table)))
+        (hash-table-set! eqv-table a 'positive)
+        (hash-table-set! equal-table (list (- a)) 'negative)
+        (gc-flip)
+        (list (= (hash a) (hash b))
+              (hash-table-ref eqv-table b)
+              (hash-table-ref equal-table (list (- b))))))
 
 ;; scheme_hash had no BT_INEXACT case, so flonums hashed by cell index while
 ;; hash_key_equal compares them via deep_equal (by CELL_ID, the double's bit
@@ -1829,6 +2182,39 @@
         (loop (+ i 1)))))
 (test "hash-table resizes" 9801 (hash-table-ref resize-ht 99))
 (test "hash-table size after resize" 100 (hash-table-size resize-ht))
+(test "hash-table constructors reject unrepresentable capacity hints"
+      '("make-hash-table: hash table too large"
+        "make-strong-eq-hash-table: hash table too large" 0)
+      (list (guard (e (else (error-object-message e)))
+              (make-hash-table 9223372036854775807))
+            (guard (e (else (error-object-message e)))
+              (make-strong-eq-hash-table 9223372036854775807))
+            (hash-table-size (make-hash-table 17))))
+(test "hash-table insertion and updates preserve structural keys across growth"
+      '(40 100 39 missing #t)
+      (let ((table (make-hash-table 1)))
+        (do ((i 0 (+ i 1))) ((= i 40))
+          (hash-table-set! table (vector 'key i) i))
+        (hash-table-set! table (vector 'key 0) 100)
+        (list (hash-table-size table)
+              (hash-table-ref table (vector 'key 0))
+              (hash-table-ref table (vector 'key 39))
+              (hash-table-ref table (vector 'key 40) (lambda () 'missing))
+              (let loop ((i 1))
+                (or (= i 40)
+                    (and (= (hash-table-ref table (vector 'key i)) i)
+                         (loop (+ i 1))))))))
+(test "hash-table growth updates a key rediscovered during rehash"
+      '(12 updated #t)
+      (let ((table (make-hash-table 1))
+            (key (string-copy "a")))
+        (hash-table-set! table key 'old)
+        (do ((i 0 (+ i 1))) ((= i 11))
+          (hash-table-set! table i i))
+        (string-set! key 0 #\b)
+        (hash-table-set! table (string-copy "b") 'updated)
+        (list (hash-table-size table) (hash-table-ref table "b")
+              (if (memq key (hash-table-keys table)) #t #f))))
 (define equal-ht (make-equal-hash-table))
 (hash-table-set! equal-ht '(x y) 17)
 (test "make-equal-hash-table uses equal?" 17 (hash-table-ref equal-ht '(x y)))
@@ -1849,6 +2235,18 @@
 (hash-table-set! eqv-ht 1000 'numeric)
 (hash-table-set! eqv-ht "key" 'string-object)
 (test "make-strong-eqv-hash-table numeric" 'numeric (hash-table-ref eqv-ht 1000))
+(test "hash tables retain identity and numeric equivalence for bignum keys"
+      '(found missing found found)
+      (let ((eq-table (make-strong-eq-hash-table))
+            (eqv-table (make-strong-eqv-hash-table))
+            (key (expt 2 90))
+            (copy (string->number "1237940039285380274899124224")))
+        (hash-table-set! eq-table key 'found)
+        (hash-table-set! eqv-table key 'found)
+        (list (hash-table-ref eq-table key)
+              (hash-table-ref eq-table copy (lambda () 'missing))
+              (hash-table-ref eqv-table key)
+              (hash-table-ref eqv-table copy))))
 (test "make-strong-eqv-hash-table not string equal" 'missing
       (hash-table-ref eqv-ht (string-append "k" "ey") (lambda () 'missing)))
 (test "hash-table-equivalence-function eqv?" #t
@@ -1931,6 +2329,15 @@
         #f))
 (define resize-ht-copy (hash-table-copy resize-ht))
 (test "hash-table-copy size" 100 (hash-table-size resize-ht-copy))
+(test "copying an empty pre-sized table preserves its equivalence"
+      '(0 1 found missing)
+      (let* ((source (make-strong-eq-hash-table 4096))
+             (copy (hash-table-copy source))
+             (key (vector 'key)))
+        (hash-table-set! copy key 'found)
+        (list (hash-table-size source) (hash-table-size copy)
+              (hash-table-ref copy key)
+              (hash-table-ref copy (vector 'key) (lambda () 'missing)))))
 (test "hash-table-copy value" 9801 (hash-table-ref resize-ht-copy 99))
 (hash-table-clear! resize-ht)
 (test "hash-table-clear!" 0 (hash-table-size resize-ht))
@@ -1996,17 +2403,172 @@
 (test "read-char unicode" #\λ (read-char unicode-in-str-port))
 (test "read-string unicode character count" "x"
       (read-string 1 unicode-in-str-port))
+(test "string-port character reads keep byte and character positions in sync"
+      '(#\a #\a #\λ #\λ #\z #t)
+      (let* ((source (string-copy "x aλby"))
+             (port (open-input-string source 2 5)))
+        (list (peek-char port)
+              (read-char port)
+              (peek-char port)
+              (read-char port)
+              (begin (string-set! source 4 #\z) (read-char port))
+              (eof-object? (peek-char port)))))
 (test "read-string advances source-backed port once" #\c
       (let* ((source (string-copy "abcd"))
              (port (open-input-string source 1 3)))
         (read-string 1 port)
         (string-set! source 1 #\B)
         (read-char port)))
+(test "read-string copies a Unicode slice and keeps the source position"
+      '("" "λ雪" #\x "x" #t "")
+      (let* ((source (string-copy "aλ𝄞bz"))
+             (port (open-input-string source 1 4))
+             (empty (read-string 0 port))
+             (first (read-string 2 port)))
+        (string-set! source 2 #\A)
+        (string-set! source 3 #\x)
+        (string-set! first 1 #\雪)
+        (list empty first (peek-char port) (read-string 20 port)
+              (eof-object? (read-string 1 port)) (read-string 0 port))))
+(test "file character reads and peeks preserve ASCII and NUL"
+      '(0 0 65 65 955 #t)
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path
+          (lambda (p)
+            (write-char (integer->char 0) p)
+            (write-string "Aλ" p)))
+        (let ((result
+               (call-with-input-file path
+                 (lambda (p)
+                   (list (char->integer (peek-char p))
+                         (char->integer (read-char p))
+                         (char->integer (peek-char p))
+                         (char->integer (read-char p))
+                         (char->integer (read-char p))
+                         (eof-object? (read-char p)))))))
+          (delete-file path)
+          result)))
+(test "file read-string preserves scalars across buffer growth"
+      '(257 #\𝄞 #\雪 #\!)
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path
+          (lambda (port)
+            (write-string (make-string 126 #\a) port)
+            (write-char #\𝄞 port)
+            (write-string (make-string 130 #\雪) port)
+            (write-char #\! port)))
+        (let ((result
+               (call-with-input-file path
+                 (lambda (port)
+                   (let ((s (read-string 257 port)))
+                     (list (string-length s) (string-ref s 126)
+                           (string-ref s 256) (read-char port)))))))
+          (delete-file path)
+          result)))
+(test "read-string crosses a long ASCII run at an exact character boundary"
+      '(65536 #\𝄞 "𝄞a" #t)
+      (let* ((s (string-append (make-string 65536 #\a) "𝄞a"))
+             (p (open-input-string s))
+             (prefix (read-string 65536 p)))
+        (list (string-length prefix) (peek-char p) (read-string 2 p)
+              (eof-object? (read-string 1 p)))))
+(test "read-string refreshes ASCII slice status after width changes"
+      '("ab" "𝄞" "de" #t)
+      (let* ((source (string-copy "λabcde雪"))
+             (port (open-input-string source 1 6))
+             (first (read-string 2 port)))
+        (string-set! source 3 #\𝄞)
+        (let ((middle (read-string 1 port)))
+          (string-set! source 3 #\c)
+          (list first middle (read-string 20 port)
+                (eof-object? (read-string 1 port))))))
 (test "read-line returns immutable string" #t
       (let ((s (read-line (open-input-string "a\n"))))
         (guard (e (#t #t))
           (string-set! s 0 #\x)
           #f)))
+(test "read-line handles file buffer boundaries and errors"
+      '("" 127 (128 #\é) 257 "read-line: null character in string"
+        "after" #t #t)
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path
+          (lambda (p)
+            (newline p)
+            (write-string (make-string 127 #\a) p)
+            (newline p)
+            (write-string (make-string 127 #\b) p)
+            (write-string "é\n" p)
+            (write-string (make-string 257 #\c) p)
+            (write-string "\nbefore" p)
+            (write-char (integer->char 0) p)
+            (write-string "after" p)))
+        (let ((result
+               (call-with-input-file path
+                 (lambda (p)
+                   (let* ((empty (read-line p))
+                          (small (read-line p))
+                          (grown (read-line p))
+                          (large (read-line p))
+                          (failure (guard (e (else (error-object-message e)))
+                                     (read-line p))))
+                     (list empty (string-length small)
+                           (list (string-length grown) (string-ref grown 127))
+                           (string-length large) failure (read-line p)
+                           (eof-object? (read-line p))
+                           (eof-object? (read-line p))))))))
+          (delete-file path)
+          result)))
+(test "read-string grows its file buffer without splitting UTF-8 characters"
+      '("z" 128 #\𝄞 260 "end" #t "")
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path
+          (lambda (p)
+            (write-string "z" p)
+            (write-string (make-string 127 #\a) p)
+            (write-string "𝄞" p)
+            (write-string (make-string 260 #\b) p)
+            (write-string "end" p)))
+        (let ((result (call-with-input-file path
+                        (lambda (p)
+                          (let* ((short (read-string 1 p))
+                                 (mixed (read-string 128 p))
+                                 (long (read-string 260 p)))
+                            (list short (string-length mixed) (string-ref mixed 127)
+                                  (string-length long) (read-string 10 p)
+                                  (eof-object? (read-string 1 p))
+                                  (read-string 0 p)))))))
+          (delete-file path)
+          result)))
+(test "read-line keeps Unicode slice position after source mutation"
+      '("λ𝄞\r" "" "雪x" #t)
+      (let* ((source (string-copy "pλ𝄞\r\n\n雪yz"))
+             (port (open-input-string source 1 8))
+             (first (read-line port)))
+        (string-set! source 2 #\a)
+        (string-set! source 7 #\x)
+        (list first (read-line port) (read-line port)
+              (eof-object? (read-line port)))))
+(test "read-line tracks ASCII slices across mixed-width source edits"
+      '("a\r" "𝄞" "c" #t)
+      (let* ((s (string-copy "λa\r\nb\nc雪"))
+             (p (open-input-string s 1 7))
+             (first (read-line p)))
+        (string-set! s 1 #\雪)
+        (string-set! s 4 #\𝄞)
+        (let ((second (read-line p)))
+          (string-set! s 1 #\a)
+          (string-set! s 4 #\b)
+          (list first second (read-line p) (eof-object? (read-line p))))))
+(test "read preserves a string slice's delimiter after source re-encoding"
+      '(123 #\) λbc #t)
+      (let* ((s (string-copy "雪123)abc雪"))
+             (p (open-input-string s 1 8))
+             (first (read p)))
+        (string-set! s 1 #\𝄞)
+        (string-set! s 5 #\λ)
+        (let ((delimiter (read-char p))
+              (second (read p)))
+          (list first delimiter second (eof-object? (read p))))))
 (define unicode-out-str-port (open-output-string))
 (write-char #\λ unicode-out-str-port)
 (test "write-char unicode" "λ" (get-output-string unicode-out-str-port))
@@ -2014,6 +2576,37 @@
 (write-string "λx" unicode-range-out-str-port 1 2)
 (test "write-string unicode range" "x"
       (get-output-string unicode-range-out-str-port))
+(test "write-string handles full and end-aligned Unicode ranges"
+      '("aλ雪𝄞" "aλ雪𝄞" "λ雪𝄞" "" "λ雪")
+      (let ((s "aλ雪𝄞"))
+        (list (call-with-output-string
+                (lambda (port)
+                  (parameterize ((current-output-port port))
+                    (write-string s))))
+              (call-with-output-string (lambda (port) (write-string s port)))
+              (call-with-output-string (lambda (port) (write-string s port 1)))
+              (call-with-output-string (lambda (port) (write-string s port 4 4)))
+              (call-with-output-string (lambda (port) (write-string s port 1 3))))))
+(test "write-string skips empty ranges and still validates the port"
+      '("aλ" #t)
+      (let ((port (open-output-string)))
+        (write-string "aλ雪" port 2 2)
+        (write-string "aλ雪" port 0 2)
+        (let ((text (get-output-string port)))
+          (close-output-port port)
+          (list text (guard (e (else #t))
+                       (write-string "aλ雪" port 2 2) #f)))))
+(test "text output wrappers honor the current output port"
+      "λ(a)#(b)(c)!\n"
+      (call-with-output-string
+        (lambda (port)
+          (parameterize ((current-output-port port))
+            (display "λ")
+            (write '(a))
+            (write-shared '#(b))
+            (write-simple '(c))
+            (write-char #\!)
+            (newline)))))
 (test "input-port-open?" #t (input-port-open? in-str-port))
 (close-input-port in-str-port)
 (test "input-port-open? closed" #f (input-port-open? in-str-port))
@@ -2118,10 +2711,26 @@
       (let ((p (open-input-bytevector (bytevector 1))))
         (read-bytevector 1 p)
         (read-bytevector 0 p)))
+(test "zero-byte reads preserve the position of an in-memory bytevector port"
+      '(#u8() 0 10 #u8(20) #t #u8(0))
+      (let ((port (open-input-bytevector #u8(10 20)))
+            (target (bytevector 0)))
+        (list (read-bytevector 0 port)
+              (read-bytevector! target port 1 1)
+              (read-u8 port)
+              (read-bytevector (expt 2 100) port)
+              (eof-object? (read-bytevector 1 port))
+              target)))
 (test "read-bytevector! bytevector input port" '(2 #u8(0 10 20 0))
       (let ((p (open-input-bytevector (bytevector 10 20 30)))
             (target (bytevector 0 0 0 0)))
         (list (read-bytevector! target p 1 3) target)))
+(test "read-bytevector! handles overlap with the input port's source"
+      '(3 #u8(1 1 2 3) 3)
+      (let* ((source (bytevector 1 2 3 4))
+             (port (open-input-bytevector source))
+             (count (read-bytevector! source port 1 4)))
+        (list count source (read-u8 port))))
 (test "read-bytevector! honors empty target range and EOF"
       '(0 10 #t)
       (let ((p (open-input-bytevector (bytevector 10 20))))
@@ -2136,6 +2745,35 @@
               (guard (e (#t #t)) (u8-ready? p p) #f))))
 (define compat-bvout (open-output-bytevector))
 (test "bytevector output port?" #t (output-port? compat-bvout))
+(test "equal? compares bytevector contents directly and within vectors"
+      '(#t #t #t #f #f #f)
+      (let ((a (bytevector 0 255)) (b (bytevector 0 255)))
+        (let ((direct (equal? a b))
+              (nested (equal? (vector a) (vector b))))
+          (bytevector-u8-set! b 1 254)
+          (list (equal? (bytevector) (bytevector)) direct nested
+                (equal? a b) (equal? a #u8(0)) (equal? a '#(0 255))))))
+(test "empty bytevector copies preserve bounds checks"
+      '(#u8() #u8() #u8(1 2) #t #t)
+      (let ((dst (bytevector 1 2)))
+        (bytevector-copy! dst 2 #u8() 0 0)
+        (bytevector-copy! (bytevector) 0 dst 2 2)
+        (list (bytevector-copy #u8())
+              (bytevector-copy dst 2 2)
+              dst
+              (guard (e (else #t)) (bytevector-copy! dst 3 #u8()) #f)
+              (guard (e (else #t)) (bytevector-copy dst 3 3) #f))))
+(test "bytevector concatenation and snapshots skip empty chunks"
+      '(#u8() #u8(1 2) #u8() #u8(3 4))
+      (let ((p (open-output-bytevector)))
+        (write-bytevector #u8() p)
+        (let ((empty (get-output-bytevector p)))
+          (write-bytevector #u8(3) p)
+          (write-bytevector #u8() p)
+          (write-bytevector #u8(4) p)
+          (list (bytevector-append #u8() #u8())
+                (bytevector-append #u8() #u8(1) #u8() #u8(2) #u8())
+                empty (get-output-bytevector p)))))
 (test "bytevector output binary" #t (binary-port? compat-bvout))
 (test "bytevector output not textual" #f (textual-port? compat-bvout))
 (test "bytevector output open" #t (output-port-open? compat-bvout))
@@ -2145,6 +2783,68 @@
       (begin
         (close-output-port compat-bvout)
         (get-output-bytevector compat-bvout)))
+(test "bytevector output snapshots preserve chunk order and independence"
+      '(#u8() #u8(99 2 3) #u8(1 2 3 4 0))
+      (let ((p (open-output-bytevector))
+            (source (bytevector 0 2 3 0)))
+        (let ((empty (get-output-bytevector p)))
+          (write-u8 1 p)
+          (write-bytevector source p 1 3)
+          (write-bytevector #u8() p)
+          (let ((first (get-output-bytevector p)))
+            (bytevector-u8-set! first 0 99)
+            (bytevector-u8-set! source 1 100)
+            (write-bytevector #u8(4 0) p)
+            (close-output-port p)
+            (list empty first (get-output-bytevector p))))))
+(test "newline returns the bytevector port's chunk list"
+      '(#t #u8(1 10) "write-u8: port is closed")
+      (let* ((port (open-output-bytevector))
+             (previous (write-u8 1 port))
+             (chunks (newline port)))
+        (close-output-port port)
+        (list (eq? (cdr chunks) previous) (get-output-bytevector port)
+              (guard (e (else (error-object-message e))) (newline port)))))
+(test "write-char to a bytevector port preserves bytes and return values"
+      '(() () #u8(65 206 187 33) (#u8(33) #u8(187) #u8(206) #u8(65)) #t)
+      (let ((port (open-output-bytevector)))
+        (let* ((ascii (write-char #\A port))
+               (unicode (write-char #\λ port))
+               (chunks (write-u8 33 port)))
+          (list ascii unicode (get-output-bytevector port) chunks
+                (guard (e (else #t))
+                  (write-char (integer->char 0) port) #f)))))
+(test "display to a bytevector port keeps UTF-8 bytes and chunk boundaries"
+      '(#u8(195 169 65 10) (#u8(10) #u8(65) #u8(169) #u8(195))
+        "write-u8: port is closed")
+      (let ((p (open-output-bytevector)))
+        (display "é" p)
+        (display (string-slice "λ" 1 1) p)
+        (display #\A p)
+        (let ((chunks (write-u8 10 p)))
+          (close-output-port p)
+          (display "" p)
+          (list (get-output-bytevector p) chunks
+                (guard (e (else (error-object-message e)))
+                  (display "x" p))))))
+(test "bytevector snapshot validates a mutated chunk list"
+      '("reverse: improper list" "reverse: circular list"
+        "bytevector-append: not a bytevector" #u8(42))
+      (let* ((p (open-output-bytevector))
+             (chunks (write-u8 42 p))
+             (chunk (car chunks))
+             (snapshot (lambda ()
+                         (guard (e (else (error-object-message e)))
+                           (get-output-bytevector p)))))
+        (set-cdr! chunks 'dotted)
+        (let ((improper (snapshot)))
+          (set-cdr! chunks chunks)
+          (let ((circular (snapshot)))
+            (set-cdr! chunks '())
+            (set-car! chunks 'invalid)
+            (let ((invalid (snapshot)))
+              (set-car! chunks chunk)
+              (list improper circular invalid (snapshot)))))))
 (test "call-with-output-bytevector" #u8(65 255)
       (call-with-output-bytevector
         (lambda (p) (write-bytevector #u8(65 255) p))))
@@ -2226,8 +2926,51 @@
 (test "read-bytevector! range" 2 (read-bytevector! compat-target compat-in-slice 1 3))
 (test "read-bytevector! range target" #u8(0 65 66 0 0) compat-target)
 (close-input-port compat-in-slice)
+(test "read-bytevector! uses the current binary input port by default"
+      '(3 #u8(65 66 67 0))
+      (call-with-binary-input-file compat-file
+        (lambda (port)
+          (let ((target (make-bytevector 4 0)))
+            (parameterize ((current-input-port port))
+              (list (read-bytevector! target) target))))))
 (delete-file compat-file)
 (test "delete-file compat file" #f (file-exists? compat-file))
+(test "read-bytevector grows through a short binary file read"
+      '(9001 65 90 #t)
+      (let ((path (temporary-file-path)))
+        (call-with-binary-output-file path
+          (lambda (port)
+            (write-bytevector (make-bytevector 9000 65) port)
+            (write-bytevector #u8(88 90 89) port 1 2)))
+        (let ((result
+               (call-with-binary-input-file path
+                 (lambda (port)
+                   (let ((bytes (read-bytevector 100000 port)))
+                     (list (bytevector-length bytes)
+                           (bytevector-u8-ref bytes 8191)
+                           (bytevector-u8-ref bytes 9000)
+                           (eof-object? (read-bytevector 1 port))))))))
+          (delete-file path)
+          result)))
+(test "read-bytevector handles EOF at an exact growth boundary"
+      '(16384 65 90 #t #u8() #t)
+      (let ((path (temporary-file-path)))
+        (call-with-binary-output-file path
+          (lambda (port)
+            (write-bytevector (make-bytevector 16383 65) port)
+            (write-u8 90 port)))
+        (let ((result
+               (call-with-binary-input-file path
+                 (lambda (port)
+                   (let ((bytes (read-bytevector 100000 port)))
+                     (list (bytevector-length bytes)
+                           (bytevector-u8-ref bytes 8192)
+                           (bytevector-u8-ref bytes 16383)
+                           (eof-object? (read-bytevector 100000 port))
+                           (read-bytevector 0 port)
+                           (eof-object? (read-u8 port))))))))
+          (delete-file path)
+          result)))
 (define compat-transcript-file (temporary-file-path))
 (transcript-on compat-transcript-file)
 (display "transcript text")
@@ -2641,14 +3384,57 @@
 (test "list-set!" '(a x c) list-set-target)
 (test "square" 49 (square 7))
 (test "string->vector" '#(#\b #\c) (string->vector "abcd" 1 3))
+(test "string->vector decodes mixed-width slices into independent vectors"
+      '(#(#\A #\λ #\雪 #\𝄞) #(#\x #\λ #\雪 #\𝄞) #())
+      (let* ((s (string-slice "zAλ雪𝄞y" 1 5))
+             (left (string->vector s))
+             (right (string->vector s 0 4)))
+        (vector-set! right 0 #\x)
+        (list left right (string->vector s 4 4))))
 (test "symbol=? true" #t (symbol=? 'a 'a 'a))
 (test "symbol=? false" #f (symbol=? 'a 'a 'b))
 (test "symbol=? rejects non-symbol" #f (symbol=? 'a 1))
 (test "vector->string" "bc" (vector->string '#(#\a #\b #\c #\d) 1 3))
+(test "vector->string encodes slices and preserves character errors"
+      '("Aλ雪𝄞" "xλ雪𝄞" "" "list->string: list elements must be characters")
+      (let* ((v (vector 'outside #\A #\λ #\雪 #\𝄞 'outside))
+             (s (vector->string v 1 5))
+             (copy (vector->string v 1 5)))
+        (string-set! copy 0 #\x)
+        (list s copy (vector->string '#() 0 0)
+              (guard (e (else (error-object-message e)))
+                (vector->string (vector (integer->char 0) 'not-char))))))
+(test "ASCII character constructors preserve order and mutability"
+      '("Az!" "AZ!" "AZ!" #t)
+      (let ((s (vector->string (vector #\λ #\A #\Z #\! #\雪) 1 4))
+            (constant (string #\A #\Z #\!)))
+        (let ((before (string-copy s)))
+          (string-set! s 1 #\z)
+          (list s before constant
+                (guard (e (else #t)) (string-set! constant 1 #\z) #f)))))
+(test "vector->string and string retain their encoding error precedence"
+      '("list->string: character cannot be stored in a string"
+        "list->string: list elements must be characters"
+        "string: character cannot be stored in a string")
+      (let ((nul (integer->char 0)))
+        (list (guard (e (else (error-object-message e)))
+                (vector->string (vector #\a nul #\b)))
+              (guard (e (else (error-object-message e)))
+                (vector->string (vector #\a nul 'bad)))
+              (guard (e (else (error-object-message e)))
+                (string #\a nul 'bad)))))
 (test "format radix and char" "hex ff oct 377 bin 1010 char A"
       (format #f "hex ~x oct ~o bin ~b char ~c" 255 255 10 #\A))
 (test "format fresh line" "a\nb" (format #f "a~&b"))
 (test "format space directive" "a b" (format #f "a~_b"))
+(test "bytevector writer preserves decimal widths across output batches"
+      '("#u8()" "#u8(0 9 10 99 100 101 255)" #t)
+      (let ((bytes (make-bytevector 513 0)))
+        (do ((i 0 (+ i 1))) ((= i 513))
+          (bytevector-u8-set! bytes i (modulo i 256)))
+        (list (write-to-string #u8())
+              (write-to-string #u8(0 9 10 99 100 101 255))
+              (equal? bytes (read (open-input-string (write-to-string bytes)))))))
 (test "write-simple" "\"x\"" (call-with-output-string
                                 (lambda (p) (write-simple "x" p))))
 (test "write-shared" "(1 2)" (call-with-output-string
@@ -2763,9 +3549,23 @@
 (test "unicode char-foldcase final sigma" (integer->char #x03c3)
       (char-foldcase (integer->char #x03c2)))
 (test "unicode string-upcase expands" "SSFFI" (string-upcase "ßﬃ"))
+(test "ASCII uppercasing and lowercasing preserve nonletters and view boundaries"
+      '("AZ[A-9" "az[a-9" "" "SSZ")
+      (let ((s (string-slice "λaz[A-9雪" 1 7)))
+        (list (string-upcase s) (string-downcase s)
+              (string-upcase "") (string-upcase "ßz"))))
+(test "case conversion writes exact UTF-8 widths after expansion"
+      #u8(65 195 137 233 155 170 240 157 132 158 83 83)
+      (string->utf8 (string-upcase "aé雪𝄞ß")))
+(test "Unicode uppercasing and lowercasing preserve context across words"
+      '("STRASSE Σ" "aς aσa")
+      (list (string-upcase "Straße σ") (string-downcase "AΣ AΣA")))
 (test "unicode string-downcase final sigma"
       (unicode-char #x03bf #x03c2)
       (string-downcase (unicode-char #x039f #x03a3)))
+(test "ASCII titlecase distinguishes ignorable punctuation from word breaks"
+      "A'b.c:d^e`f-G H9I"
+      (string-titlecase "a'B.C:D^E`F-g h9i"))
 (test "unicode string-titlecase final sigma"
       (unicode-char #x039f #x03c2)
       (string-titlecase (unicode-char #x039f #x03a3)))
@@ -2818,8 +3618,41 @@
       (utf8->string #u8(195 169)))
 (test "string->utf8 range" #u8(195 169 240 157 132 158)
       (string->utf8 (unicode-char 97 233 119070) 1 3))
+(test "UTF-8 ranges beginning at zero keep multibyte character boundaries"
+      '("λ雪" #u8(206 187 233 155 170) 2 "λ雪c" "")
+      (let ((source "λ雪𝄞") (target (string-copy "abc")))
+        (list (string-copy source 0 2)
+              (string->utf8 source 0 2)
+              (string-copy! target 0 source 0 2)
+              target
+              (string-copy source 0 0))))
+(test "multibyte string operations use character bounds for omitted ends"
+      '("λ𝄞" "" "axx" #u8(206 187 240 157 132 158) #u8() #t #t #t)
+      (let ((s (string-copy "aλ𝄞")))
+        (list (string-copy s 1)
+              (string-copy s 3)
+              (let ((target (string-copy s)))
+                (string-fill! target #\x 1)
+                target)
+              (string->utf8 s 1)
+              (string->utf8 s 3)
+              (guard (e (else #t)) (string-copy s 4) #f)
+              (guard (e (else #t)) (string-fill! s #\x 4) #f)
+              (guard (e (else #t)) (string->utf8 s 4) #f))))
 (test "utf8->string range" (string (integer->char 233))
       (utf8->string #u8(65 195 169 66) 1 3))
+(test "utf8->string validates only the selected bytes and reports the first error"
+      '("AéB" "" "utf8->string: null character in string"
+        "utf8->string: invalid UTF-8 leading byte"
+        "utf8->string: truncated UTF-8 sequence")
+      (let ((decode (lambda (bytes start end)
+                      (guard (e (else (error-object-message e)))
+                        (utf8->string bytes start end)))))
+        (list (decode #u8(255 65 195 169 66 0) 1 5)
+              (decode #u8() 0 0)
+              (decode #u8(65 0 255) 0 3)
+              (decode #u8(65 255 0) 0 3)
+              (decode #u8(65 195 169) 0 2))))
 (test "environment returns environment" #t (pair? (environment '(scheme base))))
 (test "scheme-report-environment includes standard library"
       '(2 3)
@@ -3398,6 +4231,13 @@
 (define copy-target (vector 0 0 0 0))
 (vector-copy! copy-target 1 '#(8 9))
 (test "vector-copy!" '#(0 8 9 0) copy-target)
+(test "vector-copy! handles overlap in both directions"
+      '(#(0 0 1 2) #(1 2 3 3))
+      (let ((right (vector 0 1 2 3))
+            (left (vector 0 1 2 3)))
+        (vector-copy! right 1 right 0 3)
+        (vector-copy! left 0 left 1 4)
+        (list right left)))
 (test "vector-copy arity" '(#t #t)
       (list
        (guard (e (#t #t)) (vector-copy '#(1) 0 1 2) #f)
@@ -3411,6 +4251,19 @@
        (guard (e (#t #t)) (vector-copy! (vector 0) 0 '#(1 2) 0 2) #f)
        (guard (e (#t #t)) (vector-copy! (vector 0) 0 42 0 0) #f)))
 (test "vector-append" '#(1 2 3 4) (vector-append '#(1 2) '#(3 4)))
+(test "vector-append names itself when an argument is invalid"
+      "vector-append: not a vector"
+      (guard (e (else (error-object-message e)))
+        (vector-append '#(1 2) '(3 4))))
+(test "vector-append allocates fresh storage and shares its elements"
+      '(#() #t #t #(#(7)) #(changed))
+      (let* ((item (vector 7))
+             (input (vector item))
+             (result (vector-append '#() input '#()))
+             (same-element? (eq? item (vector-ref result 0))))
+        (vector-set! result 0 'changed)
+        (list (vector-append) (not (eq? result input)) same-element?
+              input result)))
 (test "vector-map" '#(5 7 9) (vector-map + '#(1 2 3) '#(4 5 6)))
 (define vector-for-each-sum 0)
 (vector-for-each (lambda (x) (set! vector-for-each-sum (+ vector-for-each-sum x)))
@@ -3428,6 +4281,13 @@
 (define string-copy-target (string-copy "xxxx"))
 (string-copy! string-copy-target 1 "abcd" 1 3)
 (test "string-copy!" "xbcx" string-copy-target)
+(test "string-copy! copies overlapping UTF-8 string views"
+      '(3 "aéé𝄞z" "éé" "éé𝄞")
+      (let* ((root (string-copy "aé𝄞bz"))
+             (source (string-slice root 1 3))
+             (target (string-slice root 1 4))
+             (next (string-copy! target 1 source)))
+        (list next root source target)))
 (test "string-copy! validates ranges" '(#t #t #t #t #t #t)
       (list
        (guard (e (#t #t)) (string-copy! (string-copy "ab") 0 "xy" -1 1) #f)
@@ -3449,8 +4309,25 @@
 (test "utf8 string-length counts characters" 3 (string-length unicode-string))
 (test "utf8 string->list decodes characters" '(97 233 119070)
       (map char->integer (string->list unicode-string)))
+(test "utf8 string->list respects both boundaries in mixed-width ranges"
+      '((65 955 38634 119070) () (119070 121) #t)
+      (let ((s "𝄞Aλ雪𝄞y"))
+        (list (map char->integer (string->list s 1 5))
+              (string->list s 6 6)
+              (map char->integer (string->list s 4))
+              (guard (e (#t #t)) (string->list s 1 7) #f))))
 (test "utf8 string-ref uses character index" 119070
       (char->integer (string-ref unicode-string 2)))
+(test "string-ref and string-set! handle ASCII inside multibyte views"
+      '(#\a #\b #\𝄞 #\b "λ𝄞bz" "𝄞b" #t)
+      (let* ((s (string-copy "λabz"))
+             (slice (string-slice s 1 3))
+             (before (string-ref slice 0)))
+        (string-set! slice 0 #\b)
+        (let ((replaced (string-ref s 1)))
+          (string-set! slice 0 #\𝄞)
+          (list before replaced (string-ref s 1) (string-ref s 2) s slice
+                (guard (e (else #t)) (string-ref s 4) #f)))))
 (test "utf8 substring uses character indexes" "é𝄞"
       (substring unicode-string 1 3))
 (test "utf8 string-set! can change byte width"
@@ -3463,12 +4340,25 @@
       (let ((s (string-copy unicode-string)))
         (string-fill! s (integer->char 233) 1 3)
         s))
+(test "string-fill! preserves both ends when shrinking a multibyte range"
+      '("éxxx𝄞" "xxx" "xx𝄞")
+      (let* ((s (string-copy "é𝄞λ雪𝄞"))
+             (middle (string-slice s 1 4))
+             (suffix (string-slice s 2)))
+        (string-fill! s #\x 1 4)
+        (list s middle suffix)))
 (test "utf8 escape string literal" 119070
       (char->integer (string-ref "\x1D11E;" 0)))
 (test "unicode character hex literal" 119070
       (char->integer #\x1D11E))
 (test "unicode character utf8 literal" 955
       (char->integer #\λ))
+(test "display writes complete UTF-8 characters of every width"
+      "Aλ雪𝄞"
+      (call-with-output-string
+       (lambda (port)
+         (for-each (lambda (c) (display c port))
+                   '(#\A #\λ #\雪 #\𝄞)))))
 (test "unicode write char roundtrip" "#\\x1D11E"
       (write-to-string (integer->char #x1D11E)))
 (test "unicode read written char roundtrip" 119070
@@ -3509,6 +4399,23 @@
       (let ((|Hello World| 9)) |Hello World|))
 (test "escaped identifier scalar escape" 11
       (let ((|\x3BB;| 11)) λ))
+(test "symbol writer escapes only names changed by syntax or case folding"
+      '("plain-lowercase" "|asciiUpper|" "λplain" "|λUpper|" "|straße|" "|x y|")
+      (map (lambda (name) (write-to-string (string->symbol name)))
+           '("plain-lowercase" "asciiUpper" "λplain" "λUpper" "straße" "x y")))
+(test "writer preserves long unescaped spans between escapes"
+      '(#t #t #t #t)
+      (let* ((prefix (make-string 300 #\a))
+             (suffix (make-string 300 #\λ))
+             (value (string-append prefix "\"|\\\n" (string (integer->char 127))
+                                   suffix))
+             (symbol (string->symbol value))
+             (text (write-to-string value))
+             (name (write-to-string symbol)))
+        (list (string=? value (read (open-input-string text)))
+              (eq? symbol (read (open-input-string name)))
+              (char=? (string-ref text 0) #\")
+              (char=? (string-ref name 0) #\|))))
 (test "write escaped symbol roundtrip" "Hello World"
       (symbol->string (read (open-input-string
                              (write-to-string
@@ -3678,6 +4585,17 @@
              (slice (string-slice original 1 3)))
         (string-fill! slice #\X)
         (list original slice)))
+(test "string-fill! translates partial nested view ranges to the parent"
+      '("aé𝄞𝄞z" "é𝄞𝄞" "𝄞𝄞" "𝄞z" #t)
+      (let* ((original (string-copy "aéλ雪z"))
+             (slice (string-slice original 1 4))
+             (nested (string-slice slice 1 3))
+             (sibling (string-slice original 3)))
+        (string-fill! nested #\x 1 1)
+        (string-fill! nested #\𝄞 0 1)
+        (string-fill! nested #\𝄞 1)
+        (list original slice nested sibling
+              (guard (e (else #t)) (string-fill! nested #\x 3 3) #f))))
 (test "string-slice immutable source" #t
       (let ((slice (string-slice "abcde" 1 4)))
         (guard (e (#t #t))
@@ -4023,10 +4941,14 @@
       (list (guard (e (#t #t)) (exact-integer-sqrt -1) #f)
             (guard (e (#t #t)) (exact-integer-sqrt 4.0) #f)
             (guard (e (#t #t)) (exact-integer-sqrt 1/2) #f)))
-(test "integer-length uses a fast bit-length" '(0 1 8 9 0 8 9 66439 70000)
+(test "integer-length uses a fast bit-length"
+      '(0 1 8 9 0 8 9 63 128 129 66439 70000)
       (list (integer-length 0) (integer-length 1) (integer-length 255)
             (integer-length 256) (integer-length -1) (integer-length -256)
-            (integer-length -257) (integer-length (expt 10 20000))
+            (integer-length -257) (integer-length -9223372036854775808)
+            (integer-length (- (expt 2 128)))
+            (integer-length (- (+ (expt 2 128) 1)))
+            (integer-length (expt 10 20000))
             (integer-length (- (expt 2 70000)))))
 
 ;; Before/after thunks run outside their own dynamic-wind frame, so escaping
@@ -4183,6 +5105,39 @@
       (let* ((s (make-string 100000 (integer->char #x3BB))) (n (string-length s)))
         (let loop ((i 0) (acc 0))
           (if (= i n) acc (loop (+ i 1) (+ acc (char->integer (string-ref s i))))))))
+(test "backward non-ASCII scans cross UTF-8 character boundaries"
+      #t
+      (let* ((n 10000)
+             (s (string-append (make-string n #\a) (make-string n #\x3BB)
+                               (make-string n #\x96EA) (make-string n #\x1F600)))
+             (chars (vector #\a #\x3BB #\x96EA #\x1F600)))
+        ;; An empty slice at the end can leave the cursor past the last byte.
+        (substring s (* 4 n) (* 4 n))
+        (let loop ((i (- (* 4 n) 1)))
+          (or (< i 0)
+              (and (char=? (string-ref s i) (vector-ref chars (quotient i n)))
+                   (loop (- i 1)))))))
+(test "UTF-8 string endpoints support slicing and reject element access"
+      '("𝄞λ" "" #\λ #t)
+      (let ((s (string-append (make-string 10000 #\x96EA) "𝄞λ")))
+        (list (substring s 10000 10002)
+              (substring s 10002 10002)
+              (string-ref s 10001)
+              (guard (e (#t #t)) (string-ref s 10002) #f))))
+(test "interleaved scans of two non-ASCII strings"
+      '(6473350000 #\x1F600 #\x3BB #\x1F600)
+      (let* ((n 50000)
+             (left (make-string n #\x3BB))
+             (right (make-string n #\x1F600))
+             (sum (let loop ((i 0) (acc 0))
+                    (if (= i n)
+                        acc
+                        (loop (+ i 1)
+                              (+ acc (char->integer (string-ref left i))
+                                     (char->integer (string-ref right i))))))))
+        (string-set! left 0 #\x1F600)
+        (list sum (string-ref left 0) (string-ref left (- n 1))
+                  (string-ref right (- n 1)))))
 (test "with-output-to-string is a procedure taking a thunk" '(#t "hi1")
       (list (procedure? with-output-to-string)
             (with-output-to-string (lambda () (display "hi") (write 1)))))
@@ -4309,7 +5264,27 @@
 ;; B7: vector quasiquote with unquote-splicing
 (test "vector quasiquote splicing (R7RS 4.2.8)" '#(10 5 2 4 3 8) `#(10 5 ,(sqrt 4) ,@(map sqrt '(16 9)) 8))
 (test "vector quasiquote splicing empty" '#(start end) (let ((l '())) `#(start ,@l end)))
+(test "vector quasiquote splice preserves literal keyword elements"
+      '#(1 2 unquote x)
+      (let ((x 99)) `#(,@'(1) ,@(list 2) unquote x)))
 (test "nested vector quasiquote keeps inner splice" '(1 #(x 2 3) (quasiquote #((unquote-splicing (list 4))))) `(1 #(x ,@(list 2 3)) `#(,@(list 4))))
+(test "macro expansion of deeply nested quasiquote vectors"
+      #t
+      (let ((nest (lambda (leaf)
+                    (let loop ((depth 24) (value leaf))
+                      (if (= depth 0)
+                          value
+                          (loop (- depth 1) (vector 'before value 'after)))))))
+        (equal? (eval
+                 (list 'let-syntax
+                       (list (list 'm
+                                   (list 'syntax-rules '()
+                                         (list '(m arg)
+                                               (list 'quasiquote
+                                                     (nest '(unquote (+ 42 arg))))))))
+                       '(m 1))
+                 (interaction-environment))
+                (nest 43))))
 (define (forms->temp-file forms)
   (let ((path (temporary-file-path)))
     (call-with-output-file path
@@ -4952,6 +5927,16 @@
 (define (ls-rest n)
   ((lambda args (let ((len (length args))) (list len args))) n (+ n 1)))
 (test "inlined rest-parameter lambda" '(2 (1 2)) (ls-rest 1))
+(define-syntax gc-during-rest-argument
+  (er-macro-transformer
+   (lambda (form rename compare)
+     (gc-flip)
+     (cadr form))))
+(test "inlined rest parameters survive GC during argument compilation"
+      '((7 (8 9)) (10 11))
+      (list ((lambda (fixed . rest) (list fixed rest))
+             (gc-during-rest-argument 7) 8 9)
+            ((lambda rest rest) (gc-during-rest-argument 10) 11)))
 (define (ls-thunk)
   (let ((a 1))
     (let ((b (+ a 1)))
@@ -5217,6 +6202,13 @@
       (list (vector-first #(1 2 3)) (vector-last #(1 2 3))
             (mitlib-error? (lambda () (vector-first #())))
             (mitlib-error? (lambda () (vector-last #())))))
+(test "vector-fill! clears an empty-list range without touching neighbors"
+      '#(a () () d)
+      (let ((v (vector 'a 'b 'c 'd)))
+        (vector-fill! v '() 1 3)
+        (vector-fill! v '() 0 0)
+        (vector-fill! v '() 4 4)
+        v))
 (test "subvector->list and subvector-fill!" '((b c) #(1 x x 4 5) #t #t)
       (list (subvector->list #(a b c d) 1 3)
             (let ((v (vector 1 2 3 4 5))) (subvector-fill! v 1 3 'x) v)

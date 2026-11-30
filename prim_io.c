@@ -125,6 +125,11 @@ static bool write_newline_to_file_port(FILE *fport)
 static bool encode_char_utf8(int c, char encoded[4], size_t *encoded_len,
                              const char *name)
 {
+    if ((unsigned)c < 0x80) {
+        encoded[0] = (char)c;
+        *encoded_len = 1;
+        return true;
+    }
     if (!scheme_utf8_encode_scalar((uint32_t)c, encoded, encoded_len)) {
         show_error("%s: invalid character", name);
         return false;
@@ -136,6 +141,8 @@ static bool encode_char_utf8(int c, char encoded[4], size_t *encoded_len,
 static bool string_port_append(string_port *sport, const char *data,
                                size_t len, const char *name)
 {
+    if (len == 0)
+        return true;
     if (len > SIZE_MAX - sport->len - 1 ||
         !strport_ensure_capacity(sport, sport->len + len + 1)) {
         show_error("%s: string port write failed", name);
@@ -165,11 +172,9 @@ static bool write_char_to_file_port(FILE *fport, int c, const char *name)
 {
     if (!require_textual_file_port(fport, name))
         return false;
-    char encoded[4] = {0};
-    size_t encoded_len = 1;
-    // U+0000 is a valid character on a file port; the UTF-8 encoder rejects
-    // it only because strings cannot hold it.
-    if (c != 0 && !encode_char_utf8(c, encoded, &encoded_len, name))
+    char encoded[4];
+    size_t encoded_len;
+    if (!encode_char_utf8(c, encoded, &encoded_len, name))
         return false;
     if (fwrite(encoded, 1, encoded_len, fport) != encoded_len ||
         (ctx.transcript && fport == ctx.current_output &&
@@ -267,7 +272,9 @@ static unsigned write_object_with_optional_port(unsigned argc, unsigned *argv,
     if (ptype == 1 && writer == display_checked && IS_STRING(arg)) {
         // Nothing to format: skip the memory stream.
         char *s = require_string_ptr(arg, name);
-        if (!s || !string_port_append(sport, s, strlen(s), name))
+        if (!s || !string_port_append(sport, s,
+                                      *s ? scheme_utf8_byte_length(s) : 0,
+                                      name))
             return TOK_ERROR;
         return arg;
     }
@@ -292,36 +299,22 @@ static bool reject_reader_token(unsigned result, const char *name)
 }
 
 /* Returns 1 for a character, 0 for EOF, and -1 for an invalid sequence. */
-static int read_or_peek_utf8_char(FILE *fport, string_port *sport, int ptype,
-                                  bool peek, uint32_t *codepoint,
-                                  char bytes[4], size_t *byte_len,
-                                  const char **error_msg)
+static int read_or_peek_utf8_file_char(FILE *fport, bool peek,
+                                       uint32_t *codepoint, char bytes[4],
+                                       size_t *byte_len, const char **error_msg)
 {
-    if (peek && ptype == 1) {
-        if (sport->pos >= sport->len)
-            return 0;
-        size_t remaining = sport->len - sport->pos;
-        size_t offset = 0;
-        if (!scheme_utf8_decode_next(sport->data + sport->pos, remaining,
-                                     &offset, codepoint, error_msg))
-            return -1;
-        *byte_len = offset;
-        memcpy(bytes, sport->data + sport->pos, offset);
-        return 1;
-    }
-
-    int c = ptype == 1 ? strport_getc(sport) : reader_port_getc(fport);
+    int c = reader_port_getc(fport);
     if (c == EOF)
         return 0;
     bytes[0] = (char)c;
-    *byte_len = scheme_utf8_sequence_length((unsigned char)c);
+    *byte_len = c < 0x80 ? 1 : scheme_utf8_sequence_length((unsigned char)c);
     if (*byte_len == 0) {
         *error_msg = "invalid UTF-8 leading byte";
         *byte_len = 1;
         goto restore_input_pos;
     }
     for (size_t i = 1; i < *byte_len; i++) {
-        c = ptype == 1 ? strport_getc(sport) : reader_port_getc(fport);
+        c = reader_port_getc(fport);
         if (c == EOF) {
             *error_msg = "truncated UTF-8 sequence";
             *byte_len = i;
@@ -330,10 +323,10 @@ static int read_or_peek_utf8_char(FILE *fport, string_port *sport, int ptype,
         bytes[i] = (char)c;
     }
     size_t offset = 0;
-    if (ptype != 1 && *byte_len == 1 && bytes[0] == 0) {
+    if (*byte_len == 1) {
         // U+0000 is a valid character on a file port even though strings
         // (and so string ports) cannot hold it.
-        *codepoint = 0;
+        *codepoint = (unsigned char)bytes[0];
     } else if (!scheme_utf8_decode_next(bytes, *byte_len, &offset, codepoint,
                                         error_msg)) {
         goto restore_input_pos;
@@ -346,15 +339,33 @@ restore_input_pos:
     // Restore on every path so a failed read leaves the port position
     // untouched; otherwise one bad byte is silently skipped
     for (size_t i = *byte_len; i > 0; i--) {
-        bool restored = ptype == 1
-            ? (--sport->pos, true)
-            : reader_port_ungetc(fport, (unsigned char)bytes[i - 1]);
-        if (!restored) {
+        if (!reader_port_ungetc(fport, (unsigned char)bytes[i - 1])) {
             *error_msg = "could not restore input";
             return -1;
         }
     }
     return *error_msg ? -1 : 1;
+}
+
+static int read_or_peek_utf8_string_char(string_port *port, bool peek,
+                                         uint32_t *codepoint, size_t *byte_len,
+                                         const char **error_msg)
+{
+    size_t end = port->pos;
+    if (end >= port->len)
+        return 0;
+    unsigned char lead = (unsigned char)port->data[end];
+    if (lead && lead < 0x80) {
+        *codepoint = lead;
+        end++;
+    } else if (!scheme_utf8_decode_next(port->data, port->len, &end, codepoint,
+                                        error_msg)) {
+        return -1;
+    }
+    *byte_len = end - port->pos;
+    if (!peek)
+        port->pos = end;
+    return 1;
 }
 
 static unsigned read_or_peek_char(FILE *fport, string_port *sport, int ptype,
@@ -366,8 +377,11 @@ static unsigned read_or_peek_char(FILE *fport, string_port *sport, int ptype,
     char bytes[4];
     size_t byte_len = 0;
     const char *utf8_error = NULL;
-    int status = read_or_peek_utf8_char(fport, sport, ptype, peek, &codepoint,
-                                        bytes, &byte_len, &utf8_error);
+    int status = ptype == 1
+        ? read_or_peek_utf8_string_char(sport, peek, &codepoint, &byte_len,
+                                       &utf8_error)
+        : read_or_peek_utf8_file_char(fport, peek, &codepoint, bytes,
+                                     &byte_len, &utf8_error);
     if (status == 0) {
         if (ptype == 0 && ferror(fport)) {
             show_error("%s: read failed", name);
@@ -411,22 +425,102 @@ static unsigned read_or_peek_u8(FILE *fport, string_port *sport, int ptype,
     return store(c & 0xff);
 }
 
-static bool grow_read_buffer(char **buf, size_t *cap, const char *name,
-                             const char *too_long)
+static bool grow_read_buffer(char **heap, const char *small, size_t used,
+                             size_t *cap, const char *name, const char *too_long)
 {
     size_t new_cap;
     if (!checked_grow_capacity_size(*cap, 1, &new_cap)) {
         show_error("%s: %s", name, too_long);
         return false;
     }
-    char *newbuf = checked_realloc_size(*buf, new_cap);
+    bool on_stack = *heap == NULL;
+    char *newbuf = checked_realloc_size(*heap, new_cap);
     if (!newbuf) {
         show_error("%s: out of memory", name);
         return false;
     }
-    *buf = newbuf;
+    if (on_stack)
+        memcpy(newbuf, small, used);
+    *heap = newbuf;
     *cap = new_cap;
     return true;
+}
+
+static unsigned read_string_from_string_port(string_port *port, int64_t count,
+                                             const char *name)
+{
+    size_t start = port->pos, end = start;
+    size_t consumed = 0;
+    const char *error = NULL;
+    if (port->source_ascii) {
+        size_t remaining = port->len - start;
+        consumed = (uint64_t)count < remaining ? (size_t)count : remaining;
+        end += consumed;
+    } else {
+        while (end < port->len && consumed < (uint64_t)count) {
+            unsigned char lead = (unsigned char)port->data[end];
+            if (lead && lead < 0x80) {
+                end++;
+            } else {
+                uint32_t scalar;
+                if (!scheme_utf8_decode_next(port->data, port->len, &end,
+                                             &scalar, &error))
+                    break;
+            }
+            consumed++;
+        }
+    }
+    port->pos = end;
+    if (port->source_string != ctx.atom_false)
+        port->source_pos_chars += consumed;
+    if (error) {
+        show_error("%s: %s", name, error);
+        return TOK_ERROR;
+    }
+    if (!consumed)
+        return CELL_EOF_OBJECT;
+    char *result = checked_string_copy_len(port->data + start, end - start);
+    if (!result) {
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
+    return make_string_owned(result);
+}
+
+static unsigned read_line_from_string_port(string_port *port)
+{
+    if (port->pos >= port->len)
+        return CELL_EOF_OBJECT;
+    const char *line = port->data + port->pos;
+    size_t remaining = port->len - port->pos;
+    const char *newline = memchr(line, '\n', remaining);
+    size_t len = newline ? (size_t)(newline - line) : remaining;
+    const char *nul = port->source_ascii ? NULL : memchr(line, '\0', len);
+    if (nul) {
+        port->pos += (size_t)(nul - line) + 1;
+        show_error("read-line: null character in string");
+        return TOK_ERROR;
+    }
+    size_t consumed = len + (newline != NULL);
+    port->pos += consumed;
+
+    bool source_backed = port->source_string != ctx.atom_false;
+    size_t chars = consumed;
+    const char *error = NULL;
+    if (!port->source_ascii &&
+        !scheme_utf8_count_range(line, source_backed ? consumed : len, &chars,
+                                 NULL, &error)) {
+        show_error("read-line: %s", error ? error : "invalid UTF-8 sequence");
+        return TOK_ERROR;
+    }
+    if (source_backed)
+        port->source_pos_chars += chars;
+    char *copy = checked_string_copy_len(line, len);
+    if (!copy) {
+        show_error("read-line: out of memory");
+        return TOK_ERROR;
+    }
+    return make_string_immutable_owned(copy);
 }
 
 static unsigned read_string_value(unsigned count_arg, unsigned argc,
@@ -445,57 +539,71 @@ static unsigned read_string_value(unsigned count_arg, unsigned argc,
         return TOK_ERROR;
     if (count == 0)
         return make_string_copy("");
-    size_t cap = 16;
-    char *buf = checked_malloc_size(cap);
-    if (!buf) {
-        show_error("%s: out of memory", name);
-        return TOK_ERROR;
-    }
+    if (ptype == 1)
+        return read_string_from_string_port(sport, count, name);
+    char small[128];
+    char *heap = NULL;
+    char *buf = small;
+    size_t cap = sizeof(small);
     size_t n = 0;
     for (int64_t chars = 0; chars < count; chars++) {
         uint32_t codepoint;
         char bytes[4];
         size_t byte_len = 0;
         const char *utf8_error = NULL;
-        int status = read_or_peek_utf8_char(fport, sport, ptype, false,
-                                            &codepoint, bytes, &byte_len,
-                                            &utf8_error);
+        int status = read_or_peek_utf8_file_char(fport, false, &codepoint,
+                                                bytes, &byte_len, &utf8_error);
         if (status == 0)
             break;
         if (status < 0) {
-            free(buf);
+            free(heap);
             show_error("%s: %s", name,
                        utf8_error ? utf8_error : "invalid UTF-8 sequence");
             return TOK_ERROR;
         }
-        if (ptype == 1 && sport->source_string != ctx.atom_false)
-            sport->source_pos_chars++;
         if (codepoint == 0) {
-            free(buf);
+            free(heap);
             show_error("%s: null character cannot be stored in a string",
                        name);
             return TOK_ERROR;
         }
-        while (n > SIZE_MAX - byte_len - 1 || n + byte_len >= cap) {
-            if (!grow_read_buffer(&buf, &cap, name, "string too long")) {
-                free(buf);
+        if (n > SIZE_MAX - byte_len - 1) {
+            free(heap);
+            show_error("%s: string too long", name);
+            return TOK_ERROR;
+        }
+        // A scalar needs at most four bytes, so doubling the buffer once
+        // leaves space for both the scalar and the terminator.
+        if (n + byte_len >= cap) {
+            if (!grow_read_buffer(&heap, small, n, &cap, name,
+                                  "string too long")) {
+                free(heap);
                 return TOK_ERROR;
             }
+            buf = heap;
         }
         memcpy(buf + n, bytes, byte_len);
         n += byte_len;
     }
-    if (ptype == 0 && ferror(fport)) {
-        free(buf);
+    if (ferror(fport)) {
+        free(heap);
         show_error("%s: read failed", name);
         return TOK_ERROR;
     }
     if (n == 0) {
-        free(buf);
+        free(heap);
         return CELL_EOF_OBJECT;
     }
-    buf[n] = '\0';
-    return make_string_owned(buf);
+    if (heap) {
+        heap[n] = '\0';
+    } else {
+        heap = checked_string_copy_len(small, n);
+        if (!heap) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+    }
+    return make_string_owned(heap);
 }
 
 static unsigned write_string_value(unsigned argc, unsigned *argv,
@@ -517,9 +625,7 @@ static unsigned write_string_value(unsigned argc, unsigned *argv,
     }
     int64_t start = 0;
     int64_t end = (int64_t)char_len;
-    unsigned port_index = 1;
     if (argc >= 3) {
-        port_index = 1;
         if (!expect_index(argv[2], (unsigned)char_len + 1, &start, name))
             return TOK_ERROR;
         if (argc >= 4) {
@@ -531,18 +637,19 @@ static unsigned write_string_value(unsigned argc, unsigned *argv,
         show_error("%s: invalid range", name);
         return TOK_ERROR;
     }
-    size_t start_byte, end_byte;
-    if (!scheme_utf8_byte_offset_for_index(str, (size_t)start, true,
-                                           &start_byte, &utf8_error) ||
-        !scheme_utf8_byte_offset_for_index(str, (size_t)end, true, &end_byte,
-                                           &utf8_error)) {
+    size_t start_byte = 0, end_byte = 0;
+    if (start != end &&
+        ((start && !scheme_utf8_byte_offset_for_index(
+                       str, (size_t)start, true, &start_byte, &utf8_error)) ||
+         !scheme_utf8_byte_offset_for_index(str, (size_t)end, true,
+                                             &end_byte, &utf8_error))) {
         show_error("%s: %s", name,
                    utf8_error ? utf8_error : "invalid UTF-8 string");
         return TOK_ERROR;
     }
     FILE *fport;
     string_port *sport;
-    int ptype = argc >= 2 ? extract_port_argv(argv, (int)port_index,
+    int ptype = argc >= 2 ? extract_port_argv(argv, 1,
                                              PORT_OUTPUT, &fport, &sport, name)
                           : extract_port_argv(argv, -1, PORT_OUTPUT, &fport,
                                              &sport, name);
@@ -641,9 +748,10 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
             size_t advanced = (size_t)consumed - pending;
             sport->pos += advanced;
             if (sport->source_string != ctx.atom_false) {
-                size_t consumed_chars = 0;
+                size_t consumed_chars = advanced;
                 const char *utf8_error = NULL;
-                if (!scheme_utf8_count_range(sport->data + source_start_pos,
+                if (!sport->source_ascii &&
+                    !scheme_utf8_count_range(sport->data + source_start_pos,
                                              advanced, &consumed_chars, NULL,
                                              &utf8_error)) {
                     close_reader_stream(mem);
@@ -833,76 +941,66 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
         if (ptype == -1) return TOK_ERROR;
         if (ptype == 0 && !require_textual_file_port(fport, "read-line"))
             return TOK_ERROR;
+        if (ptype == 1)
+            return read_line_from_string_port(sport);
 
-        // Build line in temporary buffer
-        size_t cap = 128;
+        // Keep short lines on the stack until they have been validated.
+        char small[128];
+        char *heap = NULL;
+        char *buf = small;
+        size_t cap = sizeof(small);
         size_t len = 0;
-        char *buf = checked_malloc_size(cap);
-        if (!buf) {
-            show_error("read-line: out of memory");
-            return TOK_ERROR;
-        }
 
         int c;
-        size_t source_start_pos = ptype == 1 ? sport->pos : 0;
         for (;;) {
-            if (ptype == 1) {
-                c = strport_getc(sport);
-            } else {
-                c = reader_port_getc(fport);
-            }
+            c = reader_port_getc(fport);
             if (c == EOF || c == '\n')
                 break;
             if (c == 0) {
-                free(buf);
+                free(heap);
                 show_error("read-line: null character in string");
                 return TOK_ERROR;
             }
             if (len + 1 >= cap) {
-                if (!grow_read_buffer(&buf, &cap, "read-line", "line too long")) {
-                    free(buf);
+                if (!grow_read_buffer(&heap, small, len, &cap, "read-line",
+                                      "line too long")) {
+                    free(heap);
                     return TOK_ERROR;
                 }
+                buf = heap;
             }
             buf[len++] = (char)c;
         }
 
-        if (c == EOF && ptype == 0 && ferror(fport)) {
-            free(buf);
+        if (c == EOF && ferror(fport)) {
+            free(heap);
             show_error("read-line: read failed");
             return TOK_ERROR;
         }
 
         // EOF with no characters read -> return eof-object
         if (c == EOF && len == 0) {
-            free(buf);
+            free(heap);
             return CELL_EOF_OBJECT;
         }
 
-        if (ptype == 1 && sport->source_string != ctx.atom_false) {
-            size_t consumed_chars = 0;
-            const char *utf8_error = NULL;
-            if (!scheme_utf8_count_range(sport->data + source_start_pos,
-                                         sport->pos - source_start_pos,
-                                         &consumed_chars, NULL, &utf8_error)) {
-                free(buf);
-                show_error("read-line: %s",
-                           utf8_error ? utf8_error : "invalid UTF-8 sequence");
-                return TOK_ERROR;
-            }
-            sport->source_pos_chars += consumed_chars;
-        }
-
-        buf[len] = '\0';
-        size_t char_count;
         const char *utf8_error = NULL;
-        if (!scheme_utf8_count_chars(buf, &char_count, &utf8_error)) {
-            free(buf);
+        if (!scheme_utf8_count_range(buf, len, NULL, NULL, &utf8_error)) {
+            free(heap);
             show_error("read-line: %s",
                        utf8_error ? utf8_error : "invalid UTF-8 sequence");
             return TOK_ERROR;
         }
-        return make_string_immutable_owned(buf);
+        if (heap) {
+            heap[len] = '\0';
+        } else {
+            heap = checked_string_copy_len(small, len);
+            if (!heap) {
+                show_error("read-line: out of memory");
+                return TOK_ERROR;
+            }
+        }
+        return make_string_immutable_owned(heap);
     }
     case PEXIT: {
         // (exit) or (exit code)

@@ -890,6 +890,24 @@ size_t bn_bit_length(const bignum *a)
     return a->len * LIMB_BITS - (size_t)clz_limb(a->limbs[a->len - 1]);
 }
 
+size_t bn_integer_length(const bignum *a)
+{
+    size_t bits = bn_bit_length(a);
+    if (bits == 0 || bn_sign(a) >= 0)
+        return bits;
+
+    // For a negative number, count the bits in |a| - 1. Subtraction
+    // reduces the bit length only when the magnitude is a power of two.
+    limb_t top = a->limbs[a->len - 1];
+    if ((top & (top - 1)) != 0)
+        return bits;
+    for (size_t i = 0; i < a->len - 1; i++) {
+        if (a->limbs[i] != 0)
+            return bits;
+    }
+    return bits - 1;
+}
+
 static double round_significand(uint64_t bits, unsigned discarded,
                                 bool sticky, int exponent)
 {

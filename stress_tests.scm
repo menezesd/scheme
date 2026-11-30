@@ -628,6 +628,18 @@
         (close-port b)
         r))
 
+;; More chunks than the VM operand stack has slots.
+(test "bytevector output snapshot exceeds the VM argument limit"
+      '(1048577 0 63 0)
+      (let ((p (open-output-bytevector)) (n 1048577))
+        (do ((i 0 (+ i 1))) ((= i n))
+          (write-u8 (modulo i 256) p))
+        (let ((result (get-output-bytevector p)))
+          (list (bytevector-length result)
+                (bytevector-u8-ref result 0)
+                (bytevector-u8-ref result 999999)
+                (bytevector-u8-ref result (- n 1))))))
+
 ;; ============================================================================
 ;; Summary
 ;; ============================================================================

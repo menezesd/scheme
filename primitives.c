@@ -235,10 +235,82 @@ static unsigned make_bytevector_append(unsigned argc, unsigned *argv,
     unsigned pos = 0;
     for (unsigned i = 0; i < argc; i++) {
         bytevec_data *src = (bytevec_data *)CELL_PTR(argv[i]);
+        if (!src->len)
+            continue;
         memcpy(bv->data + pos, src->data, src->len);
         pos += src->len;
     }
     return make_bytevector_owned(bv);
+}
+
+// Output ports retain their chunks newest first. Assemble a snapshot
+// backwards so neither a reversed list nor an argument array is needed.
+static unsigned collect_bytevector_chunks(unsigned chunks)
+{
+    const char *name = "bytevector-append";
+    // The chunk list is also returned by writes and can be mutated by a
+    // caller. Keep the list-shape diagnostics of the former reverse call.
+    if (!list_length_checked(chunks, NULL, "reverse"))
+        return TOK_ERROR;
+    unsigned total = 0;
+    for (unsigned it = chunks; it; it = cdr(it)) {
+        bytevec_data *src = require_bytevector(car(it), name);
+        if (!src)
+            return TOK_ERROR;
+        if (src->len > UINT_MAX - total) {
+            show_error("%s: result too large", name);
+            return TOK_ERROR;
+        }
+        total += src->len;
+    }
+
+    bytevec_data *result = bytevector_data_new(total);
+    if (!result) {
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
+    while (chunks) {
+        const bytevec_data *src = CELL_PTR(car(chunks));
+        if (src->len) {
+            total -= src->len;
+            memcpy(result->data + total, src->data, src->len);
+        }
+        chunks = cdr(chunks);
+    }
+    return make_bytevector_owned(result);
+}
+
+static unsigned prepend_bytevector_chunks(unsigned source, unsigned tail)
+{
+    const bytevec_data *bytes = require_bytevector(source, "bytevector");
+    if (!bytes)
+        return TOK_ERROR;
+    // The source cell may move, but its rooted payload stays in place.
+    GC_PROTECT_GUARD2(&source, &tail);
+    for (unsigned i = 0; i < bytes->len; i++) {
+        unsigned chunk = make_bytevector_copy(bytes->data + i, 1, "bytevector");
+        if (chunk == TOK_ERROR)
+            return TOK_ERROR;
+        tail = alloc_cons(chunk, tail);
+    }
+    return tail;
+}
+
+static size_t read_binary_bytes(FILE *port, uint8_t *data, size_t count)
+{
+    size_t n = 0;
+    size_t pending = reader_port_pending_bytes(port);
+    if (pending > count)
+        pending = count;
+    while (n < pending) {
+        int c = reader_port_getc(port);
+        if (c == EOF)
+            break;
+        data[n++] = (uint8_t)c;
+    }
+    if (n < count)
+        n += fread(data + n, 1, count - n, port);
+    return n;
 }
 
 static unsigned read_bytevector_from_port(unsigned count_arg,
@@ -266,35 +338,53 @@ static unsigned read_bytevector_from_port(unsigned count_arg,
     }
     if (count == 0)
         return make_bytevector_copy(NULL, 0, name);
+    if (feof(f) && !ferror(f) && !reader_port_pending_bytes(f))
+        return CELL_EOF_OBJECT;
 
-    uint8_t *buf = checked_malloc_array((unsigned)count, 1);
-    if (!buf) {
+    size_t limit = (size_t)count;
+    size_t capacity = limit < 8192 ? limit : 8192;
+    bytevec_data *result = checked_malloc_flex(sizeof(*result), capacity, 1);
+    if (!result) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
 
     size_t n = 0;
-    while (n < (size_t)count && reader_port_pending_bytes(f) > 0) {
-        int c = reader_port_getc(f);
-        if (c == EOF)
+    for (;;) {
+        size_t wanted = capacity - n;
+        size_t received = read_binary_bytes(f, result->data + n, wanted);
+        n += received;
+        if (received < wanted || n == limit || ferror(f))
             break;
-        buf[n++] = (uint8_t)c;
+        // A full read does not set EOF when the file ends exactly here.
+        if (reader_port_peekc(f) == EOF)
+            break;
+
+        // Grow only when there is another byte to read.
+        size_t remaining = limit - capacity;
+        capacity += capacity < remaining ? capacity : remaining;
+        bytevec_data *larger =
+            checked_realloc_size(result, sizeof(*result) + capacity);
+        if (!larger) {
+            free(result);
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+        result = larger;
     }
-    if (n < (size_t)count)
-        n += fread(buf + n, 1, (size_t)count - n, f);
     if (ferror(f)) {
-        free(buf);
+        free(result);
         show_error("%s: read failed", name);
         return TOK_ERROR;
     }
     if (n == 0) {
-        free(buf);
+        free(result);
         return CELL_EOF_OBJECT;
     }
 
-    unsigned result = make_bytevector_copy(buf, (unsigned)n, name);
-    free(buf);
-    return result;
+    result->len = (unsigned)n;
+    bytevec_register(result);
+    return make_bytevector_owned(result);
 }
 
 static bool bytevector_length_fits(uint64_t len, const char *name,
@@ -318,20 +408,6 @@ static char *string_buffer_new(uint64_t len, const char *name,
     if (!s)
         show_error("%s: out of memory", name);
     return s;
-}
-
-static bool char_list_length(unsigned lst, unsigned *len_out,
-                             const char *name)
-{
-    if (!list_length_checked(lst, len_out, name))
-        return false;
-    for (unsigned it = lst; it; it = cdr(it)) {
-        if (!IS_CHAR(car(it))) {
-            show_error("%s: list elements must be characters", name);
-            return false;
-        }
-    }
-    return true;
 }
 
 static bool utf8_encode_char(int code, char out[4], size_t *len,
@@ -381,20 +457,35 @@ static bool utf8_byte_offset_for_index(const char *s, size_t char_index,
     return false;
 }
 
+static bool utf8_range_offsets_with_length(const char *s, size_t char_len,
+                                           int64_t start, int64_t end,
+                                           size_t *start_byte, size_t *end_byte,
+                                           const char *name)
+{
+    if (start < 0 || end < start || (uint64_t)end > char_len) {
+        show_error("%s: invalid indices", name);
+        return false;
+    }
+    if (start == 0)
+        *start_byte = 0;
+    else if (!utf8_byte_offset_for_index(s, (size_t)start, true, start_byte,
+                                         name))
+        return false;
+    if (start == end) {
+        *end_byte = *start_byte;
+        return true;
+    }
+    return utf8_byte_offset_for_index(s, (size_t)end, true, end_byte, name);
+}
+
 static bool utf8_range_offsets(const char *s, int64_t start, int64_t end,
                                size_t *start_byte, size_t *end_byte,
                                const char *name)
 {
     size_t char_len;
-    if (!utf8_count_chars(s, &char_len, name))
-        return false;
-    if (start < 0 || end < start || (uint64_t)end > char_len) {
-        show_error("%s: invalid indices", name);
-        return false;
-    }
-    return utf8_byte_offset_for_index(s, (size_t)start, true, start_byte,
-                                      name) &&
-           utf8_byte_offset_for_index(s, (size_t)end, true, end_byte, name);
+    return utf8_count_chars(s, &char_len, name) &&
+           utf8_range_offsets_with_length(s, char_len, start, end, start_byte,
+                                          end_byte, name);
 }
 
 static unsigned make_char_list_from_string_range(unsigned argc, unsigned *argv,
@@ -403,7 +494,6 @@ static unsigned make_char_list_from_string_range(unsigned argc, unsigned *argv,
     char *s = require_string_ptr(argv[0], name);
     if (!s)
         return TOK_ERROR;
-    size_t byte_len = strlen(s);
     size_t char_len;
     if (!utf8_count_chars(s, &char_len, name))
         return TOK_ERROR;
@@ -413,131 +503,266 @@ static unsigned make_char_list_from_string_range(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
         return TOK_ERROR;
+    if (start == end && (uint64_t)start <= char_len)
+        return 0;
     size_t start_byte, end_byte;
-    if (!utf8_range_offsets(s, start, end, &start_byte, &end_byte, name))
+    if (!utf8_range_offsets_with_length(s, char_len, start, end, &start_byte,
+                                       &end_byte, name))
         return TOK_ERROR;
-    size_t range_len = (size_t)(end - start);
     GC_GUARD;
-    gc_protect(&argv[0]);
+    // Primitive dispatch already roots the source and its string buffer.
     unsigned result = 0;
     gc_protect(&result);
-    size_t offsets_count = range_len == 0 ? 1 : range_len;
-    size_t *offsets = checked_malloc_array(offsets_count, sizeof(size_t));
-    if (!offsets) {
-        show_error("%s: out of memory", name);
-        return TOK_ERROR;
-    }
-    size_t offset = start_byte;
-    for (size_t i = 0; i < range_len; i++) {
-        offsets[i] = offset;
-        int code;
-        if (!utf8_decode_next(s, byte_len, &offset, &code, name)) {
-            free(offsets);
-            return TOK_ERROR;
+    if (end_byte - start_byte == (uint64_t)(end - start)) {
+        for (size_t cursor = end_byte; cursor > start_byte;) {
+            unsigned ch = make_char((unsigned char)s[--cursor]);
+            result = alloc_cons(ch, result);
         }
+        return result;
     }
-    if (offset != end_byte) {
-        free(offsets);
-        show_error("%s: invalid UTF-8 range", name);
-        return TOK_ERROR;
-    }
-    for (size_t i = range_len; i > 0; i--) {
-        offset = offsets[i - 1];
+    // The string and both boundaries were validated above. Walk backward
+    // over continuation bytes and prepend each decoded character.
+    for (size_t cursor = end_byte; cursor > start_byte;) {
+        size_t next = cursor;
+        do {
+            cursor--;
+        } while (((unsigned char)s[cursor] & 0xC0) == 0x80);
+        size_t offset = cursor;
         int code;
-        if (!utf8_decode_next(s, byte_len, &offset, &code, name)) {
-            free(offsets);
+        if (!utf8_decode_next(s, next, &offset, &code, name))
             return TOK_ERROR;
-        }
         unsigned ch = make_char(code);
-        gc_protect(&ch);
         result = alloc_cons(ch, result);
-        gc_unprotect(1);
     }
-    free(offsets);
     return result;
+}
+
+static unsigned make_char_vector_from_string_range(unsigned *argv)
+{
+    const char *name = "string->vector";
+    const char *s = require_string_ptr(argv[0], name);
+    int64_t start, end;
+    size_t offset, end_byte;
+    if (!s || !expect_nonneg_int64(argv[1], &start, name) ||
+        !expect_nonneg_int64(argv[2], &end, name) ||
+        !utf8_range_offsets(s, start, end, &offset, &end_byte, name))
+        return TOK_ERROR;
+    if ((uint64_t)(end - start) > UINT_MAX) {
+        show_error("%s: result too large", name);
+        return TOK_ERROR;
+    }
+
+    GC_GUARD;
+    // Primitive dispatch already roots the source and its string buffer.
+    unsigned len = (unsigned)(end - start);
+    unsigned vec = make_vector(len, 0);
+    if (vec == TOK_ERROR)
+        return TOK_ERROR;
+    gc_protect(&vec);
+    if (end_byte - offset == len) {
+        // The validated range has exactly one byte per character.
+        for (unsigned i = 0; i < len; i++) {
+            unsigned ch = make_char((unsigned char)s[offset + i]);
+            vector_set_elem(vec, i, ch);
+        }
+        return vec;
+    }
+    for (unsigned i = 0; i < len; i++) {
+        int code;
+        if (!utf8_decode_next(s, end_byte, &offset, &code, name))
+            return TOK_ERROR;
+        unsigned ch = make_char(code);
+        vector_set_elem(vec, i, ch);
+    }
+    return vec;
 }
 
 static unsigned make_string_from_char_list(unsigned lst, const char *name)
 {
-    unsigned list_len = 0;
-    if (!char_list_length(lst, &list_len, name))
-        return TOK_ERROR;
+    unsigned count = 0, checkpoint = lst, checkpoint_end = 1;
     size_t total = 0;
-    for (unsigned it = lst; it; it = cdr(it)) {
-        char encoded[4];
-        size_t encoded_len;
-        if (!utf8_encode_char((int)CELL_ID(car(it)), encoded, &encoded_len,
-                              name))
-            return TOK_ERROR;
-        if (encoded_len > SIZE_MAX - total - 1) {
-            show_error("%s: result too large", name);
+    const char *encoding_error = NULL;
+    bool non_character = false;
+    unsigned it = lst;
+    while (IS_PAIR(it)) {
+        unsigned ch = car(it);
+        if (!IS_CHAR(ch)) {
+            non_character = true;
+        } else if (!non_character && !encoding_error) {
+            size_t width = scheme_utf8_scalar_width((uint32_t)CELL_ID(ch));
+            if (!width)
+                encoding_error = "character cannot be stored in a string";
+            else if (width > SIZE_MAX - total - 1)
+                encoding_error = "result too large";
+            else
+                total += width;
+        }
+
+        // Use Brent's checkpoints while measuring the encoded size.
+        it = cdr(it);
+        if (it == checkpoint) {
+            show_error("%s: circular list", name);
             return TOK_ERROR;
         }
-        total += encoded_len;
+        if (++count == checkpoint_end) {
+            checkpoint = it;
+            checkpoint_end = 2 * checkpoint_end + 1;
+        }
+    }
+    // Preserve the precedence of shape, element-type, and encoding errors.
+    if (it) {
+        show_error("%s: improper list", name);
+        return TOK_ERROR;
+    }
+    if (non_character) {
+        show_error("%s: list elements must be characters", name);
+        return TOK_ERROR;
+    }
+    if (encoding_error) {
+        show_error("%s: %s", name, encoding_error);
+        return TOK_ERROR;
     }
     char *s = string_buffer_new(total, name, "result");
     if (!s)
         return TOK_ERROR;
     size_t i = 0;
-    for (; lst; lst = cdr(lst)) {
-        char encoded[4];
-        size_t encoded_len;
-        if (!utf8_encode_char((int)CELL_ID(car(lst)), encoded, &encoded_len,
-                              name)) {
-            free(s);
-            return TOK_ERROR;
+    if (total == count) {
+        for (; lst; lst = cdr(lst))
+            s[i++] = (char)CELL_ID(car(lst));
+    } else {
+        for (; lst; lst = cdr(lst)) {
+            size_t encoded_len;
+            if (!utf8_encode_char((int)CELL_ID(car(lst)), s + i, &encoded_len,
+                                  name)) {
+                free(s);
+                return TOK_ERROR;
+            }
+            i += encoded_len;
         }
-        memcpy(s + i, encoded, encoded_len);
-        i += encoded_len;
     }
     s[i] = '\0';
     return make_string_immutable_owned(s);
 }
 
-static unsigned make_string_from_chars(unsigned argc, unsigned *argv,
-                                       const char *name)
+static unsigned make_string_from_chars(unsigned count, const unsigned *chars,
+                                       bool from_vector)
 {
+    const char *name = from_vector ? "list->string" : "string";
+    const char *encoding_error = NULL;
     size_t total = 0;
-    for (unsigned i = 0; i < argc; i++) {
-        if (!IS_CHAR(argv[i])) {
-            show_error("%s: argument is not a character", name);
+    for (unsigned i = 0; i < count; i++) {
+        if (!IS_CHAR(chars[i])) {
+            if (from_vector)
+                show_error("list->string: list elements must be characters");
+            else
+                show_error("string: argument is not a character");
             return TOK_ERROR;
         }
-        char encoded[4];
-        size_t encoded_len;
-        if (!utf8_encode_char((int)CELL_ID(argv[i]), encoded, &encoded_len,
-                              name))
-            return TOK_ERROR;
-        if (encoded_len > SIZE_MAX - total - 1) {
-            show_error("%s: result too large", name);
+        // vector->string historically checked every element's type before
+        // reporting encoding errors from list->string.
+        if (encoding_error)
+            continue;
+        size_t encoded_len =
+            scheme_utf8_scalar_width((uint32_t)CELL_ID(chars[i]));
+        if (encoded_len && encoded_len <= SIZE_MAX - total - 1) {
+            total += encoded_len;
+            continue;
+        }
+        encoding_error = encoded_len ? "result too large" :
+                                       "character cannot be stored in a string";
+        if (!from_vector) {
+            show_error("%s: %s", name, encoding_error);
             return TOK_ERROR;
         }
-        total += encoded_len;
+    }
+    if (encoding_error) {
+        show_error("%s: %s", name, encoding_error);
+        return TOK_ERROR;
     }
     char *s = string_buffer_new(total, name, "result");
     if (!s)
         return TOK_ERROR;
+    if (total == count) {
+        for (unsigned i = 0; i < count; i++)
+            s[i] = (char)CELL_ID(chars[i]);
+        s[total] = '\0';
+        return from_vector ? make_string_owned(s)
+                           : make_string_immutable_owned(s);
+    }
     size_t pos = 0;
-    for (unsigned i = 0; i < argc; i++) {
-        char encoded[4];
+    for (unsigned i = 0; i < count; i++) {
         size_t encoded_len;
-        if (!utf8_encode_char((int)CELL_ID(argv[i]), encoded, &encoded_len,
+        if (!utf8_encode_char((int)CELL_ID(chars[i]), s + pos, &encoded_len,
                               name)) {
             free(s);
             return TOK_ERROR;
         }
-        memcpy(s + pos, encoded, encoded_len);
         pos += encoded_len;
     }
     s[pos] = '\0';
-    return make_string_immutable_owned(s);
+    return from_vector ? make_string_owned(s) : make_string_immutable_owned(s);
+}
+
+static unsigned make_string_from_vector_range(unsigned *argv)
+{
+    unsigned vec = argv[0];
+    if (!IS_VECTOR(vec) || !vector_data_well_formed(GET_VECTOR_PTR(vec))) {
+        show_error("vector->string: expected vector");
+        return TOK_ERROR;
+    }
+    int64_t start, end;
+    if (!expect_nonneg_int64(argv[1], &start, "vector->string") ||
+        !expect_nonneg_int64(argv[2], &end, "vector->string"))
+        return TOK_ERROR;
+    if (end < start || (uint64_t)end > vector_len(vec)) {
+        show_error("vector->string: invalid vector range");
+        return TOK_ERROR;
+    }
+    unsigned count = (unsigned)(end - start);
+    const unsigned *chars = count ? vector_data_ptr(vec) + start : NULL;
+    return make_string_from_chars(count, chars, true);
+}
+
+static bool string_range_has_fixed_width(const char *start, size_t bytes,
+                                         size_t count, size_t width)
+{
+    // With one byte per character, the total already proves ASCII.
+    if (width == 1)
+        return bytes == count;
+    if (bytes % width || bytes / width != count)
+        return false;
+    for (size_t i = 0; i < bytes; i += width) {
+        if (scheme_utf8_sequence_length((unsigned char)start[i]) != width)
+            return false;
+    }
+    return true;
+}
+
+static void fill_utf8_chars(char *dst, size_t count, const char *encoded,
+                            size_t width)
+{
+    if (width == 1) {
+        memset(dst, (unsigned char)encoded[0], count);
+        return;
+    }
+    if (!count)
+        return;
+    memcpy(dst, encoded, width);
+    size_t total = count * width;
+    // Each copy doubles the initialized prefix until the final partial copy.
+    for (size_t filled = width; filled < total;) {
+        size_t remaining = total - filled;
+        size_t copy = remaining < filled ? remaining : filled;
+        memcpy(dst + filled, dst, copy);
+        filled += copy;
+    }
 }
 
 static unsigned fill_string_range(unsigned argc, unsigned *argv,
                                   const char *name)
 {
-    GC_GUARD;
-    char *s = require_string_ptr(argv[0], name);
+    unsigned root = argv[0];
+    char *s = require_string_ptr(root, name);
     if (!s)
         return TOK_ERROR;
     if (string_cell_is_immutable(argv[0])) {
@@ -561,66 +786,70 @@ static unsigned fill_string_range(unsigned argc, unsigned *argv,
     if (argc > 3 && !expect_nonneg_int64(argv[3], &end, name))
         return TOK_ERROR;
     size_t start_byte, end_byte;
-    if (!utf8_range_offsets(s, start, end, &start_byte, &end_byte, name))
+    if (!utf8_range_offsets_with_length(s, char_len, start, end, &start_byte,
+                                       &end_byte, name))
         return TOK_ERROR;
 
-    if (string_cell_is_view(argv[0])) {
-        unsigned root = argv[0];
-        int64_t absolute_start = start;
-        int64_t absolute_end = end;
+    if (string_cell_is_view(root)) {
         unsigned depth = 0;
         while (string_cell_is_view(root) && depth++ < 1024) {
             string_view_data *view = (string_view_data *)CELL_PTR(root);
-            if ((uint64_t)absolute_end > view->end - view->start) {
+            if ((uint64_t)end > view->end - view->start ||
+                view->start > (uint64_t)(INT64_MAX - end)) {
                 show_error("%s: invalid string range", name);
                 return TOK_ERROR;
             }
-            absolute_start += (int64_t)view->start;
-            absolute_end += (int64_t)view->start;
+            start += (int64_t)view->start;
+            end += (int64_t)view->start;
             root = view->parent;
         }
         if (string_cell_is_view(root) || depth >= 1024) {
             show_error("%s: invalid string view", name);
             return TOK_ERROR;
         }
-        unsigned start_value = 0;
-        unsigned end_value = 0;
-        GC_PROTECT_GUARD4(&root, &argv[1], &start_value, &end_value);
-        start_value = store(absolute_start);
-        end_value = store(absolute_end);
-        unsigned root_args[4] = {root, argv[1], start_value, end_value};
-        return fill_string_range(4, root_args, name);
+        s = require_string_ptr(root, name);
+        if (!s)
+            return TOK_ERROR;
+        if (string_cell_is_immutable(root)) {
+            show_error("%s: cannot modify immutable string", name);
+            return TOK_ERROR;
+        }
+        if (!utf8_range_offsets(s, start, end, &start_byte, &end_byte, name))
+            return TOK_ERROR;
     }
     size_t fill_count = (size_t)(end - start);
-    size_t old_byte_len = strlen(s);
+    if (fill_count == 0)
+        return 0;
     size_t removed = end_byte - start_byte;
-    if (encoded_len != 0 && fill_count > (SIZE_MAX - old_byte_len - 1) / encoded_len) {
+    if (string_range_has_fixed_width(s + start_byte, removed, fill_count,
+                                     encoded_len)) {
+        fill_utf8_chars(s + start_byte, fill_count, encoded, encoded_len);
+        string_views_refresh(root, (size_t)start, (size_t)end);
+        return 0;
+    }
+    size_t old_byte_len = strlen(s);
+    size_t capacity;
+    if (end_byte > old_byte_len ||
+        !checked_flex_size(old_byte_len - removed + 1, fill_count,
+                           encoded_len, &capacity)) {
         show_error("%s: result too large", name);
         return TOK_ERROR;
     }
     size_t inserted = fill_count * encoded_len;
-    if (old_byte_len < removed || inserted > SIZE_MAX - (old_byte_len - removed) - 1) {
-        show_error("%s: result too large", name);
-        return TOK_ERROR;
-    }
-    size_t new_len = old_byte_len - removed + inserted;
-    char *result = checked_malloc_flex(0, new_len + 1, 1);
+    char *result = checked_malloc_size(capacity);
     if (!result) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
     memcpy(result, s, start_byte);
-    char *pos = result + start_byte;
-    for (size_t i = 0; i < fill_count; i++) {
-        memcpy(pos, encoded, encoded_len);
-        pos += encoded_len;
-    }
-    memcpy(pos, s + end_byte, old_byte_len - end_byte + 1);
+    fill_utf8_chars(result + start_byte, fill_count, encoded, encoded_len);
+    memcpy(result + start_byte + inserted, s + end_byte,
+           old_byte_len - end_byte + 1);
     string_unregister(s);
     free(s);
-    CELL_PTR(argv[0]) = result;
+    CELL_PTR(root) = result;
     string_register(result);
-    string_views_refresh(argv[0]);
+    string_views_refresh(root, (size_t)start, (size_t)end);
     return 0;
 }
 
@@ -647,11 +876,7 @@ static unsigned make_filled_string(unsigned len_arg, unsigned fill_arg,
     char *s = string_buffer_new(total, name, "length");
     if (!s)
         return TOK_ERROR;
-    char *pos = s;
-    for (int64_t i = 0; i < len; i++) {
-        memcpy(pos, encoded, encoded_len);
-        pos += encoded_len;
-    }
+    fill_utf8_chars(s, (size_t)len, encoded, encoded_len);
     s[total] = '\0';
     return make_string_owned(s);
 }
@@ -759,43 +984,7 @@ static unsigned set_pair_cdr(unsigned pair, unsigned value, const char *name)
     return value;
 }
 
-static unsigned make_list_from_argv(unsigned argc, unsigned *argv)
-{
-    if (argc == 0)
-        return 0;
-    GC_GUARD;
-    unsigned result = 0;
-    gc_protect(&result);
-    for (unsigned i = argc; i > 0; i--)
-        result = alloc_cons(argv[i - 1], result);
-    return result;
-}
-
 // Returns the last pair of a (possibly improper) list, rejecting cycles
-static unsigned last_pair(unsigned lst, const char *name)
-{
-    if (!IS_PAIR(lst)) {
-        show_error("%s: not a pair", name);
-        return TOK_ERROR;
-    }
-    unsigned slow = lst, fast = lst;
-    for (;;) {
-        unsigned next = cdr(fast);
-        if (!IS_PAIR(next))
-            return fast;
-        fast = next;
-        next = cdr(fast);
-        if (!IS_PAIR(next))
-            return fast;
-        fast = next;
-        slow = cdr(slow);
-        if (fast == slow) {
-            show_error("%s: circular list", name);
-            return TOK_ERROR;
-        }
-    }
-}
-
 static unsigned string_length_value(unsigned str, const char *name)
 {
     char *s = require_string_ptr(str, name);
@@ -820,6 +1009,9 @@ static unsigned string_ref_value(unsigned str, unsigned index,
     if (!utf8_byte_offset_for_index(s, (size_t)idx, false, &byte_offset,
                                     name))
         return TOK_ERROR;
+    unsigned char lead = (unsigned char)s[byte_offset];
+    if (lead > 0 && lead < 0x80)
+        return make_char(lead);
     // One character is at most four bytes; bounding the decode there keeps
     // string-ref from measuring the whole string with strlen.
     size_t decode_offset = byte_offset;
@@ -888,12 +1080,30 @@ static unsigned string_set_value(unsigned str, unsigned index,
     if (!utf8_byte_offset_for_index(s, (size_t)idx, false, &start_byte,
                                     name))
         return TOK_ERROR;
-    size_t end_byte = start_byte;
-    int old_code;
+    // A UTF-8 scalar's encoding cannot prefix a different scalar. Compare
+    // just that encoding before measuring or replacing the full buffer.
+    if (strncmp(s + start_byte, encoded, encoded_len) == 0)
+        return 0;
+    size_t removed = 1;
+    unsigned char lead = (unsigned char)s[start_byte];
+    if (lead == 0 || lead >= 0x80) {
+        size_t available = 0;
+        while (available < 4 && s[start_byte + available])
+            available++;
+        removed = 0;
+        int old_code;
+        if (!utf8_decode_next(s + start_byte, available, &removed, &old_code,
+                              name))
+            return TOK_ERROR;
+    }
+    if (encoded_len == removed) {
+        // Character boundaries and the registered string's size stay valid.
+        memcpy(s + start_byte, encoded, encoded_len);
+        string_views_replace_char(str, (size_t)idx, encoded, encoded_len);
+        return 0;
+    }
+    size_t end_byte = start_byte + removed;
     size_t old_byte_len = strlen(s);
-    if (!utf8_decode_next(s, old_byte_len, &end_byte, &old_code, name))
-        return TOK_ERROR;
-    size_t removed = end_byte - start_byte;
     if (old_byte_len < removed ||
         encoded_len > SIZE_MAX - (old_byte_len - removed) - 1) {
         show_error("%s: result too large", name);
@@ -913,7 +1123,7 @@ static unsigned string_set_value(unsigned str, unsigned index,
     free(s);
     CELL_PTR(str) = result;
     string_register(result);
-    string_views_refresh(str);
+    string_views_refresh(str, (size_t)idx, (size_t)idx + 1);
     return 0;
 }
 
@@ -933,7 +1143,8 @@ static unsigned string_copy_value(unsigned argc, unsigned *argv,
     if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
         return TOK_ERROR;
     size_t start_byte, end_byte;
-    if (!utf8_range_offsets(s, start, end, &start_byte, &end_byte, name))
+    if (!utf8_range_offsets_with_length(s, char_len, start, end, &start_byte,
+                                       &end_byte, name))
         return TOK_ERROR;
     char *copy = checked_string_copy_len(s + start_byte,
                                          end_byte - start_byte);
@@ -942,6 +1153,109 @@ static unsigned string_copy_value(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     }
     return make_string_owned(copy);
+}
+
+// The ranges have already been validated and have the same byte length.
+static bool same_utf8_boundaries(const char *a, const char *b, size_t len)
+{
+    for (size_t i = 0; i < len;) {
+        size_t width = scheme_utf8_sequence_length((unsigned char)a[i]);
+        if (width != scheme_utf8_sequence_length((unsigned char)b[i]))
+            return false;
+        i += width;
+    }
+    return true;
+}
+
+static unsigned string_copy_range_into(unsigned *argv, const char *name)
+{
+    unsigned dst = argv[0];
+    const char *src = require_string_ptr(argv[2], name);
+    if (!src)
+        return TOK_ERROR;
+    int64_t at, start, end;
+    if (!expect_nonneg_int64(argv[1], &at, name) ||
+        !expect_nonneg_int64(argv[3], &start, name) ||
+        !expect_nonneg_int64(argv[4], &end, name))
+        return TOK_ERROR;
+
+    size_t src_start, src_end;
+    if (!utf8_range_offsets(src, start, end, &src_start, &src_end, name))
+        return TOK_ERROR;
+    if (end - start > INT64_MAX - at) {
+        show_error("%s: invalid indices", name);
+        return TOK_ERROR;
+    }
+    int64_t next = at + (end - start);
+    int64_t dst_start = at, dst_end = next;
+
+    char *target = require_string_ptr(dst, name);
+    if (!target)
+        return TOK_ERROR;
+    unsigned depth = 0;
+    while (string_cell_is_view(dst)) {
+        string_view_data *view = (string_view_data *)CELL_PTR(dst);
+        if (++depth > 1024 ||
+            (uint64_t)dst_end > view->end - view->start ||
+            view->start > (uint64_t)(INT64_MAX - dst_end)) {
+            show_error("%s: invalid destination range", name);
+            return TOK_ERROR;
+        }
+        if (string_cell_is_immutable(dst)) {
+            show_error("%s: cannot modify immutable string", name);
+            return TOK_ERROR;
+        }
+        dst_start += (int64_t)view->start;
+        dst_end += (int64_t)view->start;
+        dst = view->parent;
+        target = require_string_ptr(dst, name);
+        if (!target)
+            return TOK_ERROR;
+    }
+    if (string_cell_is_immutable(dst)) {
+        show_error("%s: cannot modify immutable string", name);
+        return TOK_ERROR;
+    }
+
+    size_t first, last;
+    if (!utf8_range_offsets(target, dst_start, dst_end, &first, &last, name))
+        return TOK_ERROR;
+    size_t removed = last - first;
+    size_t inserted = src_end - src_start;
+    if (removed == inserted &&
+        memcmp(target + first, src + src_start, inserted) == 0)
+        return store(next);
+    if (removed == inserted &&
+        (removed == (uint64_t)(end - start) ||
+         same_utf8_boundaries(target + first, src + src_start, inserted))) {
+        // Even overlapping moves preserve the destination's cached offsets.
+        memmove(target + first, src + src_start, inserted);
+        string_views_refresh(dst, (size_t)dst_start, (size_t)dst_end);
+        return store(next);
+    }
+
+    size_t old_len = strlen(target);
+    size_t kept = old_len - removed;
+    if (inserted > SIZE_MAX - kept - 1) {
+        show_error("%s: result too large", name);
+        return TOK_ERROR;
+    }
+    char *result = checked_malloc_flex(0, kept + inserted + 1, 1);
+    if (!result) {
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
+    // Read the full source before changing the destination or refreshing
+    // views. The source may be the destination or a view of it.
+    memcpy(result, target, first);
+    memcpy(result + first, src + src_start, inserted);
+    memcpy(result + first + inserted, target + last, old_len - last + 1);
+    string_unregister(target);
+    free(target);
+    CELL_PTR(dst) = result;
+    string_register(result);
+    string_views_refresh(dst, (size_t)dst_start, (size_t)dst_end);
+    return store(next);
 }
 
 static bytevec_data *require_bytevector(unsigned value, const char *name)
@@ -1062,7 +1376,7 @@ static unsigned bytevector_copy_value(unsigned argc, unsigned *argv,
                                   &end, name, "invalid range"))
         return TOK_ERROR;
     unsigned len = (unsigned)(end - start);
-    return make_bytevector_copy(src->data + start, len, name);
+    return make_bytevector_copy(len ? src->data + start : NULL, len, name);
 }
 
 static unsigned bytevector_copy_to(unsigned argc, unsigned *argv,
@@ -1085,7 +1399,8 @@ static unsigned bytevector_copy_to(unsigned argc, unsigned *argv,
         show_error("%s: out of bounds", name);
         return TOK_ERROR;
     }
-    memmove(dst->data + at, src->data + start, len);
+    if (len)
+        memmove(dst->data + at, src->data + start, len);
     return 0;
 }
 
@@ -1101,14 +1416,14 @@ static unsigned string_to_utf8_value(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
         return TOK_ERROR;
-    if (argc <= 2) {
-        size_t char_len;
-        if (!utf8_count_chars(s, &char_len, name))
-            return TOK_ERROR;
+    size_t char_len;
+    if (!utf8_count_chars(s, &char_len, name))
+        return TOK_ERROR;
+    if (argc <= 2)
         end = (int64_t)char_len;
-    }
     size_t start_byte, end_byte;
-    if (!utf8_range_offsets(s, start, end, &start_byte, &end_byte, name))
+    if (!utf8_range_offsets_with_length(s, char_len, start, end, &start_byte,
+                                       &end_byte, name))
         return TOK_ERROR;
     if (end_byte - start_byte > UINT_MAX) {
         show_error("%s: result too large", name);
@@ -1129,17 +1444,11 @@ static unsigned utf8_to_string_value(unsigned argc, unsigned *argv,
                                   &end, name, "invalid range"))
         return TOK_ERROR;
     size_t len = (size_t)(end - start);
-    const char *bytes = (const char *)bv->data + start;
-    size_t offset = 0;
-    int code;
-    while (offset < len) {
-        if (!utf8_decode_next(bytes, len, &offset, &code, name))
-            return TOK_ERROR;
-        if (code == 0) {
-            show_error("%s: null character cannot be stored in a string",
-                       name);
-            return TOK_ERROR;
-        }
+    const char *bytes = len ? (const char *)bv->data + start : "";
+    const char *error_msg = NULL;
+    if (!scheme_utf8_count_range(bytes, len, NULL, NULL, &error_msg)) {
+        show_error("%s: %s", name, error_msg);
+        return TOK_ERROR;
     }
     char *copy = checked_string_copy_len(bytes, len);
     if (!copy) {
@@ -1173,6 +1482,10 @@ static unsigned apply_bytevector_primitive(unsigned prim_id, unsigned argc,
         return bytevector_copy_to(argc, argv, "bytevector-copy!");
     case PBYTEVECAPPEND:
         return make_bytevector_append(argc, argv, "bytevector-append");
+    case PBYTEVECCOLLECTCHUNKS:
+        return collect_bytevector_chunks(argv[0]);
+    case PBYTEVECPREPENDCHUNKS:
+        return prepend_bytevector_chunks(argv[0], argv[1]);
     default:
         show_error("bytevector primitive: unsupported id %u", prim_id);
         return TOK_ERROR;
@@ -1508,8 +1821,10 @@ static unsigned apply_list_primitive(unsigned prim_id, unsigned argc,
         return prim_append(argc, argv);
     case PREVERSE:
         return prim_reverse(argc, argv);
+    case PLISTCOPY:
+        return list_copy(argv[0]);
     case PLASTPAIR:
-        return last_pair(argv[0], "last-pair");
+        return last_pair(argv[0]);
     case PLISTTAIL:
         return prim_list_tail(argc, argv);
     case PLISTREF:
@@ -1566,8 +1881,14 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
                                   argc > 1, "make-string");
     case PSTRCOPY:
         return string_copy_value(argc, argv, "string-copy");
+    case PSTRCOPYRANGE:
+        return string_copy_range_into(argv, "string-copy!");
     case PSTR2LIST:
         return make_char_list_from_string_range(argc, argv, "string->list");
+    case PSTRRANGETOVEC:
+        return make_char_vector_from_string_range(argv);
+    case PVECRANGETOSTR:
+        return make_string_from_vector_range(argv);
     case PLIST2STR:
         return make_string_from_char_list(argv[0], "list->string");
     case PSTRFILL:
@@ -1582,7 +1903,7 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     case PSTRTITLE:
         return prim_string_normalize(prim_id, argc, argv);
     case PSTRING:
-        return make_string_from_chars(argc, argv, "string");
+        return make_string_from_chars(argc, argv, false);
     case PSTRINGTOUTF8:
         return string_to_utf8_value(argc, argv, "string->utf8");
     case PUTF8TOSTRING:
@@ -1606,6 +1927,22 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     }
 }
 
+static unsigned integer_length_value(unsigned value)
+{
+    if (IS_FIXNUM(value) || IS_NUM(value)) {
+        int64_t n = IS_FIXNUM(value) ? FIXNUM_VALUE(value) : CELL_ID(value);
+        uint64_t magnitude = (uint64_t)(n < 0 ? -(n + 1) : n);
+        return store(magnitude ? 64 - __builtin_clzll(magnitude) : 0);
+    }
+    if (IS_BIGNUM(value)) {
+        const bignum *number = get_bignum(value);
+        if (number)
+            return store((int64_t)bn_integer_length(number));
+    }
+    show_error("integer-length: expected exact integer");
+    return TOK_ERROR;
+}
+
 static unsigned apply_bitwise_primitive(unsigned prim_id, unsigned argc,
                                         unsigned *argv)
 {
@@ -1620,6 +1957,8 @@ static unsigned apply_bitwise_primitive(unsigned prim_id, unsigned argc,
         return bitwise_not_value(argv[0], "bitwise-not");
     case PARITHSHIFT:
         return arithmetic_shift_value(argv[0], argv[1], "arithmetic-shift");
+    case PINTEGERLENGTH:
+        return integer_length_value(argv[0]);
     default:
         show_error("bitwise primitive: unsupported id %u", prim_id);
         return TOK_ERROR;
@@ -1977,55 +2316,101 @@ static unsigned open_binary_output_file(unsigned filename_arg,
     return open_file_port(fname, "wb", BT_OUTPORT, name);
 }
 
-static unsigned write_bytevector_to_port(unsigned bv_arg, unsigned port_arg,
-                                         const char *name)
+static FILE *writable_binary_file(unsigned port_arg, const char *name)
 {
-    bytevec_data *bv = require_bytevector(bv_arg, name);
-    if (!bv)
-        return TOK_ERROR;
     if (!IS_OUTPORT(port_arg)) {
         show_error("%s: not an output port", name);
-        return TOK_ERROR;
+        return NULL;
     }
     file_port *port = GET_FILE_PORT_PTR(port_arg);
     if (!file_port_well_formed(port) || !port->binary) {
         show_error("%s: not a binary output port", name);
-        return TOK_ERROR;
+        return NULL;
     }
     FILE *f = file_port_file(port_arg);
-    if (!f) {
+    if (!f)
         show_error("%s: port is closed", name);
+    return f;
+}
+
+static unsigned write_u8_to_file(unsigned byte_arg, unsigned port_arg)
+{
+    const char *name = "write-bytevector"; // Preserve file-port diagnostics.
+    int64_t byte;
+    if (!expect_u8(byte_arg, &byte, name))
         return TOK_ERROR;
-    }
-    if (bv->len > 0 && fwrite(bv->data, 1, bv->len, f) != bv->len) {
+    FILE *f = writable_binary_file(port_arg, name);
+    if (!f)
+        return TOK_ERROR;
+    if (fputc((int)byte, f) == EOF) {
         show_error("%s: write failed", name);
         return TOK_ERROR;
     }
     return 0;
 }
 
-static unsigned read_bytevector_into(unsigned argc, unsigned *argv,
-                                     const char *name)
+static unsigned write_bytevector_to_port(unsigned argc, unsigned *argv,
+                                         const char *name)
 {
-    unsigned bv_arg = argv[0];
-    unsigned port_arg = argv[1];
-    bytevec_data *bv = require_bytevector(bv_arg, name);
+    const char *range_name = argc > 2 ? "bytevector-copy" : name;
+    bytevec_data *bv = require_bytevector(argv[0], range_name);
     if (!bv)
         return TOK_ERROR;
+    int64_t start, end;
+    if (!bytevector_bounded_range(argc, argv, 2, 3, bv->len, &start,
+                                  &end, range_name, "invalid range"))
+        return TOK_ERROR;
+    FILE *f = writable_binary_file(argv[1], name);
+    if (!f)
+        return TOK_ERROR;
+    size_t len = (size_t)(end - start);
+    if (len > 0 && fwrite(bv->data + start, 1, len, f) != len) {
+        show_error("%s: write failed", name);
+        return TOK_ERROR;
+    }
+    return 0;
+}
+
+static FILE *readable_binary_file(unsigned port_arg, const char *name)
+{
     if (!IS_INPORT(port_arg)) {
         show_error("%s: not an input port", name);
-        return TOK_ERROR;
+        return NULL;
     }
     file_port *port = GET_FILE_PORT_PTR(port_arg);
     if (!file_port_well_formed(port) || !port->binary) {
         show_error("%s: not a binary input port", name);
-        return TOK_ERROR;
+        return NULL;
     }
     FILE *f = file_port_file(port_arg);
-    if (!f) {
+    if (!f)
         show_error("%s: port is closed", name);
+    return f;
+}
+
+static unsigned read_u8_from_file(unsigned port_arg)
+{
+    const char *name = "read-bytevector"; // Preserve file-port diagnostics.
+    FILE *f = readable_binary_file(port_arg, name);
+    if (!f)
+        return TOK_ERROR;
+    int byte = reader_port_pending_bytes(f) ? reader_port_getc(f) : fgetc(f);
+    if (ferror(f)) {
+        show_error("%s: read failed", name);
         return TOK_ERROR;
     }
+    return byte == EOF ? CELL_EOF_OBJECT : store(byte);
+}
+
+static unsigned read_bytevector_into(unsigned argc, unsigned *argv,
+                                     const char *name)
+{
+    bytevec_data *bv = require_bytevector(argv[0], name);
+    if (!bv)
+        return TOK_ERROR;
+    FILE *f = readable_binary_file(argv[1], name);
+    if (!f)
+        return TOK_ERROR;
     int64_t start, end;
     if (!bytevector_bounded_range(argc, argv, 2, 3, bv->len, &start,
                                   &end, name, "out of bounds"))
@@ -2033,15 +2418,7 @@ static unsigned read_bytevector_into(unsigned argc, unsigned *argv,
     size_t len = (size_t)(end - start);
     if (len == 0)
         return store(0);
-    size_t n = 0;
-    while (n < len && reader_port_pending_bytes(f) > 0) {
-        int c = reader_port_getc(f);
-        if (c == EOF)
-            break;
-        bv->data[start + n++] = (uint8_t)c;
-    }
-    if (n < len)
-        n += fread(bv->data + start + n, 1, len - n, f);
+    size_t n = read_binary_bytes(f, bv->data + start, len);
     if (ferror(f)) {
         show_error("%s: read failed", name);
         return TOK_ERROR;
@@ -2167,15 +2544,16 @@ static uint64_t hash_key_bounded(unsigned key, unsigned *remaining)
         return h;
     }
     case BT_BIGNUM: {
-        bignum *bn = get_bignum(key);
+        const bignum *bn = get_bignum(key);
         if (!bn)
             return (uint64_t)key * PRIM_FNV_PRIME;
-        char *s = bn_to_string(bn, 10);
-        if (!s)
-            return (uint64_t)key * PRIM_FNV_PRIME;
-        uint64_t h = hash_string_bytes(s);
-        free(s);
-        return h;
+        // Equal bignums have the same normalized limbs and sign. Mix
+        // high bits into the low bits used by the bucket index.
+        uint64_t h = hash_combine(PRIM_FNV_OFFSET_BASIS, bn_sign(bn) < 0);
+        for (size_t i = 0; i < bn->len; i++)
+            h = hash_combine(h, bn->limbs[i]);
+        h = (h ^ (h >> 33)) * UINT64_C(0xff51afd7ed558ccd);
+        return h ^ (h >> 33);
     }
     case BT_RECORD: {
         // equal? compares char-sets by kind and payload (deep_equal_seen),
@@ -2208,13 +2586,15 @@ static uint64_t hash_key_for_table(hash_table_data *ht, unsigned key)
 
 static bool hash_key_equal(hash_table_data *ht, unsigned a, unsigned b)
 {
+    if (a == b)
+        return true;
     switch (ht->equiv) {
     case HASH_EQ:
-        return IS_TRUTHY(eq_value(a, b));
+        return values_eq(a, b);
     case HASH_EQV:
         if (is_numeric(a) && is_numeric(b))
             return deep_equal(a, b);
-        return IS_TRUTHY(eq_value(a, b));
+        return values_eq(a, b);
     case HASH_EQUAL:
         return deep_equal(a, b);
     }
@@ -2226,54 +2606,50 @@ static bool hash_key_equal(hash_table_data *ht, unsigned a, unsigned b)
 // collector moves a key. The GC registers affected tables here and calls
 // hash_table_gc_rehash_pending() once the heap is consistent again
 // (content-based hashing is unsafe mid-GC while broken hearts exist).
-static hash_table_data **pending_rehash = NULL;
-static size_t pending_rehash_len = 0, pending_rehash_cap = 0;
+static hash_table_data *pending_rehash;
+
+static void hash_relink_entries(hash_table_data *ht, hash_entry *entry,
+                                hash_entry **buckets, unsigned capacity)
+{
+    while (entry) {
+        hash_entry *next = entry->next;
+        unsigned bucket =
+            (unsigned)(hash_key_for_table(ht, entry->key) % capacity);
+        entry->next = buckets[bucket];
+        buckets[bucket] = entry;
+        entry = next;
+    }
+}
 
 void hash_table_gc_register_rehash(hash_table_data *ht)
 {
-    if (!ht)
+    if (!ht || ht->rehash_pending)
         return;
-    // No search for an earlier registration: that made every collection
-    // quadratic in the number of live tables. Each collection scans a table's
-    // cell exactly once, so duplicates only arise if two cells share one
-    // payload, and rehashing a table twice is merely redundant.
-    if (pending_rehash_len && pending_rehash[pending_rehash_len - 1] == ht)
-        return;
-    if (pending_rehash_len == pending_rehash_cap) {
-        size_t cap = pending_rehash_cap ? pending_rehash_cap * 2 : 16;
-        hash_table_data **grown = realloc(pending_rehash, cap * sizeof(*grown));
-        if (!grown)
-            return; // table keeps stale buckets; still memory-safe
-        pending_rehash = grown;
-        pending_rehash_cap = cap;
-    }
-    pending_rehash[pending_rehash_len++] = ht;
+    ht->rehash_next = pending_rehash;
+    ht->rehash_pending = true;
+    pending_rehash = ht;
 }
 
 void hash_table_gc_rehash_pending(void)
 {
-    for (size_t t = 0; t < pending_rehash_len; t++) {
-        hash_table_data *ht = pending_rehash[t];
-        if (!hash_table_data_well_formed(ht))
-            continue;
-        unsigned cap = ht->capacity;
-        hash_entry **fresh = calloc(cap, sizeof(*fresh));
-        if (!fresh)
-            continue; // keep stale buckets rather than lose entries
-        for (unsigned i = 0; i < cap; i++) {
-            hash_entry *e = ht->buckets[i];
-            while (e) {
-                hash_entry *next = e->next;
-                unsigned b = (unsigned)(hash_key_for_table(ht, e->key) % cap);
-                e->next = fresh[b];
-                fresh[b] = e;
-                e = next;
-            }
+    while (pending_rehash) {
+        hash_table_data *ht = pending_rehash;
+        pending_rehash = ht->rehash_next;
+        ht->rehash_next = NULL;
+        ht->rehash_pending = false;
+
+        // Detach every chain before inserting into the same bucket array.
+        // Preserve the original traversal order through the old buckets.
+        hash_entry *entries = NULL;
+        hash_entry **tail = &entries;
+        for (unsigned i = 0; i < ht->capacity; i++) {
+            *tail = ht->buckets[i];
+            ht->buckets[i] = NULL;
+            while (*tail)
+                tail = &(*tail)->next;
         }
-        free(ht->buckets);
-        ht->buckets = fresh;
+        hash_relink_entries(ht, entries, ht->buckets, ht->capacity);
     }
-    pending_rehash_len = 0;
 }
 
 static unsigned hash_table_capacity_for_size(uint64_t initial_size)
@@ -2282,7 +2658,7 @@ static unsigned hash_table_capacity_for_size(uint64_t initial_size)
     uint64_t needed = initial_size == 0 ? 16 : initial_size;
     while (cap < UINT_MAX / 2 && (uint64_t)cap * 3 / 4 < needed)
         cap *= 2;
-    return cap;
+    return (uint64_t)cap * 3 / 4 >= needed ? cap : 0;
 }
 
 static bool parse_hash_table_initial_size(unsigned argc, unsigned *argv,
@@ -2313,18 +2689,20 @@ static hash_table_data *require_hash_table(unsigned value, const char *name)
     return ht;
 }
 
-static unsigned make_hash_table_value(hash_equiv equiv, unsigned argc,
-                                      unsigned *argv, const char *name)
+static unsigned allocate_hash_table(hash_equiv equiv, uint64_t initial_size,
+                                    const char *name)
 {
-    uint64_t initial_size;
-    if (!parse_hash_table_initial_size(argc, argv, name, &initial_size))
+    unsigned capacity = hash_table_capacity_for_size(initial_size);
+    if (!capacity) {
+        show_error("%s: hash table too large", name);
         return TOK_ERROR;
+    }
     hash_table_data *ht = checked_malloc_size(sizeof(hash_table_data));
     if (!ht) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
-    ht->capacity = hash_table_capacity_for_size(initial_size);
+    ht->capacity = capacity;
     ht->size = 0;
     ht->equiv = equiv;
     ht->buckets = checked_calloc_array(ht->capacity, sizeof(hash_entry *));
@@ -2337,13 +2715,28 @@ static unsigned make_hash_table_value(hash_equiv equiv, unsigned argc,
     return make_pointer_cell(BT_HASHTABLE, ht);
 }
 
-static hash_entry **hash_entry_slot(hash_table_data *ht, unsigned key)
+static unsigned make_hash_table_value(hash_equiv equiv, unsigned argc,
+                                      unsigned *argv, const char *name)
 {
-    unsigned bucket = (unsigned)(hash_key_for_table(ht, key) % ht->capacity);
+    uint64_t initial_size;
+    if (!parse_hash_table_initial_size(argc, argv, name, &initial_size))
+        return TOK_ERROR;
+    return allocate_hash_table(equiv, initial_size, name);
+}
+
+static hash_entry **hash_entry_slot_with_hash(hash_table_data *ht,
+                                             unsigned key, uint64_t hash)
+{
+    unsigned bucket = (unsigned)(hash % ht->capacity);
     hash_entry **slot = &ht->buckets[bucket];
     while (*slot && !hash_key_equal(ht, (*slot)->key, key))
         slot = &(*slot)->next;
     return slot;
+}
+
+static hash_entry **hash_entry_slot(hash_table_data *ht, unsigned key)
+{
+    return hash_entry_slot_with_hash(ht, key, hash_key_for_table(ht, key));
 }
 
 static bool hash_table_resize(hash_table_data *ht, unsigned new_capacity,
@@ -2356,17 +2749,8 @@ static bool hash_table_resize(hash_table_data *ht, unsigned new_capacity,
         return false;
     }
 
-    for (unsigned i = 0; i < ht->capacity; i++) {
-        hash_entry *entry = ht->buckets[i];
-        while (entry) {
-            hash_entry *next = entry->next;
-            unsigned bucket =
-                (unsigned)(hash_key_for_table(ht, entry->key) % new_capacity);
-            entry->next = new_buckets[bucket];
-            new_buckets[bucket] = entry;
-            entry = next;
-        }
-    }
+    for (unsigned i = 0; i < ht->capacity; i++)
+        hash_relink_entries(ht, ht->buckets[i], new_buckets, new_capacity);
     free(ht->buckets);
     ht->buckets = new_buckets;
     ht->capacity = new_capacity;
@@ -2405,16 +2789,20 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
     hash_table_data *ht = require_hash_table(table_arg, name);
     if (!ht)
         return TOK_ERROR;
-    hash_entry **slot = hash_entry_slot(ht, key);
-    write_barrier(table_arg, key);
-    write_barrier(table_arg, value);
+    uint64_t hash = hash_key_for_table(ht, key);
+    hash_entry **slot = hash_entry_slot_with_hash(ht, key, hash);
+    if (!*slot) {
+        unsigned old_capacity = ht->capacity;
+        if (!hash_table_grow_if_needed(ht, name))
+            return TOK_ERROR;
+        if (ht->capacity != old_capacity)
+            slot = hash_entry_slot_with_hash(ht, key, hash);
+    }
     if (*slot) {
+        write_barrier(table_arg, value);
         (*slot)->value = value;
         return 0;
     }
-    if (!hash_table_grow_if_needed(ht, name))
-        return TOK_ERROR;
-    slot = hash_entry_slot(ht, key);
     hash_entry *entry = checked_malloc_size(sizeof(hash_entry));
     if (!entry) {
         show_error("%s: out of memory", name);
@@ -2423,6 +2811,8 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
     entry->key = key;
     entry->value = value;
     entry->next = NULL;
+    write_barrier(table_arg, key);
+    write_barrier(table_arg, value);
     *slot = entry;
     ht->size++;
     return 0;
@@ -2458,16 +2848,7 @@ static unsigned hash_table_clear_value(unsigned table_arg, const char *name)
     hash_table_data *ht = require_hash_table(table_arg, name);
     if (!ht)
         return TOK_ERROR;
-    for (unsigned i = 0; i < ht->capacity; i++) {
-        hash_entry *entry = ht->buckets[i];
-        while (entry) {
-            hash_entry *next = entry->next;
-            free(entry);
-            entry = next;
-        }
-        ht->buckets[i] = NULL;
-    }
-    ht->size = 0;
+    hash_table_clear_entries(ht);
     return 0;
 }
 
@@ -2479,23 +2860,26 @@ static unsigned hash_table_entries_list(unsigned table_arg, const char *name,
         return TOK_ERROR;
 
     // Building the result list allocates Scheme cells and may trigger GC.
-    // For equal-based tables, GC can rehash the table after moving compound
+    // GC can rehash the table after moving identity-hashed compound
     // keys, rewriting every entry's `next` link.  Snapshot the entries before
     // the first allocation so enumeration is independent of that mutation.
-    hash_entry **entries = NULL;
-    if (ht->size > 0) {
-        entries = checked_malloc_array(ht->size, sizeof(*entries));
-        if (!entries) {
+    hash_entry *local_entries[32];
+    hash_entry **heap_entries = NULL;
+    hash_entry **entries = local_entries;
+    if (ht->size > sizeof(local_entries) / sizeof(local_entries[0])) {
+        heap_entries = checked_malloc_array(ht->size, sizeof(*entries));
+        if (!heap_entries) {
             show_error("%s: out of memory", name);
             return TOK_ERROR;
         }
+        entries = heap_entries;
     }
     unsigned entry_count = 0;
     for (unsigned i = 0; i < ht->capacity; i++) {
         for (hash_entry *entry = ht->buckets[i]; entry;
              entry = entry->next) {
             if (entry_count >= ht->size) {
-                free(entries);
+                free(heap_entries);
                 show_error("%s: malformed hash table", name);
                 return TOK_ERROR;
             }
@@ -2503,34 +2887,28 @@ static unsigned hash_table_entries_list(unsigned table_arg, const char *name,
         }
     }
     if (entry_count != ht->size) {
-        free(entries);
+        free(heap_entries);
         show_error("%s: malformed hash table", name);
         return TOK_ERROR;
     }
 
     GC_GUARD;
+    gc_protect(&table_arg);
     unsigned result = 0;
     gc_protect(&result);
     for (unsigned i = 0; i < entry_count; i++) {
         hash_entry *entry = entries[i];
-        unsigned item = 0;
-        gc_protect(&item);
+        unsigned item;
         if (mode == 0) {
             item = entry->key;
         } else if (mode == 1) {
             item = entry->value;
         } else {
-            unsigned key = entry->key;
-            unsigned value = entry->value;
-            gc_protect(&key);
-            gc_protect(&value);
-            item = alloc_cons(key, value);
-            gc_unprotect(2);
+            item = alloc_cons(entry->key, entry->value);
         }
         result = alloc_cons(item, result);
-        gc_unprotect(1);
     }
-    free(entries);
+    free(heap_entries);
     return result;
 }
 
@@ -2540,9 +2918,12 @@ static unsigned hash_table_copy_value(unsigned table_arg, const char *name)
     if (!source)
         return TOK_ERROR;
     GC_GUARD;
-    unsigned copy = make_hash_table_value(source->equiv, 0, NULL, name);
-    if (copy == TOK_ERROR)
-        return TOK_ERROR;
+    gc_protect(&table_arg);
+    unsigned copy = allocate_hash_table(source->equiv,
+                                        source->size < 16 ? 0 : source->size,
+                                        name);
+    if (copy == TOK_ERROR || source->size == 0)
+        return copy;
     gc_protect(&copy);
     for (unsigned i = 0; i < source->capacity; i++) {
         for (hash_entry *entry = source->buckets[i]; entry;
@@ -2806,7 +3187,11 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
     case POPENBINARYOUTPUT:
         return open_binary_output_file(argv[0], "open-binary-output-file");
     case PWRITEBYTEVEC:
-        return write_bytevector_to_port(argv[0], argv[1], "write-bytevector");
+        return write_bytevector_to_port(argc, argv, "write-bytevector");
+    case PWRITEU8FILE:
+        return write_u8_to_file(argv[0], argv[1]);
+    case PREADU8FILE:
+        return read_u8_from_file(argv[0]);
     case PREADBYTEVECINTO:
         return read_bytevector_into(argc, argv, "read-bytevector!");
     case PFEATURES:
@@ -2987,6 +3372,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PLENGTH:
     case PAPPEND:
     case PREVERSE:
+    case PLISTCOPY:
     case PLASTPAIR:
     case PLISTREF:
         return apply_list_primitive(prim_id, argc, argv);
@@ -3071,7 +3457,10 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTR2NUM:
     case PMAKESTR:
     case PSTRCOPY:
+    case PSTRCOPYRANGE:
     case PSTR2LIST:
+    case PSTRRANGETOVEC:
+    case PVECRANGETOSTR:
     case PLIST2STR:
     case PSTRFILL:
     case PSTRNFD:
@@ -3124,15 +3513,23 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PUNICODESYMBOL:
         return apply_char_primitive(prim_id, argc, argv);
 
+    case PVECTOR:
+        // apply_primitive_argv already roots these slots.
+        return make_vector_from_rooted_argv(argc, argv);
+    case PVECAPPEND:
+        return make_vector_from_rooted_vectors(argc, argv);
+
     // Vector operations - delegated to prim_vector.c
     case PMAKEVEC:
-    case PVECTOR:
     case PVECREF:
     case PVECSET:
     case PVECLEN:
     case PVECFILL:
     case PLIST2VEC:
     case PVEC2LIST:
+    case PVECSPLICE:
+    case PVECCOPYRANGE:
+    case PVECSLICE:
         return apply_vector_primitive(prim_id, argc, argv);
 
     // Records - delegated to prim_record.c
@@ -3203,6 +3600,8 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PGETENVS:
     case POPENBINARYOUTPUT:
     case PWRITEBYTEVEC:
+    case PWRITEU8FILE:
+    case PREADU8FILE:
     case PREADBYTEVECINTO:
     case PFEATURES:
     case PMAKEHASHTABLE:
@@ -3295,6 +3694,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PBITWISENOT:
     case PBITWISEXOR:
     case PARITHSHIFT:
+    case PINTEGERLENGTH:
         return apply_bitwise_primitive(prim_id, argc, argv);
 
     // ========================================================================
@@ -3307,6 +3707,8 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PBYTEVECCOPY:
     case PBYTEVECCOPYTO:
     case PBYTEVECAPPEND:
+    case PBYTEVECCOLLECTCHUNKS:
+    case PBYTEVECPREPENDCHUNKS:
     case PBYTEVEC:
     case PBYTEVECUP:
         return apply_bytevector_primitive(prim_id, argc, argv);

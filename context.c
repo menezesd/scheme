@@ -82,6 +82,7 @@ typedef struct ptr_registry_node {
     void *ptr;
     unsigned len; // unused (0) for registries that don't need a size
     struct ptr_registry_node *next;
+    uint64_t generation;
 } ptr_registry_node;
 
 typedef struct ptr_registry {
@@ -192,6 +193,7 @@ static void ptr_registry_register(ptr_registry *registry, void *ptr,
     }
     node->ptr = ptr;
     node->len = len;
+    node->generation = string_buffer_epoch;
     size_t idx = ptr_registry_hash(ptr, registry->bucket_count);
     node->next = registry->buckets[idx];
     registry->buckets[idx] = node;
@@ -315,6 +317,8 @@ void hash_table_register(hash_table_data *table)
 {
     if (!table)
         return;
+    table->rehash_next = NULL;
+    table->rehash_pending = false;
     ptr_registry_register(&hash_table_registry, table, 0,
                           "hash_table_register: malloc failed");
 }
@@ -347,12 +351,10 @@ bool bignum_is_registered(const bignum *bn)
     return ptr_registry_contains(&bignum_registry, bn);
 }
 
-// Bumped whenever a string buffer is unregistered. Strings are never
-// modified in place: every mutation installs a fresh buffer and retires the
-// old one through string_unregister, and a buffer address can only be reused
-// after its unregistration. So an unchanged epoch and buffer pointer mean the
-// contents are unchanged. String input ports use this to skip re-deriving
-// their byte offsets on every access.
+// Bumped whenever a string buffer is unregistered. A mutation that changes
+// character boundaries replaces the buffer, and a buffer address can only
+// be reused after unregistration. Equal-width edits leave cached byte
+// offsets valid and are visible to ports borrowing the buffer.
 uint64_t string_buffer_epoch;
 
 void string_register(char *string)
@@ -374,13 +376,24 @@ bool string_is_registered(const char *string)
     return ptr_registry_contains(&string_registry, string);
 }
 
-unsigned *string_buffer_info_slot(const char *string)
+bool string_buffer_generation(const char *string, uint64_t *generation)
+{
+    const ptr_registry_node *node = ptr_registry_find(&string_registry, string);
+    if (!node)
+        return false;
+    *generation = node->generation;
+    return true;
+}
+
+unsigned *string_buffer_info_slot(const char *string, uint64_t *generation)
 {
     // The registry node's len field is otherwise unused for strings. A node
-    // lives exactly as long as its buffer is registered, and strings are
-    // never modified in place, so whatever is cached there stays valid.
+    // lives exactly as long as its buffer is registered. In-place edits
+    // preserve the character count and whether the buffer is ASCII.
     ptr_registry_node *node =
         (ptr_registry_node *)ptr_registry_find(&string_registry, string);
+    if (node && generation)
+        *generation = node->generation;
     return node ? &node->len : NULL;
 }
 
@@ -466,7 +479,8 @@ static bool string_view_has_ancestor(unsigned value, unsigned ancestor,
            string_view_has_ancestor(view->parent, ancestor, depth + 1);
 }
 
-void string_views_refresh(unsigned parent)
+static void refresh_string_views(unsigned parent, size_t start, size_t stop,
+                                 const char *bytes, size_t width)
 {
     if (!string_view_registry.buckets)
         return;
@@ -474,6 +488,26 @@ void string_views_refresh(unsigned parent)
         for (ptr_registry_node *node = string_view_registry.buckets[i]; node;
              node = node->next) {
             string_view_data *view = (string_view_data *)node->ptr;
+            if (view->parent == parent) {
+                if (start >= view->end || stop <= view->start ||
+                    view->start == view->end)
+                    continue;
+            }
+            if (bytes && view->parent == parent) {
+                size_t offset, end;
+                size_t relative = start - view->start;
+                const char *error = NULL;
+                if (string_is_registered(view->data) &&
+                    scheme_utf8_byte_offset_for_index(
+                        view->data, relative, false, &offset,
+                        &error) &&
+                    scheme_utf8_byte_offset_for_index(
+                        view->data, relative + 1, true, &end, &error) &&
+                    end - offset == width) {
+                    memcpy(view->data + offset, bytes, width);
+                    continue;
+                }
+            }
             // The parent/range metadata is authoritative; refreshing every
             // view whose ancestry contains the changed cell is safe.
             if (view->parent == parent ||
@@ -481,6 +515,17 @@ void string_views_refresh(unsigned parent)
                 string_view_refresh(view, 0);
         }
     }
+}
+
+void string_views_refresh(unsigned parent, size_t start, size_t end)
+{
+    refresh_string_views(parent, start, end, NULL, 0);
+}
+
+void string_views_replace_char(unsigned parent, size_t index,
+                               const char *bytes, size_t width)
+{
+    refresh_string_views(parent, index, index + 1, bytes, width);
 }
 
 void string_mark_immutable(char *string)
@@ -948,12 +993,29 @@ unsigned alloc(void)
     return cell;
 }
 
+static unsigned reserve_nursery_cells(unsigned count)
+{
+    unsigned nursery_end =
+        (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+    if (in_gc_mode || gc_stress_interval || gc_stress_major_interval ||
+        ctx.nursery_ptr > nursery_end || count > nursery_end - ctx.nursery_ptr)
+        return 0;
+    unsigned first = ctx.nursery_ptr;
+    ctx.nursery_ptr += count;
+    return first;
+}
+
+static inline unsigned init_cons(unsigned p, unsigned car_val, unsigned cdr_val)
+{
+    CELL_TYPE(p) = BT_CONS;
+    CELL_CAR(p) = car_val;
+    CELL_CDR(p) = cdr_val;
+    return p;
+}
+
 unsigned alloc_cons(unsigned car_val, unsigned cdr_val)
 {
     unsigned p;
-    // The common case takes the next nursery cell and cannot collect, so it
-    // needs no roots: no collection in progress, no stress schedule, room
-    // left. Anything else goes through alloc() with the operands rooted.
     unsigned nursery_end =
         (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
     if (__builtin_expect(!in_gc_mode && !gc_stress_interval &&
@@ -965,10 +1027,42 @@ unsigned alloc_cons(unsigned car_val, unsigned cdr_val)
         GC_PROTECT_GUARD2(&car_val, &cdr_val);
         p = alloc();
     }
-    CELL_TYPE(p) = BT_CONS;
-    CELL_CAR(p) = car_val;
-    CELL_CDR(p) = cdr_val;
-    return p;
+    return init_cons(p, car_val, cdr_val);
+}
+
+unsigned make_list_from_argv(unsigned argc, const unsigned *argv)
+{
+    unsigned list = 0;
+    unsigned cell = reserve_nursery_cells(argc);
+    if (cell) {
+        // The entire list fits. Allocate its spine without checking for a
+        // collection separately on every pair.
+        for (unsigned i = argc; i > 0; i--, cell++)
+            list = init_cons(cell, argv[i - 1], list);
+    } else {
+        for (unsigned i = argc; i > 0; i--)
+            list = alloc_cons(argv[i - 1], list);
+    }
+    return list;
+}
+
+unsigned list_reverse_copy(unsigned list)
+{
+    unsigned count;
+    if (!list_length_checked(list, &count, "reverse"))
+        return TOK_ERROR;
+    unsigned reversed = 0;
+    unsigned cell = reserve_nursery_cells(count);
+    if (cell) {
+        for (; list; list = cdr(list), cell++)
+            reversed = init_cons(cell, car(list), reversed);
+    } else {
+        GC_GUARD;
+        gc_protect(&list);
+        for (; list; list = cdr(list))
+            reversed = alloc_cons(car(list), reversed);
+    }
+    return reversed;
 }
 
 unsigned store(int64_t val)
@@ -1085,6 +1179,20 @@ static inline bool cell_type_owns_external(int t)
     }
 }
 
+void hash_table_clear_entries(hash_table_data *table)
+{
+    for (unsigned i = 0; i < table->capacity; i++) {
+        hash_entry *entry = table->buckets[i];
+        while (entry) {
+            hash_entry *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+        table->buckets[i] = NULL;
+    }
+    table->size = 0;
+}
+
 static void free_external_cell_data(unsigned x)
 {
     if (!cell_type_owns_external(CELL_TYPE(x)))
@@ -1094,16 +1202,8 @@ static void free_external_cell_data(unsigned x)
     } else if (CELL_TYPE(x) == BT_HASHTABLE) {
         hash_table_data *ht = (hash_table_data *)CELL_PTR(x);
         if (ht) {
-            if (hash_table_data_well_formed(ht)) {
-                for (unsigned i = 0; i < ht->capacity; i++) {
-                    hash_entry *entry = ht->buckets[i];
-                    while (entry) {
-                        hash_entry *next = entry->next;
-                        free(entry);
-                        entry = next;
-                    }
-                }
-            }
+            if (hash_table_data_well_formed(ht))
+                hash_table_clear_entries(ht);
             if (hash_table_is_registered(ht)) {
                 hash_table_unregister(ht);
                 free(ht->buckets);
@@ -1895,17 +1995,8 @@ unsigned make_char(int c)
     return p;
 }
 
-bool is_valid_unicode_scalar(int64_t code)
+unsigned alloc_vector(unsigned len)
 {
-    return code >= 0 && code <= 0x10FFFF &&
-           !(code >= 0xD800 && code <= 0xDFFF);
-}
-
-unsigned make_vector(unsigned len, unsigned fill)
-{
-    GC_GUARD;
-    gc_protect(&fill);
-
     if (!checked_flex_size(sizeof(vector_data), len, sizeof(unsigned), NULL)) {
         show_error("make-vector: length too large");
         return TOK_ERROR;
@@ -1921,10 +2012,127 @@ unsigned make_vector(unsigned len, unsigned fill)
     CELL_TYPE(p) = BT_VECTOR;
     CELL_PTR(p) = vd;
     gc_note_external(p);
-    for (unsigned i = 0; i < len; i++) {
-        vd->data[i] = fill;
-    }
     return p;
+}
+
+unsigned make_vector(unsigned len, unsigned fill)
+{
+    if (!len)
+        return alloc_vector(0);
+    GC_GUARD;
+    if (fill)
+        gc_protect(&fill);
+    unsigned vec = alloc_vector(len);
+    if (vec == TOK_ERROR)
+        return TOK_ERROR;
+    unsigned *data = GET_VECTOR_PTR(vec)->data;
+    if (!fill)
+        memset(data, 0, len * sizeof(*data));
+    else
+        for (unsigned i = 0; i < len; i++)
+            data[i] = fill;
+    return vec;
+}
+
+unsigned make_vector_from_rooted_argv(unsigned len, const unsigned *argv)
+{
+    unsigned vec = alloc_vector(len);
+    if (vec != TOK_ERROR && len)
+        memcpy(GET_VECTOR_PTR(vec)->data, argv, len * sizeof(*argv));
+    return vec;
+}
+
+unsigned make_vector_from_argv(unsigned len, unsigned *argv)
+{
+    if (!len)
+        return alloc_vector(0);
+    GC_GUARD;
+    for (unsigned i = 0; i < len; i++)
+        gc_protect(&argv[i]);
+    return make_vector_from_rooted_argv(len, argv);
+}
+
+unsigned make_vector_from_list(unsigned list, const char *name)
+{
+    unsigned len;
+    if (!list_length_checked(list, &len, name))
+        return TOK_ERROR;
+    GC_GUARD;
+    gc_protect(&list);
+    unsigned vec = alloc_vector(len);
+    if (vec == TOK_ERROR)
+        return TOK_ERROR;
+    unsigned *data = GET_VECTOR_PTR(vec)->data;
+    for (unsigned i = 0; i < len; i++, list = cdr(list))
+        data[i] = car(list);
+    return vec;
+}
+
+static unsigned concatenate_vectors(unsigned argc, unsigned *argv,
+                                    bool already_rooted)
+{
+    GC_GUARD;
+    unsigned total = 0;
+    unsigned first = argc, end = 0;
+    for (unsigned i = 0; i < argc; i++) {
+        unsigned vec = argv[i];
+        if (!IS_VECTOR(vec) || !vector_data_well_formed(GET_VECTOR_PTR(vec))) {
+            show_error("vector-append: not a vector");
+            return TOK_ERROR;
+        }
+        unsigned len = GET_VECTOR_PTR(vec)->len;
+        if (len > UINT_MAX - total) {
+            show_error("vector-append: result too large");
+            return TOK_ERROR;
+        }
+        if (len) {
+            if (first == argc)
+                first = i;
+            end = i + 1;
+        }
+        total += len;
+        // Leading empty inputs won't be read again after allocation.
+        if (!already_rooted && first != argc)
+            gc_protect(&argv[i]);
+    }
+    unsigned result = alloc_vector(total);
+    if (result == TOK_ERROR)
+        return TOK_ERROR;
+
+    unsigned *data = GET_VECTOR_PTR(result)->data;
+    for (unsigned i = first; i < end; i++) {
+        // Input cells may have moved during allocation.
+        const vector_data *src = GET_VECTOR_PTR(argv[i]);
+        if (src->len) {
+            memcpy(data, src->data, src->len * sizeof(*data));
+            data += src->len;
+        }
+    }
+    return result;
+}
+
+unsigned make_vector_from_vectors(unsigned argc, unsigned *argv)
+{
+    return concatenate_vectors(argc, argv, false);
+}
+
+unsigned make_vector_from_rooted_vectors(unsigned argc, unsigned *argv)
+{
+    return concatenate_vectors(argc, argv, true);
+}
+
+unsigned make_vector_slice(unsigned source, unsigned start, unsigned end)
+{
+    unsigned len = end - start;
+    if (!len)
+        return alloc_vector(0);
+    GC_GUARD;
+    gc_protect(&source);
+    unsigned result = alloc_vector(len);
+    if (result != TOK_ERROR)
+        memcpy(GET_VECTOR_PTR(result)->data, GET_VECTOR_PTR(source)->data + start,
+               len * sizeof(unsigned));
+    return result;
 }
 
 // ============================================================================
@@ -2511,27 +2719,46 @@ unsigned list_length(unsigned lst)
     return len;
 }
 
-bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
+static bool walk_pair_chain(unsigned lst, unsigned *tail_out,
+                            unsigned *len_out, unsigned *last_out)
 {
-    // Count the fast pointer's steps while it checks for a cycle, so the
-    // list is walked once rather than once to validate and again to count.
-    unsigned slow = lst;
-    unsigned fast = lst;
-    unsigned len = 0;
-    while (IS_PAIR(fast)) {
-        fast = cdr(fast);
-        len++;
-        if (!IS_PAIR(fast))
-            break;
-        fast = cdr(fast);
-        len++;
-        slow = cdr(slow);
-        if (slow == fast) {
-            show_error("%s: circular list", name);
+    // Brent's cycle detection follows one cdr per step. The checkpoint
+    // stays fixed for windows of 1, 2, 4, ... steps.
+    unsigned checkpoint = lst;
+    unsigned checkpoint_end = 1;
+    unsigned len = 0, last = 0;
+    while (IS_PAIR(lst)) {
+        last = lst;
+        lst = cdr(lst);
+        if (lst == checkpoint)
             return false;
+        if (++len == checkpoint_end) {
+            checkpoint = lst;
+            checkpoint_end = 2 * checkpoint_end + 1;
         }
     }
-    if (fast) {
+    if (last_out)
+        *last_out = last;
+    if (tail_out)
+        *tail_out = lst;
+    if (len_out)
+        *len_out = len;
+    return true;
+}
+
+bool pair_chain_length_and_tail(unsigned lst, unsigned *len, unsigned *tail)
+{
+    return walk_pair_chain(lst, tail, len, NULL);
+}
+
+bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
+{
+    unsigned tail, len;
+    if (!walk_pair_chain(lst, &tail, len_out ? &len : NULL, NULL)) {
+        show_error("%s: circular list", name);
+        return false;
+    }
+    if (tail) {
         show_error("%s: improper list", name);
         return false;
     }
@@ -2540,29 +2767,29 @@ bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
     return true;
 }
 
+unsigned last_pair(unsigned list)
+{
+    if (!IS_PAIR(list)) {
+        show_error("last-pair: not a pair");
+        return TOK_ERROR;
+    }
+    unsigned last;
+    if (!walk_pair_chain(list, NULL, NULL, &last)) {
+        show_error("last-pair: circular list");
+        return TOK_ERROR;
+    }
+    return last;
+}
+
 bool pair_chain_is_circular(unsigned x)
 {
-    unsigned slow = x;
-    unsigned fast = x;
-    while (IS_PAIR(fast)) {
-        fast = cdr(fast);
-        if (!IS_PAIR(fast))
-            break;
-        fast = cdr(fast);
-        slow = cdr(slow);
-        if (slow == fast)
-            return true;
-    }
-    return false;
+    return !walk_pair_chain(x, NULL, NULL, NULL);
 }
 
 bool proper_list_silent(unsigned x)
 {
-    if (pair_chain_is_circular(x))
-        return false;
-    while (IS_PAIR(x))
-        x = cdr(x);
-    return x == 0;
+    unsigned tail;
+    return walk_pair_chain(x, &tail, NULL, NULL) && tail == 0;
 }
 
 bool let_binding_has_value(unsigned binding)
@@ -2570,7 +2797,7 @@ bool let_binding_has_value(unsigned binding)
     return IS_PAIR(binding) && IS_PAIR(cdr(binding)) && !cddr(binding);
 }
 
-void let_bindings_split(unsigned bindings, unsigned *vars, unsigned *inits)
+unsigned let_bindings_split(unsigned bindings, unsigned *vars, unsigned *inits)
 {
     GC_GUARD;
     gc_protect(&bindings);
@@ -2578,13 +2805,15 @@ void let_bindings_split(unsigned bindings, unsigned *vars, unsigned *inits)
     gc_protect(&vars_tail);
     gc_protect(&inits_tail);
     *vars = *inits = 0;
-    for (; bindings; bindings = cdr(bindings)) {
+    unsigned count = 0;
+    for (; bindings; bindings = cdr(bindings), count++) {
         unsigned binding = car(bindings);
         gc_protect(&binding);
         list_append(vars, &vars_tail, car(binding));
         list_append(inits, &inits_tail, cadr(binding));
         gc_unprotect(1);
     }
+    return count;
 }
 
 bool binding_list_binds_id(unsigned binding_list, int64_t id)
@@ -2738,44 +2967,70 @@ bool identifier_valid(unsigned x)
     return IS_SYMBOL(x);
 }
 
-bool lambda_params_valid(unsigned params)
+static int compare_formal_ids(const void *lhs, const void *rhs)
 {
-    GC_GUARD;
-    if (!params)
-        return true;
-    if (identifier_valid(params))
-        return true;
-    if (!IS_PAIR(params))
-        return false;
-    if (pair_chain_is_circular(params))
+    int64_t a = *(const int64_t *)lhs;
+    int64_t b = *(const int64_t *)rhs;
+    return (a > b) - (a < b);
+}
+
+bool lambda_params_validate(unsigned params, unsigned *fixed_count,
+                            unsigned *rest_param)
+{
+
+    unsigned tail, count;
+    if (!walk_pair_chain(params, &tail, &count, NULL) ||
+        (tail && !identifier_valid(tail)))
         return false;
 
-    unsigned seen = 0;
-    gc_protect(&seen);
-    gc_protect(&params); // alloc_cons below can GC; keep the walk valid
-    while (params) {
-        if (identifier_valid(params)) {
-            FORLIST(p, seen) {
-                if (CELL_ID(car(p)) == CELL_ID(params))
-                    return false;
-            }
-            return true;
-        }
-        if (IS_ATOM(params))
-            return false;
-        if (!IS_PAIR(params))
-            return false;
-        unsigned param = car(params);
-        if (!identifier_valid(param))
-            return false;
-        FORLIST(p, seen) {
-            if (CELL_ID(car(p)) == CELL_ID(param))
-                return false;
-        }
-        seen = alloc_cons(param, seen);
-        params = cdr(params);
+    int64_t inline_ids[16];
+    unsigned total = count + (tail != 0);
+    int64_t *large_ids = NULL;
+    if (total > sizeof(inline_ids) / sizeof(*inline_ids)) {
+        large_ids = checked_malloc_array(total, sizeof(*large_ids));
+        if (!large_ids)
+            lisp_panic("failed to allocate formal parameter IDs");
     }
-    return true;
+    int64_t *ids = large_ids ? large_ids : inline_ids;
+    bool valid = true;
+    for (unsigned i = 0; i < total; i++) {
+        unsigned param = i < count ? car(params) : tail;
+        if (!identifier_valid(param)) {
+            valid = false;
+            break;
+        }
+        ids[i] = CELL_ID(param);
+        if (!large_ids) {
+            for (unsigned j = 0; j < i; j++)
+                if (ids[j] == ids[i])
+                    return false;
+        }
+        if (i < count)
+            params = cdr(params);
+    }
+
+    if (valid && large_ids) {
+        qsort(ids, total, sizeof(*ids), compare_formal_ids);
+        for (unsigned i = 1; i < total; i++) {
+            if (ids[i - 1] == ids[i]) {
+                valid = false;
+                break;
+            }
+        }
+    }
+    free(large_ids);
+    if (valid) {
+        if (fixed_count)
+            *fixed_count = count;
+        if (rest_param)
+            *rest_param = tail;
+    }
+    return valid;
+}
+
+bool lambda_params_valid(unsigned params)
+{
+    return lambda_params_validate(params, NULL, NULL);
 }
 
 bool binding_list_valid(unsigned bindings, const char *name)
@@ -2865,44 +3120,65 @@ void list_append(unsigned *head, unsigned *tail, unsigned elem)
     }
 }
 
-// Copy the spine of `list` onto an accumulator whose last cdr is still open,
-// the way append copies all but its last argument. False (with the error
-// already reported) if `list` is improper: append rejects a dotted argument
-// in any but the final position, and so must this.
-bool list_append_copy(unsigned *head, unsigned *tail, unsigned list,
-                      const char *name)
+// Copy a validated, nonempty pair spine onto an accumulator, preserving
+// the final cdr. The accumulator may already contain old-generation pairs.
+static void copy_pair_spine(unsigned *head, unsigned *tail, unsigned list,
+                            unsigned count)
 {
+    unsigned first = reserve_nursery_cells(count);
+    if (first) {
+        unsigned last = first + count - 1;
+        for (unsigned cell = first; cell <= last; cell++, list = cdr(list))
+            init_cons(cell, car(list), cell == last ? cdr(list) : cell + 1);
+        if (*tail)
+            cell_set_cdr(*tail, first);
+        else
+            *head = first;
+        *tail = last;
+        return;
+    }
+
     GC_PROTECT_GUARD;
     gc_protect(head);
     gc_protect(tail);
     gc_protect(&list);
-    unsigned cursor = list;
-    gc_protect(&cursor);
-
-    while (cursor) {
-        if (!IS_PAIR(cursor)) {
-            show_error("%s: improper list", name);
-            return false;
-        }
-        unsigned cell;
-        {
-            unsigned elem = car(cursor);
-            GC_PROTECT_GUARD;
-            gc_protect(&elem);
-            cell = alloc();
-            CELL_TYPE(cell) = BT_CONS;
-            CELL_CAR(cell) = elem; // elem is up to date after any collection
-            CELL_CDR(cell) = 0;
-        }
-        if (!*head) {
-            *head = *tail = cell;
-        } else {
+    while (IS_PAIR(list)) {
+        unsigned cell = alloc_cons(car(list), 0);
+        if (*tail)
             cell_set_cdr(*tail, cell);
-            *tail = cell;
-        }
-        cursor = cdr(cursor);
+        else
+            *head = cell;
+        *tail = cell;
+        list = cdr(list);
     }
+    if (list)
+        cell_set_cdr(*tail, list);
+}
+
+// Append copies only proper prefixes. Validate before changing the accumulator.
+bool list_append_copy(unsigned *head, unsigned *tail, unsigned list,
+                      const char *name)
+{
+    unsigned count;
+    if (!list_length_checked(list, &count, name))
+        return false;
+    if (count)
+        copy_pair_spine(head, tail, list, count);
     return true;
+}
+
+unsigned list_copy(unsigned list)
+{
+    if (!IS_PAIR(list))
+        return list;
+    unsigned count;
+    if (!walk_pair_chain(list, NULL, &count, NULL)) {
+        show_error("list-copy: circular list");
+        return TOK_ERROR;
+    }
+    unsigned head = 0, tail = 0;
+    copy_pair_spine(&head, &tail, list, count);
+    return head;
 }
 
 void *checked_malloc_array(unsigned count, size_t elem_size)
@@ -3050,13 +3326,7 @@ unsigned values_from_argv(unsigned argc, unsigned *argv)
     for (unsigned i = 0; i < argc; i++)
         gc_protect(&argv[i]);
 
-    unsigned values = 0;
-    gc_protect(&values);
-    for (unsigned i = argc; i > 0; i--) {
-        values = alloc_cons(argv[i - 1], values);
-    }
-
-    return make_multival(values);
+    return make_multival(make_list_from_argv(argc, argv));
 }
 
 typedef struct {
@@ -3064,16 +3334,26 @@ typedef struct {
     unsigned b;
 } equal_seen_pair;
 
+#define EQUAL_INLINE_WORK_ITEMS 16
+#define EQUAL_INLINE_SEEN_SLOTS 32
+
 typedef struct {
-    equal_seen_pair *items;
+    unsigned a, b;
+    unsigned next_index; // Nonzero when resuming a vector comparison.
+} equal_work_item;
+
+typedef struct {
+    equal_work_item *items;
     size_t len;
     size_t cap;
+    equal_work_item inline_items[EQUAL_INLINE_WORK_ITEMS];
 } equal_worklist;
 
 typedef struct {
     equal_seen_pair *slots;
     size_t len;
     size_t cap;
+    equal_seen_pair inline_slots[EQUAL_INLINE_SEEN_SLOTS];
 } equal_seen_set;
 
 static size_t equal_seen_hash(unsigned a, unsigned b)
@@ -3102,82 +3382,130 @@ static bool equal_seen_resize(equal_seen_set *seen, size_t new_cap)
             slot = (slot + 1) & (new_cap - 1);
         new_slots[slot] = pair;
     }
-    free(seen->slots);
+    if (seen->slots != seen->inline_slots)
+        free(seen->slots);
     seen->slots = new_slots;
     seen->cap = new_cap;
     return true;
 }
 
-static bool equal_seen_contains(equal_seen_set *seen, unsigned a, unsigned b)
+static equal_seen_pair *equal_seen_slot(equal_seen_set *seen, unsigned a,
+                                        unsigned b)
 {
-    if (seen->cap == 0)
-        return false;
     size_t slot = equal_seen_hash(a, b) & (seen->cap - 1);
-    while (seen->slots[slot].a != 0) {
-        if (seen->slots[slot].a == a && seen->slots[slot].b == b)
-            return true;
+    while (seen->slots[slot].a != 0 &&
+           (seen->slots[slot].a != a || seen->slots[slot].b != b))
         slot = (slot + 1) & (seen->cap - 1);
-    }
-    return false;
+    return &seen->slots[slot];
 }
 
-static bool equal_seen_add(equal_seen_set *seen, unsigned a, unsigned b)
+typedef enum {
+    EQUAL_SEEN_ERROR,
+    EQUAL_SEEN_PRESENT,
+    EQUAL_SEEN_ADDED
+} equal_seen_result;
+
+static bool equal_seen_insert(equal_seen_set *seen, equal_seen_pair *slot,
+                              unsigned a, unsigned b)
 {
-    if (a == 0)
-        return false;
-    if (seen->cap == 0 || (seen->len + 1) * 4 > seen->cap * 3) {
-        size_t new_cap = seen->cap == 0 ? 32 : seen->cap * 2;
+    if (seen->cap == 0) {
+        memset(seen->inline_slots, 0, sizeof(seen->inline_slots));
+        seen->slots = seen->inline_slots;
+        seen->cap = EQUAL_INLINE_SEEN_SLOTS;
+        slot = equal_seen_slot(seen, a, b);
+    }
+    if (seen->len >= seen->cap - seen->cap / 4) {
+        size_t new_cap = seen->cap * 2;
         if (new_cap <= seen->cap || !equal_seen_resize(seen, new_cap))
             return false;
+        slot = equal_seen_slot(seen, a, b);
     }
-    size_t slot = equal_seen_hash(a, b) & (seen->cap - 1);
-    while (seen->slots[slot].a != 0) {
-        if (seen->slots[slot].a == a && seen->slots[slot].b == b)
-            return true;
-        slot = (slot + 1) & (seen->cap - 1);
-    }
-    seen->slots[slot] = (equal_seen_pair){a, b};
+    *slot = (equal_seen_pair){a, b};
     seen->len++;
     return true;
 }
 
-static bool equal_worklist_push(equal_worklist *work, unsigned a, unsigned b)
+static equal_seen_result equal_seen_visit(equal_seen_set *seen, unsigned a,
+                                          unsigned b)
 {
+    equal_seen_pair *slot = seen->cap ? equal_seen_slot(seen, a, b) : NULL;
+    if (slot && slot->a)
+        return EQUAL_SEEN_PRESENT;
+    return equal_seen_insert(seen, slot, a, b)
+               ? EQUAL_SEEN_ADDED : EQUAL_SEEN_ERROR;
+}
+
+static bool equal_worklist_push_at(equal_worklist *work, unsigned a,
+                                   unsigned b, unsigned next_index)
+{
+    if (a == b)
+        return true;
     if (work->len == work->cap) {
         size_t new_cap;
-        if (work->cap == 0) {
-            new_cap = 16;
-        } else if (!checked_grow_capacity_size(work->cap,
-                                                sizeof(*work->items),
-                                                &new_cap)) {
+        if (!checked_grow_capacity_size(work->cap, sizeof(*work->items),
+                                        &new_cap)) {
             return false;
         }
         size_t alloc_size;
         if (!checked_flex_size(0, new_cap, sizeof(*work->items),
                                &alloc_size))
             return false;
-        equal_seen_pair *new_items =
-            checked_realloc_size(work->items, alloc_size);
+        bool uses_inline_items = work->items == work->inline_items;
+        equal_work_item *new_items = checked_realloc_size(
+            uses_inline_items ? NULL : work->items, alloc_size);
         if (!new_items)
             return false;
+        if (uses_inline_items)
+            memcpy(new_items, work->inline_items,
+                   work->len * sizeof(*work->items));
         work->items = new_items;
         work->cap = new_cap;
     }
-    work->items[work->len++] = (equal_seen_pair){a, b};
+    work->items[work->len++] = (equal_work_item){a, b, next_index};
     return true;
+}
+
+static bool equal_worklist_push(equal_worklist *work, unsigned a, unsigned b)
+{
+    return equal_worklist_push_at(work, a, b, 0);
+}
+
+static bool equal_bignum_values(unsigned a, unsigned b)
+{
+    bignum *left = get_bignum(a);
+    bignum *right = get_bignum(b);
+    return left && right && bn_cmp(left, right) == 0;
+}
+
+static bool equal_string_contents(unsigned a, unsigned b)
+{
+    const char *sa = GET_STRING_PTR(a);
+    const char *sb = GET_STRING_PTR(b);
+    return string_is_registered(sa) && string_is_registered(sb) &&
+           strcmp(sa, sb) == 0;
+}
+
+static bool equal_bytevector_contents(unsigned a, unsigned b)
+{
+    const bytevec_data *ba = CELL_PTR(a);
+    const bytevec_data *bb = CELL_PTR(b);
+    return bytevec_data_well_formed(ba) && bytevec_data_well_formed(bb) &&
+           ba->len == bb->len &&
+           (!ba->len || memcmp(ba->data, bb->data, ba->len) == 0);
 }
 
 static bool deep_equal_seen(unsigned a, unsigned b, equal_seen_set *seen)
 {
-    equal_worklist pending = {0};
+    equal_worklist pending;
+    pending.items = pending.inline_items;
+    pending.len = 0;
+    pending.cap = EQUAL_INLINE_WORK_ITEMS;
     bool result = equal_worklist_push(&pending, a, b);
 
     while (result && pending.len > 0) {
-        equal_seen_pair pair = pending.items[--pending.len];
+        equal_work_item pair = pending.items[--pending.len];
         a = pair.a;
         b = pair.b;
-        if (a == b)
-            continue;
         if (a == 0 || b == 0) {
             result = false;
             break;
@@ -3204,55 +3532,77 @@ static bool deep_equal_seen(unsigned a, unsigned b, equal_seen_set *seen)
         case BT_INEXACT:
             result = CELL_ID(a) == CELL_ID(b);
             break;
-        case BT_BIGNUM: {
-            bignum *ba = get_bignum(a);
-            bignum *bb = get_bignum(b);
-            result = ba && bb && bn_cmp(ba, bb) == 0;
+        case BT_BIGNUM:
+            result = equal_bignum_values(a, b);
             break;
-        }
         case BT_RATIONAL:
         case BT_COMPLEX:
-        case BT_CONS:
-            if (equal_seen_contains(seen, a, b))
+        case BT_CONS: {
+            unsigned car_a = car(a), car_b = car(b);
+            unsigned cdr_a = cdr(a), cdr_b = cdr(b);
+            if (car_a == car_b && cdr_a == cdr_b)
                 break;
-            if (!equal_seen_add(seen, a, b) ||
-                !equal_worklist_push(&pending, cdr(a), cdr(b)) ||
-                !equal_worklist_push(&pending, car(a), car(b)))
+            if ((car_a != car_b && IS_FIXNUM(car_a) && IS_FIXNUM(car_b)) ||
+                ((cdr_a == 0) != (cdr_b == 0))) {
+                result = false;
+                break;
+            }
+            equal_seen_result visit = equal_seen_visit(seen, a, b);
+            if (visit == EQUAL_SEEN_PRESENT)
+                break;
+            if (visit == EQUAL_SEEN_ERROR ||
+                !equal_worklist_push(&pending, cdr_a, cdr_b) ||
+                !equal_worklist_push(&pending, car_a, car_b))
                 result = false;
             break;
-        case BT_STRING: {
-            char *sa = GET_STRING_PTR(a);
-            char *sb = GET_STRING_PTR(b);
-            result = string_is_registered(sa) && string_is_registered(sb) &&
-                     strcmp(sa, sb) == 0;
-            break;
         }
-        case BT_BYTEVEC: {
-            bytevec_data *ba = (bytevec_data *)CELL_PTR(a);
-            bytevec_data *bb = (bytevec_data *)CELL_PTR(b);
-            result = bytevec_data_well_formed(ba) &&
-                     bytevec_data_well_formed(bb) && ba->len == bb->len &&
-                     memcmp(ba->data, bb->data, ba->len) == 0;
+        case BT_STRING:
+            result = equal_string_contents(a, b);
             break;
-        }
+        case BT_BYTEVEC:
+            result = equal_bytevector_contents(a, b);
+            break;
         case BT_VECTOR: {
-            unsigned len_a = vector_len(a);
-            unsigned len_b = vector_len(b);
-            if (len_a != len_b) {
+            unsigned i = pair.next_index;
+            equal_seen_pair *slot = NULL;
+            if (!i) {
+                unsigned length = vector_len(a);
+                if (length != vector_len(b)) {
+                    result = false;
+                    break;
+                }
+                if (!length)
+                    break;
+                if (seen->cap) {
+                    slot = equal_seen_slot(seen, a, b);
+                    if (slot->a)
+                        break;
+                }
+            }
+            const vector_data *va = GET_VECTOR_PTR(a);
+            const vector_data *vb = GET_VECTOR_PTR(b);
+            // Skip identical blocks quickly, then locate the first differing
+            // slot without rescanning the blocks already matched.
+            const unsigned block = 64;
+            while (va->len - i >= block &&
+                   memcmp(va->data + i, vb->data + i,
+                          block * sizeof(va->data[0])) == 0)
+                i += block;
+            while (i < va->len && va->data[i] == vb->data[i])
+                i++;
+            if (i == va->len)
+                break;
+            // Record the pair only when a child comparison is required.
+            if (!pair.next_index && !equal_seen_insert(seen, slot, a, b)) {
                 result = false;
                 break;
             }
-            if (equal_seen_contains(seen, a, b))
-                break;
-            unsigned *da = vector_data_ptr(a);
-            unsigned *db = vector_data_ptr(b);
-            if ((len_a != 0 && !da) || (len_b != 0 && !db) ||
-                !equal_seen_add(seen, a, b)) {
-                result = false;
-                break;
-            }
-            for (unsigned i = 0; result && i < len_a; i++)
-                result = equal_worklist_push(&pending, da[i], db[i]);
+            // Compare this pair before queuing any later elements. Keep
+            // only the index needed to resume the current vector.
+            if (i + 1 < va->len)
+                result = equal_worklist_push_at(&pending, a, b, i + 1);
+            if (result)
+                result = equal_worklist_push(&pending, va->data[i], vb->data[i]);
             break;
         }
         case BT_RECORD: {
@@ -3276,15 +3626,43 @@ static bool deep_equal_seen(unsigned a, unsigned b, equal_seen_set *seen)
         }
     }
 
-    free(pending.items);
+    if (pending.items != pending.inline_items)
+        free(pending.items);
     return result;
 }
 
 bool deep_equal(unsigned a, unsigned b)
 {
-    equal_seen_set seen = {0};
+    if (a == b)
+        return true;
+    if (IS_FIXNUM(a))
+        return IS_NUM(b) && CELL_ID(b) == (int64_t)FIXNUM_VALUE(a);
+    if (IS_FIXNUM(b))
+        return IS_NUM(a) && CELL_ID(a) == (int64_t)FIXNUM_VALUE(b);
+    if (!IS_CELL(a) || !IS_CELL(b) || CELL_TYPE(a) != CELL_TYPE(b))
+        return false;
+    switch (CELL_TYPE(a)) {
+    case BT_NUM:
+    case BT_CHAR:
+    case BT_ATOM:
+    case BT_INEXACT:
+        return CELL_ID(a) == CELL_ID(b);
+    case BT_STRING:
+        return equal_string_contents(a, b);
+    case BT_BYTEVEC:
+        return equal_bytevector_contents(a, b);
+    case BT_BIGNUM:
+        return equal_bignum_values(a, b);
+    default:
+        break;
+    }
+    equal_seen_set seen;
+    seen.slots = NULL;
+    seen.len = 0;
+    seen.cap = 0;
     bool result = deep_equal_seen(a, b, &seen);
-    free(seen.slots);
+    if (seen.slots != seen.inline_slots)
+        free(seen.slots);
     return result;
 }
 
@@ -3528,6 +3906,10 @@ unsigned gc(unsigned root)
     ctx.nmin = ctx.mmin;
     ctx.mmin = tmp;
 
+    // All keys have been forwarded. Rehash live tables before sweeping
+    // external payloads referenced by the collection's rehash queue.
+    hash_table_gc_rehash_pending();
+
     // Note: ctx.atom_* are in reserved space (< HEAP_RESERVED) and don't need
     // collection
 
@@ -3569,9 +3951,6 @@ unsigned gc(unsigned root)
         size_t num_cards = (2 * SEMISPACE_SIZE) / CARD_SIZE;
         memset(ctx.card_table, 0, (num_cards + 7) / 8);
     }
-
-    // Heap is consistent again: rebuild buckets of tables whose keys moved
-    hash_table_gc_rehash_pending();
 
     // Exit GC mode
     in_gc_mode = false;
@@ -3749,6 +4128,7 @@ unsigned minor_gc(unsigned root)
     while (scan != ctx.hptr)
         gc_scan_cell(scan++, collect_to_old);
     weak_cell_maps_after_gc(false);
+    hash_table_gc_rehash_pending();
 
     // Free external data for unreachable nursery cells. Promoted cells were
     // rewritten as BT_BROKENHEART, so their payloads go with the copies.
@@ -3761,9 +4141,6 @@ unsigned minor_gc(unsigned root)
 
     // Reset nursery - all survivors are now in old gen
     ctx.nursery_ptr = ctx.nursery_start;
-
-    // Heap is consistent again: rebuild buckets of tables whose keys moved
-    hash_table_gc_rehash_pending();
 
     // Invalidate environment lookup cache (cell references may have moved)
     env_invalidate_cache();

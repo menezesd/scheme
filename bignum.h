@@ -63,6 +63,7 @@ int bn_cmp_abs(const bignum *a, const bignum *b); // Compare absolute values
 bool bn_is_zero(const bignum *a);
 int bn_sign(const bignum *a); // -1, 0, 1
 size_t bn_bit_length(const bignum *a); // Bits in |a|; 0 for zero
+size_t bn_integer_length(const bignum *a); // Bits excluding sign extension
 
 // ============================================================================
 // Arithmetic Operations
