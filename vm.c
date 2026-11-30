@@ -24,6 +24,7 @@
 #include "primitives.h"
 #include "reader.h"
 #include "writer.h"
+#include <float.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -163,17 +164,28 @@ static bool vm_registered_code_is_well_formed(code_object *code)
     if (!boundaries)
         return false;
 
-    for (unsigned i = 0; i < code->code_len;) {
-        unsigned size = instruction_size(code->code[i]);
-        if (size == 0 || size > code->code_len - i)
+    unsigned end = code->code_len;
+    unsigned first_jump = end;
+    for (unsigned i = 0; i < end;) {
+        unsigned op = code->code[i];
+        unsigned size = instruction_size(op);
+        if (size == 0 || size > end - i)
             goto invalid;
         boundaries[i / CHAR_BIT] |= (unsigned char)(1u << (i % CHAR_BIT));
+        if (first_jump == end && is_jump_opcode(op)) {
+            unsigned target = code->code[i + 1];
+            if (target > end)
+                goto invalid;
+            if (target > i)
+                first_jump = i;
+            else if (!instruction_boundary(boundaries, target))
+                goto invalid;
+        }
         i += size;
     }
-    unsigned end = code->code_len;
     boundaries[end / CHAR_BIT] |= (unsigned char)(1u << (end % CHAR_BIT));
 
-    for (unsigned i = 0; i < end;) {
+    for (unsigned i = first_jump; i < end;) {
         unsigned op = code->code[i];
         if (is_jump_opcode(op)) {
             unsigned target = code->code[i + 1];
@@ -229,6 +241,12 @@ static unsigned vm_unbox_fixnum_if_possible(unsigned val)
     return val;
 }
 
+// Flip the payload sign bit to give tagged fixnums unsigned numeric order.
+static inline unsigned vm_fixnum_order_key(unsigned value)
+{
+    return value ^ (FIXNUM_TAG >> 1);
+}
+
 static unsigned vm_store_integer_result(int64_t n)
 {
     return FITS_FIXNUM(n) ? MAKE_FIXNUM((int32_t)n) : store(n);
@@ -242,13 +260,20 @@ static void vm_show_undefined_variable(int64_t sym_id, unsigned env)
     show_variable_read_error(sym_id, env);
 }
 
-static void vm_deopt_binary_op(vm_state *vm, unsigned opcode, unsigned a,
-                               unsigned b)
+// The operation has already freed at least one stack slot.
+static inline void vm_push_integer_result_in_freed_slot(vm_state *vm, int64_t value)
 {
-    vm->code->code[vm->ip - 1] = opcode;
-    vm_push(vm, a);
-    vm_push(vm, b);
-    vm->ip--;
+    unsigned result = vm_store_integer_result(value);
+    vm->stack[vm->sp++] = result;
+}
+
+static void vm_deopt_binary_op(vm_state *vm, unsigned opcode, unsigned width)
+{
+    // vm_pop2 only moved the stack pointer. Nothing has allocated or
+    // overwritten the operands since, so make the same slots live again.
+    vm->sp += 2;
+    vm->ip -= width;
+    vm->code->code[vm->ip] = opcode;
 }
 
 // n + delta for delta = 1 or -1: (+ n 1) or (- n 1), the slow path of
@@ -257,8 +282,6 @@ static void vm_deopt_binary_op(vm_state *vm, unsigned opcode, unsigned a,
 // reported, if n is not a number.
 static unsigned vm_add_one(unsigned n, int delta)
 {
-    if (IS_FIXNUM(n))
-        return vm_store_integer_result((int64_t)FIXNUM_VALUE(n) + delta);
     if (IS_NUM(n) && (delta > 0 ? CELL_ID(n) < INT64_MAX
                                 : CELL_ID(n) > INT64_MIN))
         return vm_store_integer_result(CELL_ID(n) + delta);
@@ -283,21 +306,58 @@ static unsigned vm_store_bignum_neg(vm_state *vm, const bignum *bn,
     return store_integer(result);
 }
 
-// (= n 0) for an n that is not a fixnum. TOK_ERROR, reported, if n is not a
-// number.
-static unsigned vm_numeq_zero(unsigned n)
+static unsigned vm_compare_numbers(unsigned *a, unsigned *b, cmp_op op)
 {
-    GC_GUARD;
-    n = ensure_boxed(n);
-    gc_protect(&n);
-    unsigned zero = store(0);
-    gc_protect(&zero);
-    return binary_numeq(n, zero);
+    int64_t left, right;
+    bool left_integer = exact_int64_value(*a, &left);
+    bool right_integer = exact_int64_value(*b, &right);
+    if (left_integer && right_integer)
+        return APPLY_CMP_OP(op, left, right) ? ctx.atom_true : ctx.atom_false;
+
+    // Convert only integers that a double can represent without rounding.
+    const int64_t exact_limit = INT64_C(1) << DBL_MANT_DIG;
+    bool left_as_double = left_integer ? left >= -exact_limit && left <= exact_limit
+                                       : IS_INEXACT(*a);
+    bool right_as_double = right_integer ? right >= -exact_limit && right <= exact_limit
+                                         : IS_INEXACT(*b);
+    if (left_as_double && right_as_double) {
+        double x = left_integer ? (double)left : to_double(*a);
+        double y = right_integer ? (double)right : to_double(*b);
+        return APPLY_CMP_OP(op, x, y) ? ctx.atom_true : ctx.atom_false;
+    }
+    int order;
+    if (IS_EXACT_INT(*a) && IS_EXACT_INT(*b) &&
+        compare_exact_integers(*a, *b, &order))
+        return APPLY_CMP_OP(op, order, 0) ? ctx.atom_true : ctx.atom_false;
+
+    unsigned argv[] = {*a, *b};
+    // numeric_compare accepts tagged integers and roots argv before allocating.
+    unsigned result = numeric_compare(2, argv, op);
+    *a = argv[0];
+    *b = argv[1];
+    return result;
+}
+
+// Compare a non-fixnum with zero and retain the forwarded operand for errors.
+static unsigned vm_numeq_zero(unsigned *n)
+{
+    if (IS_NUM(*n))
+        return CELL_ID(*n) == 0 ? ctx.atom_true : ctx.atom_false;
+    if (IS_INEXACT(*n))
+        return to_double(*n) == 0.0 ? ctx.atom_true : ctx.atom_false;
+    unsigned zero = MAKE_FIXNUM(0);
+    int order;
+    if (IS_RATIONAL(*n) && is_numeric(*n) &&
+        compare_exact_integers(CELL_CAR(*n), zero, &order))
+        return order == 0 ? ctx.atom_true : ctx.atom_false;
+    return vm_compare_numbers(n, &zero, CMP_EQ);
 }
 
 // Type check macro that breaks on failure (handles fixnums safely)
 #define VM_CHECK_PAIR(vm, val, msg)                                            \
     do {                                                                       \
+        if ((vm)->error)                                                       \
+            goto vm_dispatch_error;                                            \
         if (IS_FIXNUM(val) || !IS_PAIR(val))                                   \
             VM_ERROR_BREAK(vm, msg);                                           \
     } while (0)
@@ -960,6 +1020,18 @@ unsigned vm_pop(vm_state *vm)
     return vm->stack[--vm->sp];
 }
 
+static inline bool vm_pop2(vm_state *vm, unsigned *left, unsigned *right)
+{
+    if (vm->sp < 2) {
+        VM_ERROR(vm, "stack underflow");
+        return false;
+    }
+    vm->sp -= 2;
+    *left = vm->stack[vm->sp];
+    *right = vm->stack[vm->sp + 1];
+    return true;
+}
+
 static inline unsigned vm_peek(vm_state *vm, unsigned depth)
 {
     if (depth >= vm->sp) {
@@ -973,20 +1045,20 @@ static inline unsigned vm_peek(vm_state *vm, unsigned depth)
 // Frame Operations
 // ============================================================================
 
-static void push_frame(vm_state *vm, code_object *code, unsigned ip,
+static bool push_frame(vm_state *vm, code_object *code, unsigned ip,
                        unsigned bp, unsigned restore_sp, unsigned env)
 {
     LISP_ASSERT_MSG(code != NULL, "push_frame: null code object");
     if (vm->fp >= vm->frames_cap) {
         if (vm->frames_cap >= MAX_FRAMES_SIZE) {
             VM_ERROR(vm, "call stack overflow");
-            return;
+            return false;
         }
         unsigned new_cap =
             checked_grow_capacity(vm->frames_cap, sizeof(vm_frame),
                                   "push_frame: frame capacity overflow");
         if (!vm_resize_frames(vm, new_cap, "frame stack reallocation failed"))
-            return;
+            return false;
     }
     LISP_ASSERT_FMT(vm->fp < vm->frames_cap,
                     "push_frame: fp=%u >= frames_cap=%u", vm->fp, vm->frames_cap);
@@ -996,6 +1068,7 @@ static void push_frame(vm_state *vm, code_object *code, unsigned ip,
     vm->frames[vm->fp].sp = restore_sp;
     vm->frames[vm->fp].env = env;
     vm->fp++;
+    return true;
 }
 
 static inline void pop_frame(vm_state *vm)
@@ -1257,12 +1330,14 @@ static void restore_continuation(vm_state *vm, unsigned cont_cell,
     }
 
     // Restore stack (with return value on top)
-    memcpy(vm->stack, cont->stack, cont->sp * sizeof(unsigned));
+    if (cont->sp > 0)
+        memcpy(vm->stack, cont->stack, cont->sp * sizeof(unsigned));
     vm->sp = cont->sp;
     vm->stack[vm->sp++] = value; // Push return value
 
     // Restore frames
-    memcpy(vm->frames, cont->frames, cont->fp * sizeof(vm_frame));
+    if (cont->fp > 0)
+        memcpy(vm->frames, cont->frames, cont->fp * sizeof(vm_frame));
     vm->fp = cont->fp;
 
     // Restore active letrec initializations for multi-shot re-entry.
@@ -1646,6 +1721,8 @@ static bool vm_signal_error(vm_state *vm, const char *msg)
         VM_ERROR(vm, msg);
         return false;
     }
+    if (!vm_reserve_stack(vm, 1))
+        return false;
     code_object *marker = get_error_return_code();
     if (!marker) {
         VM_ERROR(vm, msg);
@@ -1665,7 +1742,7 @@ static bool vm_signal_error(vm_state *vm, const char *msg)
     vm->signal_handler = handler;
     vm->code = marker;
     vm->ip = 0;
-    vm_push(vm, error_obj);
+    vm->stack[vm->sp++] = error_obj;
     vm_apply(vm, handler, 1, false);
     return true;
 }
@@ -1677,34 +1754,33 @@ static bool vm_signal_error(vm_state *vm, const char *msg)
 // silently) from a user handler (R7RS violation). The stdlib raise is
 // (raise-now obj); raise-now itself never returns normally - the marker
 // terminates, or a handler that jumps to a continuation replaces this frame.
-static void vm_handle_raise(vm_state *vm, unsigned argc, unsigned *argv)
+static void vm_handle_raise(vm_state *vm, unsigned argc)
 {
     if (argc != 1) {
         vm->sp -= argc;
         VM_ERROR(vm, "raise: expected 1 argument");
         return;
     }
-    unsigned obj = argv[0];
-    vm->sp -= argc;
     unsigned handler = lookup_silent(intern("*current-exception-handler*"),
                                      exception_state_env(vm->env));
     if (handler == TOK_ERROR) {
+        vm->sp--;
         VM_ERROR(vm, "raise: no exception handler");
         return;
     }
     code_object *marker = get_error_return_code();
     if (!marker) {
+        vm->sp--;
         VM_ERROR(vm, "raise: no exception handler");
         return;
     }
     GC_GUARD;
     gc_protect(&handler);
-    gc_protect(&obj);
     vm_capture_backtrace(vm, handler);
     vm->signal_handler = handler;
     vm->code = marker;
     vm->ip = 0;
-    vm_push(vm, obj);
+    // The raised object is already the handler argument on the stack.
     vm_apply(vm, handler, 1, false);
 }
 
@@ -1750,8 +1826,7 @@ static void vm_handle_eval(vm_state *vm, unsigned argc, unsigned *argv)
         VM_ERROR(vm, "eval: invalid bytecode");
         return;
     }
-    push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env);
-    if (vm->error)
+    if (!push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env))
         return;
     vm->code = code;
     vm->ip = 0;
@@ -1759,13 +1834,18 @@ static void vm_handle_eval(vm_state *vm, unsigned argc, unsigned *argv)
     vm->env = eval_env;
 }
 
+static void vm_write_arg_list(vm_state *vm, unsigned args)
+{
+    for (; args; args = cdr(args))
+        vm->stack[vm->sp++] = car(args);
+}
+
 // Reserve space for an already validated argument list in one resize.
 static bool vm_push_arg_list(vm_state *vm, unsigned args, unsigned count)
 {
     if (!vm_reserve_stack(vm, count))
         return false;
-    for (; args; args = cdr(args))
-        vm->stack[vm->sp++] = car(args);
+    vm_write_arg_list(vm, args);
     return true;
 }
 
@@ -1806,15 +1886,13 @@ static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
         return false;
     }
 
-    // Remove the procedure and final list in place. The middle arguments
-    // are already boxed, and remain rooted on the stack if it grows.
-    GC_GUARD;
-    gc_protect(&proc);
-    gc_protect(&last_list);
+    // Reserve any extra space before overwriting the original arguments.
+    if (last_count > 2 && !vm_reserve_stack(vm, last_count - 2))
+        return false;
+    argv = &vm->stack[vm->sp - argc];
     memmove(argv, argv + 1, middle_count * sizeof(*argv));
     vm->sp -= 2;
-    if (!vm_push_arg_list(vm, last_list, last_count))
-        return false;
+    vm_write_arg_list(vm, last_list);
 
     vm_apply(vm, proc, middle_count + last_count, tail);
     return true;
@@ -1827,11 +1905,12 @@ static bool vm_box_stack_args(vm_state *vm, unsigned argc)
         VM_ERROR(vm, "stack underflow");
         return false;
     }
+    // Collection updates slots in place and does not resize the VM stack.
+    unsigned *argv = vm->stack + (vm->sp - argc);
     for (unsigned i = 0; i < argc; i++) {
-        unsigned idx = vm->sp - argc + i;
-        if (IS_FIXNUM(vm->stack[idx])) {
-            vm->stack[idx] = store((int64_t)FIXNUM_VALUE(vm->stack[idx]));
-        }
+        unsigned value = argv[i];
+        if (IS_FIXNUM(value))
+            argv[i] = store((int64_t)FIXNUM_VALUE(value));
     }
     return true;
 }
@@ -1962,14 +2041,16 @@ static void vm_handle_load(vm_state *vm, unsigned argc, unsigned *argv)
         return;
     }
 
+    // The driver needs both state slots before it can take over.
+    if (!vm_reserve_stack(vm, 2))
+        return;
     // The driver returns the last form's value through this frame.
-    push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env);
-    if (vm->error)
+    if (!push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env))
         return;
     vm->code = driver;
     vm->ip = 0;
-    vm_push(vm, forms);
-    vm_push(vm, 0); // value of an empty file
+    vm->stack[vm->sp++] = forms;
+    vm->stack[vm->sp++] = 0; // value of an empty file
 }
 
 // call-with-values: run the producer in THIS VM rather than a nested one,
@@ -2007,10 +2088,9 @@ static void vm_handle_call_with_values(vm_state *vm, unsigned argc,
         // The frame's restore point excludes the stashed consumer: the
         // consumer is tail-applied from the finisher, and a stack-local
         // consumer's RETURN_LOCALS restores exactly this stack pointer.
-        push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env);
+        if (!push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env))
+            return;
     }
-    if (vm->error)
-        return;
     vm_push(vm, consumer);
     if (vm->error)
         return;
@@ -2021,11 +2101,15 @@ static void vm_handle_call_with_values(vm_state *vm, unsigned argc,
 
 static void vm_build_stack_list(vm_state *vm, unsigned argc)
 {
+    if (argc == 0) {
+        vm_push(vm, 0);
+        return;
+    }
     // Leave the boxed operands on the GC-traced stack during allocation.
     unsigned base = vm->sp - argc;
     unsigned list = make_list_from_argv(argc, &vm->stack[base]);
-    vm->sp = base;
-    vm_push(vm, list);
+    vm->stack[base] = list;
+    vm->sp = base + 1;
 }
 
 // Primitives handled directly by the VM for control flow or stack access.
@@ -2041,8 +2125,20 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
     case PLIST:
         vm_build_stack_list(vm, argc);
         return true;
+    case PVALUES: {
+        if (argc == 1)
+            return true; // The sole value already occupies the result slot.
+        if (argc == 0 && !vm_reserve_stack(vm, 1))
+            return true;
+        unsigned result = values_from_list(make_list_from_argv(argc, argv));
+        vm->sp -= argc;
+        vm->stack[vm->sp++] = result;
+        return true;
+    }
     case PVECTOR:
     case PVECAPPEND: {
+        if (argc == 0 && !vm_reserve_stack(vm, 1))
+            return true;
         unsigned result = prim_id == PVECTOR
                               ? make_vector_from_rooted_argv(argc, argv)
                               : make_vector_from_rooted_vectors(argc, argv);
@@ -2050,7 +2146,7 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         if (result == TOK_ERROR)
             vm_signal_error(vm, ctx.last_error);
         else
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
         return true;
     }
     case PCALLCC: {
@@ -2065,8 +2161,8 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         vm->sp -= argc;
         gc_protect(&proc);
         unsigned cont = capture_continuation(vm);
-        // Push continuation as argument and call proc
-        vm_push(vm, cont);
+        // Reuse the procedure's slot for its continuation argument.
+        vm->stack[vm->sp++] = cont;
         vm_apply(vm, proc, 1, tail);
         return true;
     }
@@ -2074,7 +2170,7 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         vm_handle_apply(vm, argc, argv, tail);
         return true;
     case PRAISENOW:
-        vm_handle_raise(vm, argc, argv);
+        vm_handle_raise(vm, argc);
         return true;
     case PCALLWITHVALUES:
         vm_handle_call_with_values(vm, argc, argv, tail);
@@ -2098,6 +2194,21 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
     }
 }
 
+static void vm_apply_regular_primitive(vm_state *vm, int64_t prim_id,
+                                       unsigned argc, unsigned *argv)
+{
+    // Keep arguments rooted until the primitive returns.
+    unsigned result = apply_primitive_argv(prim_id, argc, argv);
+    vm->sp -= argc;
+    if (result == TOK_ERROR)
+        vm_signal_error(vm, ctx.last_error[0] ? ctx.last_error
+                                             : "primitive error");
+    else if (argc == 0)
+        vm_push(vm, result);
+    else
+        vm->stack[vm->sp++] = result;
+}
+
 static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
 {
     // Ensure all arguments are boxed cell indices before binding.
@@ -2119,17 +2230,7 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         if (vm_apply_special_primitive(vm, prim_id, argc, argv, tail))
             return;
 
-        // Regular primitive - pass stack values directly as argv
-        // Note: We keep argv on the stack during the call for GC protection,
-        // then pop and push result in one operation (replacing args with result)
-        unsigned result = apply_primitive_argv(prim_id, argc, argv);
-        vm->sp -= argc; // Pop args after primitive returns
-        if (result == TOK_ERROR) {
-            vm_signal_error(vm, ctx.last_error[0] ? ctx.last_error
-                                                  : "primitive error");
-            return;
-        }
-        vm_push(vm, result);
+        vm_apply_regular_primitive(vm, prim_id, argc, argv);
         return;
     }
 
@@ -2182,7 +2283,8 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             } else {
                 // Regular call: push frame
                 // Save new_bp as restore_sp so RETURN_LOCALS restores correctly
-                push_frame(vm, vm->code, vm->ip, vm->bp, new_bp, vm->env);
+                if (!push_frame(vm, vm->code, vm->ip, vm->bp, new_bp, vm->env))
+                    return;
                 vm->bp = new_bp;
                 vm->code = code;
                 vm->ip = 0;
@@ -2221,7 +2323,8 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
                 vm->ip = 0;
                 vm->env = new_env;
             } else {
-                push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env);
+                if (!push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env))
+                    return;
                 vm->code = code;
                 vm->ip = 0;
                 vm->env = new_env;
@@ -2293,8 +2396,17 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             VM_ERROR(vm, "invalid continuation");
             return;
         }
-        unsigned value = values_from_argv(argc, &vm->stack[vm->sp - argc]);
-        vm->sp -= argc;
+        unsigned *argv = &vm->stack[vm->sp - argc];
+        unsigned value;
+        if (argc == 1) {
+            value = argv[0];
+        } else {
+            GC_GUARD;
+            gc_protect(&fn);
+            // The VM stack already roots every argument.
+            value = values_from_list(make_list_from_argv(argc, argv));
+        }
+        // A successful restore replaces the stack. On failure, keep the arguments.
         restore_continuation(vm, fn, value);
         return;
     }
@@ -2410,15 +2522,20 @@ static unsigned vm_dispatch(vm_state *vm)
             vm_pop(vm);
             break;
 
-        case OP_DUP:
-            vm_push(vm, vm_peek(vm, 0));
+        case OP_DUP: {
+            unsigned val = vm_peek(vm, 0);
+            if (!vm->error)
+                vm_push(vm, val);
             break;
+        }
 
         case OP_SWAP: {
-            unsigned a = vm_pop(vm);
-            unsigned b = vm_pop(vm);
-            vm_push(vm, a);
-            vm_push(vm, b);
+            if (vm->sp < 2)
+                VM_ERROR_BREAK(vm, "stack underflow");
+            unsigned top = vm->sp - 1;
+            unsigned val = vm->stack[top];
+            vm->stack[top] = vm->stack[top - 1];
+            vm->stack[top - 1] = val;
             break;
         }
 
@@ -2497,32 +2614,17 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
-        case OP_SET: {
-            int64_t sym_id = vm->code->code[vm->ip++];
-            unsigned val = vm_pop(vm);
-            if (vm->error)
-                break;
-            val = ensure_boxed(val);
-            unsigned result = setvar(sym_id, val, vm->env);
-            if (result == TOK_ERROR) {
-                VM_ERROR(vm, "unbound variable in set!");
-                break;
-            }
-            vm_push(vm, val);
-            break;
-        }
-
+        case OP_SET:
         case OP_SET_VOID: {
-            // SET + POP fused: set variable, discard old value (no push)
             int64_t sym_id = vm->code->code[vm->ip++];
             unsigned val = vm_pop(vm);
             if (vm->error)
                 break;
             val = ensure_boxed(val);
-            unsigned result = setvar(sym_id, val, vm->env);
-            if (result == TOK_ERROR) {
-                VM_ERROR(vm, "unbound variable in set!");
-            }
+            if (setvar(sym_id, val, vm->env) == TOK_ERROR)
+                VM_ERROR_BREAK(vm, "unbound variable in set!");
+            if (op == OP_SET)
+                vm->stack[vm->sp++] = val;
             break;
         }
 
@@ -2533,9 +2635,12 @@ static unsigned vm_dispatch(vm_state *vm)
             // each activation of the function gets its own - a vm_state field
             // would be shared between an outer and an inner one.
             // HOLE needs head and tail, FOLD needs only the pending list.
-            vm_push(vm, 0);
-            if (vm->code->trmc_mode == TRMC_MODE_HOLE)
-                vm_push(vm, 0);
+            unsigned slots = vm->code->trmc_mode == TRMC_MODE_HOLE ? 2 : 1;
+            if (!vm_reserve_stack(vm, slots))
+                break;
+            vm->stack[vm->sp++] = 0;
+            if (slots == 2)
+                vm->stack[vm->sp++] = 0;
             break;
         }
 
@@ -2568,15 +2673,17 @@ static unsigned vm_dispatch(vm_state *vm)
             if (vm->error)
                 break;
             unsigned slot;
-            if (!vm_local_index(vm, vm->code->trmc_slot, &slot))
+            if (!vm_local_index(vm, vm->code->trmc_slot, &slot)) {
+                vm->sp++; // Leave the operand in place on invalid accumulator state.
                 break;
+            }
             // alloc_cons can collect; v and the accumulator both have to
             // survive it. The slot is on the traced stack, v is not any more.
             GC_GUARD;
             gc_protect(&v);
             // Keep the lexical environment, not the current operator value:
             // arguments (including recursion) finish before callee lookup.
-            unsigned pending = alloc_cons(vm->code->constants[symbol_index], vm->env);
+            unsigned pending = alloc_cons(symbol, vm->env);
             gc_protect(&pending);
             pending = alloc_cons(v, pending);
             vm->stack[slot] = alloc_cons(pending, vm->stack[slot]);
@@ -2589,8 +2696,10 @@ static unsigned vm_dispatch(vm_state *vm)
                 break;
             unsigned base, tail_idx;
             if (!vm_local_index(vm, vm->code->trmc_slot, &base) ||
-                !vm_local_index(vm, vm->code->trmc_slot + 1, &tail_idx))
+                !vm_local_index(vm, vm->code->trmc_slot + 1, &tail_idx)) {
+                vm->sp++; // Leave the operand in place on invalid accumulator state.
                 break;
+            }
             // list_append allocates, so it roots head, tail and v itself.
             // The stack slots still hold the pre-collection values while it
             // runs; the collectors forward those in place, and the copies
@@ -2615,8 +2724,10 @@ static unsigned vm_dispatch(vm_state *vm)
                 break;
             unsigned base, tail_idx;
             if (!vm_local_index(vm, vm->code->trmc_slot, &base) ||
-                !vm_local_index(vm, vm->code->trmc_slot + 1, &tail_idx))
+                !vm_local_index(vm, vm->code->trmc_slot + 1, &tail_idx)) {
+                vm->sp++; // Leave the operand in place on invalid accumulator state.
                 break;
+            }
             unsigned head = vm->stack[base];
             unsigned tail = vm->stack[tail_idx];
             bool ok = list_append_copy(&head, &tail, v, "append");
@@ -2631,14 +2742,18 @@ static unsigned vm_dispatch(vm_state *vm)
         case OP_RETURN_LOCALS: {
             vm->ip++; // skip operand
             unsigned val = vm_pop(vm);
+            if (vm->error)
+                break;
             if (vm->code->trmc_mode == TRMC_MODE_HOLE) {
                 // Close the chain: the value this return produces fills the
                 // hole at the end of the accumulator. An empty accumulator
                 // means the function never appended, so the value stands.
                 unsigned base, tail_idx;
                 if (!vm_local_index(vm, vm->code->trmc_slot, &base) ||
-                    !vm_local_index(vm, vm->code->trmc_slot + 1, &tail_idx))
+                    !vm_local_index(vm, vm->code->trmc_slot + 1, &tail_idx)) {
+                    vm->sp++;
                     break;
+                }
                 unsigned tail = vm->stack[tail_idx];
                 if (tail == ctx.atom_false) {
                     unsigned args[2] = {vm->stack[base], val};
@@ -2658,8 +2773,10 @@ static unsigned vm_dispatch(vm_state *vm)
                 // unwound - so this is the same sequence of calls on the same
                 // values, not a reassociation.
                 unsigned acc_slot;
-                if (!vm_local_index(vm, vm->code->trmc_slot, &acc_slot))
+                if (!vm_local_index(vm, vm->code->trmc_slot, &acc_slot)) {
+                    vm->sp++;
                     break;
+                }
                 if (vm->stack[acc_slot]) {
                     unsigned cell = vm->stack[acc_slot];
                     unsigned pending = car(cell);
@@ -2674,9 +2791,13 @@ static unsigned vm_dispatch(vm_state *vm)
                     // Re-enter this return after one pending application.
                     // Normal VM frames make captured continuations replay the
                     // remaining immutable accumulator independently.
+                    if (!vm_reserve_stack(vm, 2)) {
+                        vm->sp++; // Keep the return value and pending operation.
+                        break;
+                    }
                     vm->stack[acc_slot] = cdr(cell);
-                    vm_push(vm, car(pending));
-                    vm_push(vm, val);
+                    vm->stack[vm->sp++] = car(pending);
+                    vm->stack[vm->sp++] = val;
                     vm->ip -= 2;
                     vm_apply(vm, fn, 2, vm->stack[acc_slot] == 0);
                     break;
@@ -2704,55 +2825,28 @@ static unsigned vm_dispatch(vm_state *vm)
             vm_push(vm, vm->stack[idx]);
             break;
         }
-        case OP_LOCAL_GET0: {
-            unsigned idx;
-            if (!vm_local_index(vm, 0, &idx))
-                break;
-            vm_push(vm, vm->stack[idx]);
-            break;
-        }
-        case OP_LOCAL_GET1: {
-            unsigned idx;
-            if (!vm_local_index(vm, 1, &idx))
-                break;
-            vm_push(vm, vm->stack[idx]);
-            break;
-        }
-        case OP_LOCAL_GET2: {
-            unsigned idx;
-            if (!vm_local_index(vm, 2, &idx))
-                break;
-            vm_push(vm, vm->stack[idx]);
-            break;
-        }
+        case OP_LOCAL_GET0:
+        case OP_LOCAL_GET1:
+        case OP_LOCAL_GET2:
         case OP_LOCAL_GET3: {
             unsigned idx;
-            if (!vm_local_index(vm, 3, &idx))
+            if (!vm_local_index(vm, op - OP_LOCAL_GET0, &idx))
                 break;
             vm_push(vm, vm->stack[idx]);
             break;
         }
-        case OP_LOCAL_SET: {
-            unsigned slot = vm->code->code[vm->ip++];
-            unsigned idx;
-            if (!vm_local_index(vm, slot, &idx))
-                break;
-            unsigned val = vm_pop(vm);
-            if (vm->error)
-                break;
-            vm->stack[idx] = val;
-            vm_push(vm, val);
-            break;
-        }
+        case OP_LOCAL_SET:
         case OP_LOCAL_SET_VOID: {
             unsigned slot = vm->code->code[vm->ip++];
             unsigned idx;
             if (!vm_local_index(vm, slot, &idx))
                 break;
-            unsigned val = vm_pop(vm);
-            if (vm->error)
-                break;
-            vm->stack[idx] = val;
+            // The value and its destination must occupy separate slots.
+            if (idx == vm->sp - 1)
+                VM_ERROR_BREAK(vm, "local slot out of bounds");
+            vm->stack[idx] = vm->stack[vm->sp - 1];
+            if (op == OP_LOCAL_SET_VOID)
+                vm->sp--;
             break;
         }
 
@@ -2782,17 +2876,13 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
-        case OP_CALL: {
-            unsigned argc = vm->code->code[vm->ip++];
-            unsigned fn = vm_pop(vm);
-            vm_apply(vm, fn, argc, false);
-            break;
-        }
-
+        case OP_CALL:
         case OP_TAILCALL: {
             unsigned argc = vm->code->code[vm->ip++];
-            unsigned fn = vm_pop(vm);
-            vm_apply(vm, fn, argc, true);
+            if (argc >= vm->sp)
+                VM_ERROR_BREAK(vm, "stack underflow");
+            unsigned fn = vm->stack[--vm->sp];
+            vm_apply(vm, fn, argc, op == OP_TAILCALL);
             break;
         }
 
@@ -2806,9 +2896,9 @@ static unsigned vm_dispatch(vm_state *vm)
             // folded in, which is the same reason (cons x (f y)) was never a
             // tail call to begin with.
             unsigned argc = vm->code->code[vm->ip++];
-            unsigned fn = vm_pop(vm);
-            if (vm->error)
-                break;
+            if (argc >= vm->sp)
+                VM_ERROR_BREAK(vm, "stack underflow");
+            unsigned fn = vm->stack[--vm->sp];
             vm_apply_tailcall(vm, fn, argc);
             break;
         }
@@ -2839,9 +2929,9 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned target = vm->code->code[vm->ip++];
             unsigned argc = vm->code->code[vm->ip++];
             unsigned depth = vm->code->code[vm->ip++];
-            unsigned fn = vm_pop(vm);
-            if (vm->error)
-                break;
+            if (argc >= vm->sp)
+                VM_ERROR_BREAK(vm, "stack underflow");
+            unsigned fn = vm->stack[--vm->sp];
             unsigned entry_env = vm->env;
             while (depth && IS_PAIR(entry_env)) {
                 entry_env = cdr(entry_env);
@@ -2879,6 +2969,8 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_RETURN: {
             unsigned val = vm_pop(vm);
+            if (vm->error)
+                break;
             if (vm->fp == 0) {
                 // Top-level return
                 vm_push(vm, val);
@@ -2915,11 +3007,13 @@ static unsigned vm_dispatch(vm_state *vm)
             if (vm->sp < 2)
                 VM_ERROR_BREAK(vm, "load: corrupt driver state");
             unsigned forms = vm->stack[vm->sp - 2];
-            if (!IS_PAIR(forms)) {
-                unsigned val = vm_pop(vm);
-                vm_pop(vm);
+            if (forms && !IS_PAIR(forms))
+                VM_ERROR_BREAK(vm, "load: corrupt driver state");
+            if (!forms) {
+                unsigned val = vm->stack[vm->sp - 1];
+                vm->sp -= 2;
                 if (vm->fp == 0) {
-                    vm_push(vm, val);
+                    vm->stack[vm->sp++] = val;
                     vm->running = false;
                 } else {
                     pop_frame(vm); // back to load's caller
@@ -2938,13 +3032,13 @@ static unsigned vm_dispatch(vm_state *vm)
                                                      : "load: compilation failed");
             if (!vm_code_is_well_formed(unit))
                 VM_ERROR_BREAK(vm, "load: invalid bytecode");
+            // The unit's RETURN lands back on this instruction.
+            if (!push_frame(vm, vm->code, vm->ip - 1, vm->bp, vm->sp - 1,
+                            vm->env))
+                break;
             forms = vm->stack[vm->sp - 2];
             vm->stack[vm->sp - 2] = cdr(forms);
             vm->sp--; // previous value
-            // The unit's RETURN lands back on this instruction.
-            push_frame(vm, vm->code, vm->ip - 1, vm->bp, vm->sp, vm->env);
-            if (vm->error)
-                break;
             vm->code = unit;
             vm->ip = 0;
             vm->bp = vm->sp;
@@ -2957,18 +3051,21 @@ static unsigned vm_dispatch(vm_state *vm)
             // apply the consumer; its return (or the OP_RETURN following
             // this instruction, for synchronous appliers) pops the frame
             // saved before the producer ran.
-            unsigned result = vm_pop(vm);
-            unsigned consumer = vm_pop(vm);
+            unsigned consumer, result;
+            if (!vm_pop2(vm, &consumer, &result))
+                break;
             GC_GUARD;
             gc_protect(&result);
             gc_protect(&consumer);
             unsigned consumer_argc = 0;
             if (IS_MULTIVAL(result)) {
                 unsigned vals = car(result);
-                if (!vm_push_multiple_values(vm, vals, &consumer_argc))
+                if (!vm_push_multiple_values(vm, vals, &consumer_argc)) {
+                    vm->sp += 2; // Expansion failed before writing arguments.
                     break;
+                }
             } else {
-                vm_push(vm, result);
+                vm->stack[vm->sp++] = result;
                 consumer_argc = 1;
             }
             // The consumer's continuation is that of call-with-values itself,
@@ -2985,21 +3082,14 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
-        case OP_JUMPIF: {
-            unsigned target = vm->code->code[vm->ip++];
-            unsigned val = vm_pop(vm);
-            if (IS_TRUTHY(val)) { // Only #f is falsy
-                vm->ip = target;
-            }
-            break;
-        }
-
+        case OP_JUMPIF:
         case OP_JUMPIFNOT: {
             unsigned target = vm->code->code[vm->ip++];
             unsigned val = vm_pop(vm);
-            if (IS_FALSE(val)) { // Only #f is falsy
+            if (vm->error)
+                break;
+            if (IS_FALSE(val) == (op == OP_JUMPIFNOT))
                 vm->ip = target;
-            }
             break;
         }
 
@@ -3024,34 +3114,28 @@ static unsigned vm_dispatch(vm_state *vm)
             if (vm_apply_special_primitive(vm, prim_id, argc, argv, tail))
                 break;
 
-            // Regular primitive - pass stack values directly as argv
-            // Note: We keep argv on the stack during the call for GC protection,
-            // then pop and push result in one operation (replacing args with result)
-            unsigned result = apply_primitive_argv(prim_id, argc, argv);
-            vm->sp -= argc; // Pop args after primitive returns
-            if (result == TOK_ERROR) {
-                vm_signal_error(vm, ctx.last_error[0] ? ctx.last_error
-                                                      : "primitive error");
-                break;
-            }
-            vm_push(vm, result);
+            vm_apply_regular_primitive(vm, prim_id, argc, argv);
             break;
         }
 
         case OP_PUSHCONT: {
+            if (!vm_reserve_stack(vm, 1))
+                break;
             unsigned cont = capture_continuation(vm);
-            vm_push(vm, cont);
+            vm->stack[vm->sp++] = cont;
             break;
         }
 
         case OP_CALLCC: {
             // Stack: [proc]
             unsigned proc = vm_pop(vm);
+            if (vm->error)
+                break;
             gc_protect(
                 &proc); // Protect across capture_continuation which allocs
             unsigned cont = capture_continuation(vm);
             gc_unprotect(1);
-            vm_push(vm, cont);
+            vm->stack[vm->sp++] = cont;
             vm_apply(vm, proc, 1, false);
             break;
         }
@@ -3106,6 +3190,8 @@ static unsigned vm_dispatch(vm_state *vm)
         case OP_DEFSYNTAX: {
             int64_t sym_id = vm->code->code[vm->ip++];
             unsigned transformer_form = vm_pop(vm);
+            if (vm->error)
+                break;
 
             // A procedural transformer was made when its define-syntax was
             // compiled; only its environment is the run-time one.
@@ -3155,46 +3241,50 @@ static unsigned vm_dispatch(vm_state *vm)
         case OP_CAR: {
             unsigned pair = vm_pop(vm);
             VM_CHECK_PAIR(vm, pair, "car: not a pair");
-            vm_push(vm, car(pair));
+            vm->stack[vm->sp++] = car(pair);
             break;
         }
 
         case OP_CDR: {
             unsigned pair = vm_pop(vm);
             VM_CHECK_PAIR(vm, pair, "cdr: not a pair");
-            vm_push(vm, cdr(pair));
+            vm->stack[vm->sp++] = cdr(pair);
             break;
         }
 
         case OP_CONS: {
-            unsigned cdr_val = vm_pop(vm);
-            unsigned car_val = vm_pop(vm);
-            GC_GUARD;
-            protect_and_box2(&car_val, &cdr_val);
-            unsigned result = alloc_cons(car_val, cdr_val);
-            vm_push(vm, result);
+            if (!vm_box_stack_args(vm, 2))
+                break;
+            unsigned base = vm->sp - 2;
+            unsigned result = alloc_cons(vm->stack[base], vm->stack[base + 1]);
+            vm->stack[base] = result;
+            vm->sp = base + 1;
             break;
         }
 
         case OP_NULLP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, IS_NIL(val) ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] = IS_NIL(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_PAIRP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, IS_PAIR(val)
-                            ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] = IS_PAIR(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_ADD1: {
             unsigned n = vm_pop(vm);
+            if (vm->error)
+                break;
             if (IS_FIXNUM(n)) {
                 int32_t val = FIXNUM_VALUE(n);
-                vm_push(vm, val < FIXNUM_MAX ? MAKE_FIXNUM(val + 1)
-                                             : store((int64_t)val + 1));
+                vm_push_integer_result_in_freed_slot(vm, (int64_t)val + 1);
                 break;
             }
             unsigned result = vm_add_one(n, 1);
@@ -3207,10 +3297,11 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_SUB1: {
             unsigned n = vm_pop(vm);
+            if (vm->error)
+                break;
             if (IS_FIXNUM(n)) {
                 int32_t val = FIXNUM_VALUE(n);
-                vm_push(vm, val > FIXNUM_MIN ? MAKE_FIXNUM(val - 1)
-                                             : store((int64_t)val - 1));
+                vm_push_integer_result_in_freed_slot(vm, (int64_t)val - 1);
                 break;
             }
             unsigned result = vm_add_one(n, -1);
@@ -3223,11 +3314,14 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_ZEROP: {
             unsigned n = vm_pop(vm);
+            if (vm->error)
+                break;
             if (IS_FIXNUM(n)) {
-                vm_push(vm, FIXNUM_VALUE(n) == 0 ? ctx.atom_true : ctx.atom_false);
+                vm->stack[vm->sp++] =
+                    n == MAKE_FIXNUM(0) ? ctx.atom_true : ctx.atom_false;
                 break;
             }
-            unsigned result = vm_numeq_zero(n);
+            unsigned result = vm_numeq_zero(&n);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PEQUAL, n, MAKE_FIXNUM(0)));
             vm_push(vm, result);
@@ -3235,14 +3329,17 @@ static unsigned vm_dispatch(vm_state *vm)
         }
 
         case OP_NOT: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, IS_FALSE(val) ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] = IS_FALSE(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_EQ: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             // eq? must compare CELL_ID for atoms/numbers, cell index for others
             bool eq = false;
             if (a == b) {
@@ -3269,19 +3366,26 @@ static unsigned vm_dispatch(vm_state *vm)
                     break;
                 }
             }
-            vm_push(vm, eq ? ctx.atom_true : ctx.atom_false);
+            vm->stack[vm->sp++] = eq ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         // Specialized arithmetic opcodes (use direct binary operations)
         case OP_ADD: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int64_t sum = (int64_t)FIXNUM_VALUE(a) + (int64_t)FIXNUM_VALUE(b);
-                vm_push(vm, vm_store_integer_result(sum));
+                vm_push_integer_result_in_freed_slot(vm, sum);
                 // Quicken: next time, skip type checks
                 vm->code->code[vm->ip - 1] = OP_ADD_INT;
+                break;
+            }
+            int64_t left, right, sum;
+            if (exact_int64_value(a, &left) && exact_int64_value(b, &right) &&
+                !__builtin_add_overflow(left, right, &sum)) {
+                vm_push_integer_result_in_freed_slot(vm, sum);
                 break;
             }
             protect_and_box2(&a, &b);
@@ -3289,17 +3393,24 @@ static unsigned vm_dispatch(vm_state *vm)
             gc_unprotect(2);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PPLUS, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_SUB: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int64_t diff = (int64_t)FIXNUM_VALUE(a) - (int64_t)FIXNUM_VALUE(b);
-                vm_push(vm, vm_store_integer_result(diff));
+                vm_push_integer_result_in_freed_slot(vm, diff);
                 vm->code->code[vm->ip - 1] = OP_SUB_INT;
+                break;
+            }
+            int64_t left, right, diff;
+            if (exact_int64_value(a, &left) && exact_int64_value(b, &right) &&
+                !__builtin_sub_overflow(left, right, &diff)) {
+                vm_push_integer_result_in_freed_slot(vm, diff);
                 break;
             }
             protect_and_box2(&a, &b);
@@ -3307,17 +3418,24 @@ static unsigned vm_dispatch(vm_state *vm)
             gc_unprotect(2);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PMINUS, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_MUL: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int64_t prod = (int64_t)FIXNUM_VALUE(a) * (int64_t)FIXNUM_VALUE(b);
-                vm_push(vm, vm_store_integer_result(prod));
+                vm_push_integer_result_in_freed_slot(vm, prod);
                 vm->code->code[vm->ip - 1] = OP_MUL_INT;
+                break;
+            }
+            int64_t left, right, product;
+            if (exact_int64_value(a, &left) && exact_int64_value(b, &right) &&
+                !__builtin_mul_overflow(left, right, &product)) {
+                vm_push_integer_result_in_freed_slot(vm, product);
                 break;
             }
             protect_and_box2(&a, &b);
@@ -3325,41 +3443,56 @@ static unsigned vm_dispatch(vm_state *vm)
             gc_unprotect(2);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PTIMES, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_DIV: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int32_t va = FIXNUM_VALUE(a), vb = FIXNUM_VALUE(b);
                 if (vb == 0)
                     VM_ERROR_BREAK(vm, "/: division by zero");
                 if (va % vb == 0) {
                     int64_t q = (int64_t)va / (int64_t)vb;
-                    vm_push(vm, vm_store_integer_result(q));
+                    vm_push_integer_result_in_freed_slot(vm, q);
+                } else {
+                    unsigned result = normalize_rational(va, vb);
+                    vm->stack[vm->sp++] = result;
+                }
+                break;
+            }
+            int64_t left, right;
+            if (exact_int64_value(a, &left) &&
+                exact_int64_value(b, &right) && right != 0 &&
+                !(left == INT64_MIN && right == -1)) {
+                if (left % right == 0) {
+                    vm_push_integer_result_in_freed_slot(vm, left / right);
                     break;
                 }
-                // Result is rational — box and use full path
-                a = store((int64_t)va);
-                gc_protect(&a);
-                b = store((int64_t)vb);
-                gc_protect(&b);
-            } else {
-                protect_and_box2(&a, &b);
+                // Sign normalization can overflow only for a negative divisor
+                // when either operand is INT64_MIN.
+                if (right > 0 || (left != INT64_MIN && right != INT64_MIN)) {
+                    unsigned result = normalize_rational(left, right);
+                    vm->stack[vm->sp++] = result;
+                    break;
+                }
             }
+            protect_and_box2(&a, &b);
             unsigned result = binary_div(a, b);
             gc_unprotect(2);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PDIV, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_MOD: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int32_t va = FIXNUM_VALUE(a), vb = FIXNUM_VALUE(b);
                 if (vb == 0)
@@ -3367,7 +3500,17 @@ static unsigned vm_dispatch(vm_state *vm)
                 int32_t r = va % vb;
                 if ((r > 0 && vb < 0) || (r < 0 && vb > 0))
                     r += vb;
-                vm_push(vm, MAKE_FIXNUM(r));
+                vm->stack[vm->sp++] = MAKE_FIXNUM(r);
+                break;
+            }
+            int64_t left, right;
+            if (exact_int64_value(a, &left) &&
+                exact_int64_value(b, &right) && right != 0) {
+                int64_t remainder = right == -1 ? 0 : left % right;
+                if ((remainder > 0 && right < 0) ||
+                    (remainder < 0 && right > 0))
+                    remainder += right;
+                vm_push_integer_result_in_freed_slot(vm, remainder);
                 break;
             }
             protect_and_box2(&a, &b);
@@ -3375,92 +3518,87 @@ static unsigned vm_dispatch(vm_state *vm)
             gc_unprotect(2);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PMOD, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         // Specialized comparison opcodes (use direct binary operations)
         case OP_LT: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                vm_push(vm, FIXNUM_VALUE(a) < FIXNUM_VALUE(b) ? ctx.atom_true
-                                                              : ctx.atom_false);
+                vm->stack[vm->sp++] =
+                    vm_fixnum_order_key(a) < vm_fixnum_order_key(b) ? ctx.atom_true : ctx.atom_false;
                 break;
             }
-            protect_and_box2(&a, &b);
-            unsigned result = binary_lt(a, b);
-            gc_unprotect(2);
+            unsigned result = vm_compare_numbers(&a, &b, CMP_LT);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PLT, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_GT: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                vm_push(vm, FIXNUM_VALUE(a) > FIXNUM_VALUE(b) ? ctx.atom_true
-                                                              : ctx.atom_false);
+                vm->stack[vm->sp++] =
+                    vm_fixnum_order_key(a) > vm_fixnum_order_key(b) ? ctx.atom_true : ctx.atom_false;
                 break;
             }
-            protect_and_box2(&a, &b);
-            unsigned result = binary_gt(a, b);
-            gc_unprotect(2);
+            unsigned result = vm_compare_numbers(&a, &b, CMP_GT);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PGT, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_LE: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                vm_push(vm, FIXNUM_VALUE(a) <= FIXNUM_VALUE(b) ? ctx.atom_true
-                                                               : ctx.atom_false);
+                vm->stack[vm->sp++] =
+                    vm_fixnum_order_key(a) <= vm_fixnum_order_key(b) ? ctx.atom_true : ctx.atom_false;
                 break;
             }
-            protect_and_box2(&a, &b);
-            unsigned result = binary_le(a, b);
-            gc_unprotect(2);
+            unsigned result = vm_compare_numbers(&a, &b, CMP_LE);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PLEQ, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_GE: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                vm_push(vm, FIXNUM_VALUE(a) >= FIXNUM_VALUE(b) ? ctx.atom_true
-                                                               : ctx.atom_false);
+                vm->stack[vm->sp++] =
+                    vm_fixnum_order_key(a) >= vm_fixnum_order_key(b) ? ctx.atom_true : ctx.atom_false;
                 break;
             }
-            protect_and_box2(&a, &b);
-            unsigned result = binary_ge(a, b);
-            gc_unprotect(2);
+            unsigned result = vm_compare_numbers(&a, &b, CMP_GE);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PGEQ, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         case OP_NUMEQ: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                vm_push(vm, a == b ? ctx.atom_true : ctx.atom_false);
+                vm->stack[vm->sp++] = a == b ? ctx.atom_true : ctx.atom_false;
                 break;
             }
-            protect_and_box2(&a, &b);
-            unsigned result = binary_numeq(a, b);
-            gc_unprotect(2);
+            unsigned result = vm_compare_numbers(&a, &b, CMP_EQ);
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, vm_primitive_error(PEQUAL, a, b));
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
@@ -3470,7 +3608,7 @@ static unsigned vm_dispatch(vm_state *vm)
             VM_CHECK_PAIR(vm, pair, "cadr: not a pair");
             unsigned inner = cdr(pair);
             VM_CHECK_PAIR(vm, inner, "cadr: not a pair");
-            vm_push(vm, car(inner));
+            vm->stack[vm->sp++] = car(inner);
             break;
         }
 
@@ -3479,31 +3617,26 @@ static unsigned vm_dispatch(vm_state *vm)
             VM_CHECK_PAIR(vm, pair, "cddr: not a pair");
             unsigned inner = cdr(pair);
             VM_CHECK_PAIR(vm, inner, "cddr: not a pair");
-            vm_push(vm, cdr(inner));
+            vm->stack[vm->sp++] = cdr(inner);
             break;
         }
 
-        case OP_SETCAR: {
-            unsigned val = vm_pop(vm);
-            unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "set-car!: not a pair");
-            gc_protect(&pair);
-            val = ensure_boxed(val);
-            gc_unprotect(1);
-            cell_set_car(pair, val);
-            vm_push(vm, val);
-            break;
-        }
-
+        case OP_SETCAR:
         case OP_SETCDR: {
-            unsigned val = vm_pop(vm);
-            unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "set-cdr!: not a pair");
+            unsigned pair, val;
+            if (!vm_pop2(vm, &pair, &val))
+                break;
+            bool set_car = op == OP_SETCAR;
+            VM_CHECK_PAIR(vm, pair, set_car ? "set-car!: not a pair"
+                                            : "set-cdr!: not a pair");
             gc_protect(&pair);
             val = ensure_boxed(val);
             gc_unprotect(1);
-            cell_set_cdr(pair, val);
-            vm_push(vm, val);
+            if (set_car)
+                cell_set_car(pair, val);
+            else
+                cell_set_cdr(pair, val);
+            vm->stack[vm->sp++] = val;
             break;
         }
 
@@ -3520,21 +3653,14 @@ static unsigned vm_dispatch(vm_state *vm)
         }
 
         // Fused compare-and-jump opcodes
-        case OP_JUMPIFNULL: {
-            unsigned target = vm->code->code[vm->ip++];
-            unsigned val = vm_pop(vm);
-            if (val == 0) {
-                vm->ip = target;
-            }
-            break;
-        }
-
+        case OP_JUMPIFNULL:
         case OP_JUMPIFNOTNULL: {
             unsigned target = vm->code->code[vm->ip++];
             unsigned val = vm_pop(vm);
-            if (val != 0) {
+            if (vm->error)
+                break;
+            if (IS_NIL(val) == (op == OP_JUMPIFNULL))
                 vm->ip = target;
-            }
             break;
         }
 
@@ -3542,11 +3668,13 @@ static unsigned vm_dispatch(vm_state *vm)
         case OP_JUMPIFNOTZERO: {
             unsigned target = vm->code->code[vm->ip++];
             unsigned n = vm_pop(vm);
+            if (vm->error)
+                break;
             bool is_zero;
             if (IS_FIXNUM(n)) {
-                is_zero = FIXNUM_VALUE(n) == 0;
+                is_zero = n == MAKE_FIXNUM(0);
             } else {
-                unsigned result = vm_numeq_zero(n);
+                unsigned result = vm_numeq_zero(&n);
                 if (result == TOK_ERROR)
                     VM_ERROR_BREAK(vm, vm_primitive_error(PEQUAL, n, MAKE_FIXNUM(0)));
                 is_zero = result == ctx.atom_true;
@@ -3562,7 +3690,7 @@ static unsigned vm_dispatch(vm_state *vm)
             VM_CHECK_PAIR(vm, pair, "caar: not a pair");
             unsigned inner = car(pair);
             VM_CHECK_PAIR(vm, inner, "caar: not a pair");
-            vm_push(vm, car(inner));
+            vm->stack[vm->sp++] = car(inner);
             break;
         }
 
@@ -3571,58 +3699,72 @@ static unsigned vm_dispatch(vm_state *vm)
             VM_CHECK_PAIR(vm, pair, "cdar: not a pair");
             unsigned inner = car(pair);
             VM_CHECK_PAIR(vm, inner, "cdar: not a pair");
-            vm_push(vm, cdr(inner));
+            vm->stack[vm->sp++] = cdr(inner);
             break;
         }
 
         // Type predicates
         case OP_SYMBOLP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, IS_SYMBOL(val) ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] = IS_SYMBOL(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_NUMBERP: {
-            unsigned val = vm_pop(vm);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
             if (IS_FIXNUM(val)) {
-                vm_push(vm, ctx.atom_true);
+                vm->stack[vm->sp - 1] = ctx.atom_true;
                 break;
             }
             bool is_num = (val != 0) && is_numeric(val);
-            vm_push(vm, is_num ? ctx.atom_true : ctx.atom_false);
+            vm->stack[vm->sp - 1] = is_num ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_STRINGP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, IS_STRING(val) ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] = IS_STRING(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_VECTORP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, IS_VECTOR(val) ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] = IS_VECTOR(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_BOOLEANP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, (val == ctx.atom_true || val == ctx.atom_false)
-                            ? ctx.atom_true
-                            : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] =
+                (val == ctx.atom_true || val == ctx.atom_false) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_LISTP: {
-            unsigned val = vm_pop(vm);
-            vm_push(vm, proper_list_silent(val) ? ctx.atom_true : ctx.atom_false);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
+            vm->stack[vm->sp - 1] =
+                proper_list_silent(val) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_INTEGERP: {
-            unsigned val = vm_pop(vm);
+            unsigned val = vm_peek(vm, 0);
+            if (vm->error)
+                break;
             if (IS_FIXNUM(val)) {
-                vm_push(vm, ctx.atom_true);
+                vm->stack[vm->sp - 1] = ctx.atom_true;
                 break;
             }
             bool is_int = false;
@@ -3634,20 +3776,30 @@ static unsigned vm_dispatch(vm_state *vm)
                     is_int = isfinite(d) && floor(d) == d;
                 }
             }
-            vm_push(vm, is_int ? ctx.atom_true : ctx.atom_false);
+            vm->stack[vm->sp - 1] = is_int ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
-        // List operations. These do no more than the primitives, so they
-        // call them: the two engines then cannot disagree on what is
-        // accepted or on what an error says.
+        // Keep the arguments rooted on the stack during primitive calls.
         case OP_LENGTH:
         case OP_APPEND:
         case OP_REVERSE: {
+            if (op == OP_LENGTH) {
+                unsigned value = vm_peek(vm, 0);
+                if (vm->error)
+                    break;
+                if (IS_PAIR(value) || IS_NIL(value)) {
+                    unsigned length;
+                    vm->sp--;
+                    if (!list_length_checked(value, &length, "length"))
+                        VM_ERROR_BREAK(vm, ctx.last_error);
+                    vm_push_integer_result_in_freed_slot(vm, length);
+                    break;
+                }
+            }
             unsigned argc = op == OP_APPEND ? 2 : 1;
             if (!vm_box_stack_args(vm, argc))
                 break;
-            // The arguments stay on the stack, rooted, during the call.
             unsigned result = apply_primitive_argv(
                 op == OP_LENGTH ? PLENGTH : op == OP_APPEND ? PAPPEND : PREVERSE,
                 argc, &vm->stack[vm->sp - argc]);
@@ -3655,14 +3807,15 @@ static unsigned vm_dispatch(vm_state *vm)
             if (result == TOK_ERROR)
                 VM_ERROR_BREAK(vm, ctx.last_error[0] ? ctx.last_error
                                                      : "invalid list");
-            vm_push(vm, result);
+            vm->stack[vm->sp++] = result;
             break;
         }
 
         // Vector operations
         case OP_VECTORREF: {
-            unsigned idx = vm_pop(vm);
-            unsigned vec = vm_pop(vm);
+            unsigned vec, idx;
+            if (!vm_pop2(vm, &vec, &idx))
+                break;
             vector_data *vd;
             unsigned i;
             if (!vm_expect_vector_index(
@@ -3670,14 +3823,17 @@ static unsigned vm_dispatch(vm_state *vm)
                     "vector-ref: expected exact integer",
                     "vector-ref: index out of bounds", &vd, &i))
                 goto vm_dispatch_error;
-            vm_push(vm, vd->data[i]);
+            vm->stack[vm->sp++] = vd->data[i];
             break;
         }
 
         case OP_VECTORSET: {
-            unsigned val = vm_pop(vm);
-            unsigned idx = vm_pop(vm);
-            unsigned vec = vm_pop(vm);
+            if (vm->sp < 3)
+                VM_ERROR_BREAK(vm, "stack underflow");
+            vm->sp -= 3;
+            unsigned vec = vm->stack[vm->sp];
+            unsigned idx = vm->stack[vm->sp + 1];
+            unsigned val = vm->stack[vm->sp + 2];
             unsigned i;
             if (!vm_expect_vector_index(
                     vm, vec, idx, "vector-set!: not a vector",
@@ -3688,68 +3844,76 @@ static unsigned vm_dispatch(vm_state *vm)
             val = ensure_boxed(val);
             gc_unprotect(1);
             vector_set_elem(vec, (unsigned)i, val);
-            vm_push(vm, val);
+            vm->stack[vm->sp++] = val;
             break;
         }
 
         // Record operations, as prim_record.c's %record-of? and %record-ref
         case OP_RECORDOF: {
-            unsigned rtd = vm_pop(vm);
-            unsigned obj = vm_pop(vm);
-            vm_push(vm, record_of_type(obj, rtd) ? ctx.atom_true
-                                                 : ctx.atom_false);
+            unsigned obj, rtd;
+            if (!vm_pop2(vm, &obj, &rtd))
+                break;
+            vm->stack[vm->sp++] =
+                record_of_type(obj, rtd) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
         case OP_RECORDREF: {
-            unsigned who = vm_pop(vm);
-            unsigned idx = vm_pop(vm);
-            unsigned rtd = vm_pop(vm);
-            unsigned rec = vm_pop(vm);
+            if (vm->sp < 4)
+                VM_ERROR_BREAK(vm, "stack underflow");
+            vm->sp -= 4;
+            unsigned rec = vm->stack[vm->sp];
+            unsigned rtd = vm->stack[vm->sp + 1];
+            unsigned idx = vm->stack[vm->sp + 2];
+            unsigned who = vm->stack[vm->sp + 3];
             unsigned *slot = record_field_slot(rec, rtd, idx, who);
             if (!slot) {
                 vm_signal_error(vm, ctx.last_error);
                 break;
             }
-            vm_push(vm, *slot);
+            vm->stack[vm->sp++] = *slot;
             break;
         }
 
         case OP_VECTORLEN: {
+            if (vm->sp < 1)
+                VM_ERROR_BREAK(vm, "stack underflow");
             unsigned vec = vm_pop(vm);
             vector_data *vd =
                 vm_expect_vector_data(vm, vec, "vector-length: not a vector");
             if (!vd)
                 goto vm_dispatch_error;
-            vm_push(vm, store(vd->len));
+            vm_push_integer_result_in_freed_slot(vm, vd->len);
             break;
         }
 
         // Numeric operations
         case OP_ABS: {
             unsigned n = vm_pop(vm);
+            if (vm->error)
+                break;
             if (IS_FIXNUM(n)) {
                 int32_t val = FIXNUM_VALUE(n);
-                if (val >= 0) {
-                    vm_push(vm, n);
-                } else if (val != FIXNUM_MIN) {
-                    vm_push(vm, MAKE_FIXNUM(-val));
-                } else {
-                    vm_push(vm, store(-(int64_t)val));
-                }
+                if (val >= 0)
+                    vm->stack[vm->sp++] = n;
+                else
+                    vm_push_integer_result_in_freed_slot(vm, -(int64_t)val);
                 break;
             }
             if (IS_NUM(n)) {
                 int64_t val = CELL_ID(n);
-                if (val == INT64_MIN) {
+                if (val >= 0) {
+                    vm->stack[vm->sp++] = n;
+                } else if (val == INT64_MIN) {
                     bignum *bn = bn_from_int(val);
                     if (!bn) {
                         VM_ERROR_BREAK(vm, "abs: out of memory");
                     }
                     bn_neg_ip(bn);
-                    vm_push(vm, store_integer(bn));
+                    unsigned result = store_integer(bn);
+                    vm->stack[vm->sp++] = result;
                 } else {
-                    vm_push(vm, store(val < 0 ? -val : val));
+                    vm_push_integer_result_in_freed_slot(vm, -val);
                 }
             } else if (IS_BIGNUM(n)) {
                 bignum *bn = get_bignum(n);
@@ -3762,12 +3926,13 @@ static unsigned vm_dispatch(vm_state *vm)
                     if (result == TOK_ERROR) {
                         VM_ERROR_BREAK(vm, "abs: out of memory");
                     }
-                    vm_push(vm, result);
+                    vm->stack[vm->sp++] = result;
                 } else {
-                    vm_push(vm, n);
+                    vm->stack[vm->sp++] = n;
                 }
             } else if (IS_INEXACT(n)) {
-                vm_push(vm, store_inexact(fabs(to_double(n))));
+                unsigned result = store_inexact(fabs(to_double(n)));
+                vm->stack[vm->sp++] = result;
             } else if (IS_RATIONAL(n)) {
                 if (is_negative_number(car(n))) {
                     GC_GUARD;
@@ -3783,9 +3948,9 @@ static unsigned vm_dispatch(vm_state *vm)
                     CELL_TYPE(result) = BT_RATIONAL;
                     CELL_CAR(result) = abs_num;
                     CELL_CDR(result) = denom;
-                    vm_push(vm, result);
+                    vm->stack[vm->sp++] = result;
                 } else {
-                    vm_push(vm, n);
+                    vm->stack[vm->sp++] = n;
                 }
             } else {
                 unsigned argv[1] = {n};
@@ -3800,38 +3965,41 @@ static unsigned vm_dispatch(vm_state *vm)
 
         // Quickened (type-specialized) arithmetic — assume fixnum operands
         case OP_ADD_INT: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
                 int64_t sum = (int64_t)FIXNUM_VALUE(a) + (int64_t)FIXNUM_VALUE(b);
-                vm_push(vm, vm_store_integer_result(sum));
+                vm_push_integer_result_in_freed_slot(vm, sum);
             } else {
                 // Deopt: rewrite back to generic and re-execute
-                vm_deopt_binary_op(vm, OP_ADD, a, b);
+                vm_deopt_binary_op(vm, OP_ADD, 1);
                 continue;
             }
             break;
         }
         case OP_SUB_INT: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
                 int64_t diff = (int64_t)FIXNUM_VALUE(a) - (int64_t)FIXNUM_VALUE(b);
-                vm_push(vm, vm_store_integer_result(diff));
+                vm_push_integer_result_in_freed_slot(vm, diff);
             } else {
-                vm_deopt_binary_op(vm, OP_SUB, a, b);
+                vm_deopt_binary_op(vm, OP_SUB, 1);
                 continue;
             }
             break;
         }
         case OP_MUL_INT: {
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
                 int64_t prod = (int64_t)FIXNUM_VALUE(a) * (int64_t)FIXNUM_VALUE(b);
-                vm_push(vm, vm_store_integer_result(prod));
+                vm_push_integer_result_in_freed_slot(vm, prod);
             } else {
-                vm_deopt_binary_op(vm, OP_MUL, a, b);
+                vm_deopt_binary_op(vm, OP_MUL, 1);
                 continue;
             }
             break;
@@ -3840,31 +4008,29 @@ static unsigned vm_dispatch(vm_state *vm)
         // Quickened compare+branch — assume fixnum operands
         case OP_LT_INT_JUMPIFNOT: {
             unsigned target = vm->code->code[vm->ip++];
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
-                if (!(FIXNUM_VALUE(a) < FIXNUM_VALUE(b)))
+                if (vm_fixnum_order_key(a) >= vm_fixnum_order_key(b))
                     vm->ip = target;
             } else {
                 // Deopt: rewrite and re-execute
-                vm->code->code[vm->ip - 2] = OP_LT_JUMPIFNOT;
-                vm_push(vm, a); vm_push(vm, b);
-                vm->ip -= 2;
+                vm_deopt_binary_op(vm, OP_LT_JUMPIFNOT, 2);
                 continue;
             }
             break;
         }
         case OP_NUMEQ_INT_JUMPIFNOT: {
             unsigned target = vm->code->code[vm->ip++];
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
                 if (a != b)
                     vm->ip = target;
             } else {
-                vm->code->code[vm->ip - 2] = OP_NUMEQ_JUMPIFNOT;
-                vm_push(vm, a); vm_push(vm, b);
-                vm->ip -= 2;
+                vm_deopt_binary_op(vm, OP_NUMEQ_JUMPIFNOT, 2);
                 continue;
             }
             break;
@@ -3873,16 +4039,15 @@ static unsigned vm_dispatch(vm_state *vm)
         // Fused compare-and-branch
         case OP_NUMEQ_JUMPIFNOT: {
             unsigned target = vm->code->code[vm->ip++];
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             bool eq;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 eq = (a == b);
                 vm->code->code[vm->ip - 2] = OP_NUMEQ_INT_JUMPIFNOT;
             } else {
-                protect_and_box2(&a, &b);
-                unsigned result = binary_numeq(a, b);
-                gc_unprotect(2);
+                unsigned result = vm_compare_numbers(&a, &b, CMP_EQ);
                 if (result == TOK_ERROR)
                     VM_ERROR_BREAK(vm, vm_primitive_error(PEQUAL, a, b));
                 eq = (result == ctx.atom_true);
@@ -3897,14 +4062,15 @@ static unsigned vm_dispatch(vm_state *vm)
         case OP_GT_JUMPIFNOT:
         case OP_LE_JUMPIFNOT:
         case OP_GE_JUMPIFNOT: {
-            unsigned fused_op = vm->code->code[vm->ip - 1]; // already consumed
             unsigned target = vm->code->code[vm->ip++];
-            unsigned b = vm_pop(vm);
-            unsigned a = vm_pop(vm);
+            unsigned a, b;
+            if (!vm_pop2(vm, &a, &b))
+                break;
             bool cond;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                int32_t va = FIXNUM_VALUE(a), vb = FIXNUM_VALUE(b);
-                switch (fused_op) {
+                unsigned va = vm_fixnum_order_key(a);
+                unsigned vb = vm_fixnum_order_key(b);
+                switch (op) {
                 case OP_LT_JUMPIFNOT: cond = (va < vb);
                     vm->code->code[vm->ip - 2] = OP_LT_INT_JUMPIFNOT; break;
                 case OP_GT_JUMPIFNOT: cond = (va > vb); break;
@@ -3913,21 +4079,16 @@ static unsigned vm_dispatch(vm_state *vm)
                 default: cond = false; break;
                 }
             } else {
-                protect_and_box2(&a, &b);
-                unsigned result;
-                switch (fused_op) {
-                case OP_LT_JUMPIFNOT: result = binary_lt(a, b); break;
-                case OP_GT_JUMPIFNOT: result = binary_gt(a, b); break;
-                case OP_LE_JUMPIFNOT: result = binary_le(a, b); break;
-                case OP_GE_JUMPIFNOT: result = binary_ge(a, b); break;
-                default: result = ctx.atom_false; break;
-                }
-                gc_unprotect(2);
+                cmp_op order = op == OP_LT_JUMPIFNOT ? CMP_LT
+                               : op == OP_GT_JUMPIFNOT ? CMP_GT
+                               : op == OP_LE_JUMPIFNOT ? CMP_LE
+                                                       : CMP_GE;
+                unsigned result = vm_compare_numbers(&a, &b, order);
                 if (result == TOK_ERROR)
                     VM_ERROR_BREAK(vm, vm_primitive_error(
-                        fused_op == OP_LT_JUMPIFNOT   ? PLT
-                        : fused_op == OP_GT_JUMPIFNOT ? PGT
-                        : fused_op == OP_LE_JUMPIFNOT ? PLEQ
+                        op == OP_LT_JUMPIFNOT   ? PLT
+                        : op == OP_GT_JUMPIFNOT ? PGT
+                        : op == OP_LE_JUMPIFNOT ? PLEQ
                                                       : PGEQ,
                         a, b));
                 cond = (result == ctx.atom_true);
@@ -4002,8 +4163,10 @@ unsigned vm_run(vm_state *vm, code_object *code, unsigned env)
         vm->sp = 0;
     vm->fp = 0;
     vm->bp = 0;
+    vm->letrec_depth = 0;
     vm->running = true;
     vm->error = false;
+    vm->error_msg = NULL;
     return vm_dispatch(vm);
 }
 

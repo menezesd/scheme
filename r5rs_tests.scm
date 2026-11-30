@@ -235,6 +235,15 @@
 (test ">= non-strict" #t (>= 2 2 1))
 
 (test "zero?" #t (zero? 0))
+(test "zero? handles inexact zero, nonzero, NaN and infinity"
+      '(#t #t #f #f #f)
+      (list (zero? 0.0) (zero? -0.0) (zero? 0.25)
+            (zero? +nan.0) (zero? +inf.0)))
+(test "inexact zero comparisons in conditional branches"
+      '(yes no yes)
+      (list (if (= -0.0 0) 'yes 'no)
+            (if (= +nan.0 0) 'yes 'no)
+            (if (not (= +inf.0 0)) 'yes 'no)))
 (test "positive?" #t (positive? 1))
 (test "negative?" #t (negative? -1))
 (test "odd?" #t (odd? 3))

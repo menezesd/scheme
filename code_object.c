@@ -373,7 +373,7 @@ unsigned code_add_const(code_object *code, unsigned val)
 {
     if (!code)
         lisp_panic("code_add_const: null code object");
-    code->verified = false;
+    // Constant slots do not change instruction boundaries or jump targets.
     unsigned *slot = NULL;
     if (code_prepare_const_index(code)) {
         slot = code_const_slot(code, val);
@@ -407,7 +407,6 @@ unsigned code_add_child(code_object *code, code_object *child)
 {
     if (!code)
         lisp_panic("code_add_child: null code object");
-    code->verified = false;
     if (code->children_len >= code->children_cap) {
         unsigned new_cap =
             checked_grow_capacity(code->children_cap, sizeof(code_object *),
@@ -431,11 +430,26 @@ unsigned code_current_pos(code_object *code)
 
 void code_patch(code_object *code, unsigned pos, unsigned val)
 {
-    if (code)
-        code->verified = false;
     if (!code || pos >= code->code_len)
         lisp_panic("code_patch: position out of bounds");
+    if (code->code[pos] == val)
+        return;
+    code->verified = false;
     code->code[pos] = val;
+}
+
+// Count entries at or before ip, including every entry at a shared offset.
+static unsigned code_line_entry_count_at(const code_source *src, unsigned ip)
+{
+    unsigned lo = 0, hi = src ? src->line_table_len / 2 : 0;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (src->line_table[2 * mid] <= ip)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 void code_truncate(code_object *code, unsigned code_len, unsigned children_len)
@@ -443,8 +457,14 @@ void code_truncate(code_object *code, unsigned code_len, unsigned children_len)
     if (!code || code_len > code->code_len ||
         children_len > code->children_len)
         lisp_panic("code_truncate: length out of bounds");
-    code->verified = false;
+    if (code_len != code->code_len)
+        code->verified = false;
     code->code_len = code_len;
+    // Keep the line at the truncation point for replacement instructions.
+    code_source *src = code->source;
+    if (src && src->line_table_len >= 2 &&
+        src->line_table[src->line_table_len - 2] > code_len)
+        src->line_table_len = 2 * code_line_entry_count_at(src, code_len);
     // Dropped children are unreferenced from here on; the top-level code
     // sweep reclaims them like any other unreachable code object.
     code->children_len = children_len;
@@ -464,19 +484,21 @@ void code_note_line(code_object *code, unsigned line)
     code_source *src = code_source_of(code);
     if (!src)
         return; // debugging information only
-    // Drop entries for code a recompile threw away, then skip a repeat.
-    while (src->line_table_len >= 2 &&
-           src->line_table[src->line_table_len - 2] > code->code_len)
-        src->line_table_len -= 2;
-    if (src->line_table_len >= 2 &&
-        src->line_table[src->line_table_len - 1] == line)
-        return;
-    if (src->line_table_len >= 2 &&
-        src->line_table[src->line_table_len - 2] == code->code_len) {
-        src->line_table[src->line_table_len - 1] = line;
-        return;
+    if (src->line_table_len >= 2) {
+        unsigned last = src->line_table_len - 2;
+        if (src->line_table[last + 1] == line)
+            return;
+        if (src->line_table[last] == code->code_len) {
+            if (last >= 2 && src->line_table[last - 1] == line)
+                src->line_table_len -= 2;
+            else
+                src->line_table[last + 1] = line;
+            return;
+        }
     }
-    if (src->line_table_len + 2 > src->line_table_cap) {
+    if (src->line_table_cap - src->line_table_len < 2) {
+        if (src->line_table_cap > UINT_MAX / 2)
+            return; // Source lines are best-effort debugging information.
         unsigned cap = src->line_table_cap ? src->line_table_cap * 2 : 16;
         unsigned *table =
             checked_realloc_array(src->line_table, cap, sizeof(unsigned));
@@ -493,14 +515,9 @@ unsigned code_line_at(const code_object *code, unsigned ip)
 {
     if (!code)
         return 0;
-    unsigned line = code->source_line;
     const code_source *src = code->source;
-    for (unsigned i = 0; src && i + 1 < src->line_table_len; i += 2) {
-        if (src->line_table[i] > ip)
-            break;
-        line = src->line_table[i + 1];
-    }
-    return line;
+    unsigned count = code_line_entry_count_at(src, ip);
+    return count ? src->line_table[2 * count - 1] : code->source_line;
 }
 
 // ============================================================================

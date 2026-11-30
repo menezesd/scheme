@@ -1002,52 +1002,37 @@ static inline unsigned binary_ge(unsigned a, unsigned b)
 // Comparison Helpers
 // ============================================================================
 
-// Compare two exact integers. Returns false if either operand cannot be
-// converted to a valid bignum.
+// Compare two exact integers. Returns false for invalid operands.
 static inline bool compare_exact_integers(unsigned a, unsigned b, int *cmp_out)
 {
-    if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-        int32_t va = FIXNUM_VALUE(a);
-        int32_t vb = FIXNUM_VALUE(b);
-        *cmp_out = (va < vb) ? -1 : (va > vb) ? 1 : 0;
+    int64_t left, right;
+    bool left_machine = exact_int64_value(a, &left);
+    bool right_machine = exact_int64_value(b, &right);
+    if (left_machine && right_machine) {
+        *cmp_out = left < right ? -1 : left > right ? 1 : 0;
         return true;
     }
-    if (IS_FIXNUM(a) && IS_NUM(b)) {
-        int64_t va = FIXNUM_VALUE(a);
-        int64_t vb = CELL_ID(b);
-        *cmp_out = (va < vb) ? -1 : (va > vb) ? 1 : 0;
+
+    if (!left_machine && !right_machine) {
+        const bignum *ba = get_bignum(a);
+        const bignum *bb = get_bignum(b);
+        if (!ba || !bb)
+            return false;
+        *cmp_out = bn_cmp(ba, bb);
         return true;
     }
-    if (IS_NUM(a) && IS_FIXNUM(b)) {
-        int64_t va = CELL_ID(a);
-        int64_t vb = FIXNUM_VALUE(b);
-        *cmp_out = (va < vb) ? -1 : (va > vb) ? 1 : 0;
-        return true;
-    }
-    if (!IS_CELL(a) || !IS_CELL(b))
+
+    const bignum *wide = get_bignum(left_machine ? b : a);
+    if (!wide)
         return false;
-
-    enum lisp_type ta = CELL_TYPE(a);
-    enum lisp_type tb = CELL_TYPE(b);
-
-    if (ta == BT_NUM && tb == BT_NUM) {
-        int64_t va = CELL_ID(a);
-        int64_t vb = CELL_ID(b);
-        *cmp_out = (va < vb) ? -1 : (va > vb) ? 1 : 0;
-        return true;
-    }
-
-    // At least one is bignum
-    bignum *ba = to_bignum(a);
-    bignum *bb = to_bignum(b);
-    if (!ba || !bb) {
-        bn_free(ba);
-        bn_free(bb);
-        return false;
-    }
-    *cmp_out = bn_cmp(ba, bb);
-    bn_free(ba);
-    bn_free(bb);
+    int64_t narrow = left_machine ? left : right;
+    int64_t wide_value;
+    int order;
+    if (bn_to_int64(wide, &wide_value) == 0)
+        order = wide_value < narrow ? -1 : wide_value > narrow ? 1 : 0;
+    else
+        order = bn_sign(wide);
+    *cmp_out = left_machine ? -order : order;
     return true;
 }
 

@@ -1548,6 +1548,68 @@ TEST(numeric_comparison_roots_middle_argument_across_gc)
     PASS();
 }
 
+TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix)
+{
+    GC_GUARD;
+    unsigned args[] = {MAKE_FIXNUM(-1), MAKE_FIXNUM(0), 0, 0, 0};
+    for (unsigned i = 0; i < sizeof(args) / sizeof(*args); i++)
+        gc_protect(&args[i]);
+    args[2] = store_inexact(0.5);
+    args[3] = normalize_rational(2, 3);
+    args[4] = normalize_rational(3, 4);
+    gc_unprotect(sizeof(args) / sizeof(*args));
+    ASSERT(ctx.card_table != NULL);
+    unsigned collections = ctx.minor_gc_count;
+    ctx.nursery_ptr =
+        (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+    ASSERT_EQ(numeric_compare(5, args, CMP_LT), ctx.atom_true);
+    ASSERT(ctx.minor_gc_count > collections);
+    ASSERT(IS_INEXACT(args[2]));
+    ASSERT(IS_RATIONAL(args[3]));
+    ASSERT(IS_RATIONAL(args[4]));
+    PASS();
+}
+
+TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap)
+{
+    GC_GUARD;
+    unsigned args[2] = {0, 0};
+    gc_protect(&args[0]);
+    gc_protect(&args[1]);
+    args[0] = normalize_rational(2, 3);
+    args[1] = normalize_rational(3, 4);
+    unsigned nursery = ctx.nursery_ptr;
+    ASSERT_EQ(numeric_compare(2, args, CMP_LT), ctx.atom_true);
+    ASSERT_EQ(numeric_compare(2, args, CMP_EQ), ctx.atom_false);
+    ASSERT_EQ(ctx.nursery_ptr, nursery);
+
+    args[0] = normalize_rational(INT64_MAX, 7);
+    args[1] = normalize_rational(INT64_MAX - 1, 9);
+    nursery = ctx.nursery_ptr;
+    ASSERT_EQ(numeric_compare(2, args, CMP_GT), ctx.atom_true);
+#if defined(__SIZEOF_INT128__)
+    ASSERT_EQ(ctx.nursery_ptr, nursery);
+#endif
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned fraction = code_add_const(code, normalize_rational(4, 3));
+    unsigned one = code_add_const(code, store(1));
+    const unsigned words[] = {
+        OP_CONST, one, OP_CONST, fraction, OP_LT, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+    unsigned env = empty_environment();
+    vm_state vm;
+    vm_init(&vm);
+    nursery = ctx.nursery_ptr;
+    ASSERT_EQ(vm_run(&vm, code, env), ctx.atom_true);
+    ASSERT_EQ(ctx.nursery_ptr, nursery);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(append_primitive_roots_arguments_across_gc)
 {
     unsigned first = alloc_cons(store(1), alloc_cons(store(2), 0));
@@ -2312,6 +2374,59 @@ TEST(code_register_is_idempotent)
     PASS();
 }
 
+TEST(adding_constants_keeps_the_instruction_boundary_cache)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned first = code_add_const(code, store(42));
+    code_emit(code, OP_CONST);
+    code_emit(code, first);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), store(42));
+    ASSERT(code->verified);
+    ASSERT(code->instruction_boundaries != NULL);
+    for (unsigned i = 0; i < 128; i++)
+        ASSERT_EQ(code_add_const(code, MAKE_FIXNUM(i)), i + 1);
+    ASSERT(code->verified);
+    ASSERT_EQ(code_add_const(code, store(42)), first);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), store(42));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(adding_child_code_keeps_the_parent_instruction_boundary_cache)
+{
+    code_object *parent = code_new();
+    code_object *child = code_new();
+    ASSERT(parent && child);
+    code_emit(parent, OP_CLOSURE);
+    code_emit(parent, 0);
+    code_emit(parent, OP_HALT);
+    code_emit(child, OP_HALT);
+
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, parent, env), TOK_ERROR);
+    ASSERT(parent->verified);
+
+    ASSERT_EQ(code_add_child(parent, child), 0);
+    ASSERT(parent->verified);
+    unsigned result = vm_run(&vm, parent, env);
+    ASSERT(is_bytecode_closure_object(result));
+    ASSERT(GET_CLOSURE_CODE(result) == child);
+    vm_free(&vm);
+    code_free(parent);
+    code_free(child);
+    PASS();
+}
+
 TEST(code_constant_index_tracks_moving_constants)
 {
     code_object *code = code_new();
@@ -2585,12 +2700,21 @@ TEST(peephole_optimize_ignores_truncated_instruction)
 {
     code_object *code = code_new();
     ASSERT(code != NULL);
+    unsigned constant = code_add_const(code, ctx.atom_true);
+    code_emit(code, OP_CONST);
+    code_emit(code, constant);
+    code_emit(code, OP_CONST);
+    code_emit(code, constant);
     code_emit(code, OP_JUMP);
 
     peephole_optimize(code);
 
-    ASSERT_EQ(code->code_len, 1);
-    ASSERT_EQ(code->code[0], OP_JUMP);
+    ASSERT_EQ(code->code_len, 5);
+    ASSERT_EQ(code->code[0], OP_CONST);
+    ASSERT_EQ(code->code[1], constant);
+    ASSERT_EQ(code->code[2], OP_CONST);
+    ASSERT_EQ(code->code[3], constant);
+    ASSERT_EQ(code->code[4], OP_JUMP);
 
     code_free(code);
     PASS();
@@ -2680,6 +2804,7 @@ TEST(peephole_optimize_preserves_primitive_guard_operands)
     code_emit(code, OP_CONST);
     code_emit(code, 0);
     code_emit(code, OP_POP);
+    code_note_line(code, 21);
     code_emit(code, OP_GUARD_PRIMITIVE);
     code_emit(code, 11);
     code_emit(code, OP_JUMP); // symbol and primitive IDs are not instructions
@@ -2688,6 +2813,7 @@ TEST(peephole_optimize_preserves_primitive_guard_operands)
     code_emit(code, 1);
     code_emit(code, 0xFFFFFFFF);
     code_emit(code, 0xFFFFFFFF);
+    code_note_line(code, 22);
     code_emit(code, OP_HALT);
     peephole_optimize(code);
     ASSERT_EQ(code->code_len, 9);
@@ -2699,6 +2825,9 @@ TEST(peephole_optimize_preserves_primitive_guard_operands)
     ASSERT_EQ(code->code[5], 1);
     ASSERT_EQ(code->code[6], 0xFFFFFFFF);
     ASSERT_EQ(code->code[7], 0xFFFFFFFF);
+    ASSERT_EQ(code->code[8], OP_HALT);
+    ASSERT_EQ(code_line_at(code, 0), 21);
+    ASSERT_EQ(code_line_at(code, 8), 22);
     code_free(code);
     PASS();
 }
@@ -2721,6 +2850,414 @@ TEST(peephole_optimize_does_not_thread_into_operand)
     ASSERT_EQ(code->code[3], OP_JUMP);
 
     code_free(code);
+    PASS();
+}
+
+TEST(peephole_threads_a_long_acyclic_jump_chain)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_JUMPIF);
+    code_emit(code, 3 + 2 * 31);
+    code_emit(code, OP_HALT);
+    unsigned previous = 2;
+    for (unsigned i = 0; i < 32; i++) {
+        unsigned here = code->code_len;
+        code_emit(code, OP_JUMP);
+        code_emit(code, previous);
+        previous = here;
+    }
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code[0], OP_JUMPIF);
+    ASSERT_EQ(code->code[1], 2);
+    ASSERT_EQ(code->code[2], OP_HALT);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_leaves_jump_cycles_intact)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    const unsigned targets[] = {4, 0, 2};
+    for (unsigned i = 0; i < sizeof(targets) / sizeof(*targets); i++) {
+        code_emit(code, OP_JUMP);
+        code_emit(code, targets[i]);
+    }
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 6);
+    for (unsigned i = 0; i < sizeof(targets) / sizeof(*targets); i++) {
+        ASSERT_EQ(code->code[2 * i], OP_JUMP);
+        ASSERT_EQ(code->code[2 * i + 1], targets[i]);
+    }
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_threads_jumps_without_shrinking_the_code)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 10);
+    code_emit(code, OP_JUMPIF);
+    code_emit(code, 4);
+    code_emit(code, OP_JUMP);
+    code_emit(code, 6);
+    code_emit(code, OP_JUMP);
+    code_emit(code, 0);
+    code_note_line(code, 20);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT(code->verified); // Valid instruction layout, missing stack operand.
+    unsigned char *boundaries = code->instruction_boundaries;
+    peephole_optimize(code);
+    ASSERT(code->verified);
+    ASSERT(code->instruction_boundaries == boundaries);
+    vm_free(&vm);
+    ASSERT_EQ(code->code_len, 7);
+    ASSERT_EQ(code->code[0], OP_JUMPIF);
+    ASSERT_EQ(code->code[1], 0);
+    ASSERT_EQ(code->code[3], 6);
+    ASSERT_EQ(code->code[6], OP_HALT);
+    ASSERT_EQ(code->source->line_table_len, 4);
+    ASSERT_EQ(code_line_at(code, 5), 10);
+    ASSERT_EQ(code_line_at(code, 6), 20);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_relocates_two_branches_to_the_same_instruction)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned value = code_add_const(code, ctx.atom_true);
+    const unsigned words[] = {
+        OP_CONST, value, OP_JUMPIF, 11,
+        OP_CONST, value, OP_JUMPIFNOT, 11,
+        OP_RESERVE_LOCALS, 0, OP_HALT,
+        OP_CONST, value, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 12);
+    ASSERT_EQ(code->code[3], 9);
+    ASSERT_EQ(code->code[7], 9);
+    ASSERT_EQ(code->code[9], OP_CONST);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), ctx.atom_true);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_relocates_a_branch_to_the_end_of_compacted_code)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned condition = code_add_const(code, ctx.atom_true);
+    const unsigned words[] = {
+        OP_CONST, condition, OP_JUMPIF, 11,
+        OP_CONST, condition, OP_JUMPIFNOT, 11,
+        OP_RESERVE_LOCALS, 0, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 9);
+    ASSERT_EQ(code->code[3], code->code_len);
+    ASSERT_EQ(code->code[7], code->code_len);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT(code->verified);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: instruction pointer out of bounds");
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_relocates_an_unthreaded_jump_after_dead_code_removal)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned prefix = code_add_const(code, ctx.atom_false);
+    unsigned live = code_add_const(code, ctx.atom_true);
+    const unsigned words[] = {
+        OP_CONST, prefix, OP_JUMP, 5, OP_HALT, OP_CONST, live, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 7);
+    ASSERT_EQ(code->code[0], OP_CONST);
+    ASSERT_EQ(code->code[1], prefix);
+    ASSERT_EQ(code->code[2], OP_JUMP);
+    ASSERT_EQ(code->code[3], 4);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), ctx.atom_true);
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], ctx.atom_false);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_threads_live_jumps_across_removed_blocks)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned dead = code_add_const(code, store(42));
+    unsigned live = code_add_const(code, store(84));
+    code_emit(code, OP_JUMP);
+    code_emit(code, 4);
+    code_emit(code, OP_CONST);
+    code_emit(code, dead);
+    code_emit(code, OP_JUMP);
+    code_emit(code, 8);
+    code_emit(code, OP_CONST);
+    code_emit(code, dead);
+    code_emit(code, OP_CONST);
+    code_emit(code, live);
+    code_emit(code, OP_HALT);
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 7);
+    ASSERT_EQ(code->code[0], OP_JUMP);
+    ASSERT_EQ(code->code[1], 4);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    vm_free(&vm);
+    code_free(code);
+    ASSERT_EQ(result, store(84));
+    PASS();
+}
+
+TEST(peephole_removes_unreachable_code_after_a_local_return)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(42)));
+    code_note_line(code, 10);
+    code_emit(code, OP_RETURN_LOCALS);
+    code_emit(code, 0);
+    code_note_line(code, 20);
+    code_emit(code, OP_PRIM);
+    code_emit(code, PPLUS);
+    code_emit(code, 0);
+    code_emit(code, OP_HALT);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 4);
+    ASSERT_EQ(code->code[2], OP_RETURN_LOCALS);
+    ASSERT_EQ(code->source->line_table_len, 2);
+    ASSERT_EQ(code_line_at(code, 2), 10);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT(deep_equal(vm_run(&vm, code, empty_environment()), MAKE_FIXNUM(42)));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_drops_source_lines_for_removed_trailing_instructions)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 10);
+    code_emit(code, OP_HALT);
+    code_note_line(code, 20);
+    code_emit(code, OP_POP);
+    code_note_line(code, 30);
+    code_emit(code, OP_HALT);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 1);
+    ASSERT_EQ(code->source->line_table_len, 2);
+    ASSERT_EQ(code_line_at(code, 0), 10);
+    ASSERT_EQ(code_line_at(code, 1), 10);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_relocates_a_branch_past_removed_dead_code)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 30);
+    code_emit(code, OP_CONST);
+    unsigned condition = code_add_const(code, ctx.atom_true);
+    code_emit(code, condition);
+    code_emit(code, OP_JUMPIF);
+    code_emit(code, 7);
+    code_emit(code, OP_HALT);
+    code_note_line(code, 20);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(42)));
+    code_note_line(code, 30);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(84)));
+    code_emit(code, OP_HALT);
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 8);
+    ASSERT_EQ(code->code[3], 5);
+    ASSERT_EQ(code->source->line_table_len, 2);
+    ASSERT_EQ(code_line_at(code, 0), 30);
+    ASSERT_EQ(code_line_at(code, 5), 30);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(deep_equal(result, MAKE_FIXNUM(84)));
+    code->constants[condition] = ctx.atom_false;
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), 0);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_fused_comparison_keeps_the_comparison_source_line)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 12);
+    code_emit(code, OP_LT);
+    code_note_line(code, 13);
+    code_emit(code, OP_JUMPIFNOT);
+    code_emit(code, 3);
+    code_note_line(code, 14);
+    code_emit(code, OP_HALT);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 3);
+    ASSERT_EQ(code->code[0], OP_LT_JUMPIFNOT);
+    ASSERT_EQ(code->code[1], 2);
+    ASSERT_EQ(code_line_at(code, 0), 12);
+    ASSERT_EQ(code_line_at(code, 2), 14);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_uses_relocated_jump_targets_after_cse)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned n = code_add_const(code, store(42));
+    const unsigned words[] = {
+        OP_CONST, n, OP_CONST, n, OP_ADD,
+        OP_JUMP, 8, OP_HALT, OP_JUMP, 11, OP_HALT,
+        OP_CONST, n, OP_ADD, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code[2], OP_DUP);
+    ASSERT_EQ(code->code[code->code[5]], OP_CONST);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT(deep_equal(vm_run(&vm, code, empty_environment()), MAKE_FIXNUM(126)));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_still_fuses_duplicate_constants_without_branches)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned sentinel = code_add_const(code, ctx.atom_true);
+    code_emit(code, OP_CONST);
+    code_emit(code, sentinel);
+    unsigned idx = code_add_const(code, store(42));
+    code_emit(code, OP_CONST);
+    code_emit(code, idx);
+    code_emit(code, OP_CONST);
+    code_emit(code, idx);
+    code_note_line(code, 42);
+    code_emit(code, OP_ADD);
+    code_emit(code, OP_HALT);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT(deep_equal(vm_run(&vm, code, empty_environment()), MAKE_FIXNUM(84)));
+    ASSERT(code->verified);
+    peephole_optimize(code);
+    ASSERT(!code->verified);
+    ASSERT_EQ(code->code_len, 7);
+    ASSERT_EQ(code->code[0], OP_CONST);
+    ASSERT_EQ(code->code[1], sentinel);
+    ASSERT_EQ(code->code[4], OP_DUP);
+    ASSERT_EQ(code_line_at(code, 5), 42);
+
+    vm.sp = 0;
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], ctx.atom_true);
+    vm_free(&vm);
+    code_free(code);
+    ASSERT_EQ(result, store(84));
+    PASS();
+}
+
+TEST(peephole_preserves_an_out_of_range_branch_for_vm_validation)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_JUMP);
+    code_emit(code, UINT_MAX);
+    code_emit(code, OP_HALT);
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 3);
+    ASSERT_EQ(code->code[1], UINT_MAX);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    vm_free(&vm);
+    code_free(code);
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: invalid bytecode");
+    PASS();
+}
+
+TEST(peephole_fuses_local_assignment_when_the_result_is_discarded)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(10)));
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(42)));
+    code_emit(code, OP_LOCAL_SET);
+    code_emit(code, 0);
+    code_emit(code, OP_POP);
+    code_emit(code, OP_LOCAL_GET0);
+    code_emit(code, OP_HALT);
+
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 8);
+    ASSERT_EQ(code->code[4], OP_LOCAL_SET_VOID);
+    ASSERT_EQ(code->code[5], 0);
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    vm_free(&vm);
+    code_free(code);
+    ASSERT_EQ(result, store(42));
     PASS();
 }
 
@@ -2821,6 +3358,55 @@ TEST(vm_run_rejects_unknown_opcode)
     PASS();
 }
 
+TEST(vm_verification_accepts_a_backward_branch_to_an_opcode_boundary)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, ctx.atom_false));
+    code_emit(code, OP_JUMPIF);
+    code_emit(code, 0);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), 0);
+    ASSERT(code->verified);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_verification_checks_a_late_branch_after_a_straight_line_prefix)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned value = code_add_const(code, store(42));
+    for (unsigned i = 0; i < 32; i++) {
+        code_emit(code, OP_CONST);
+        code_emit(code, value);
+        code_emit(code, OP_POP);
+    }
+    code_emit(code, OP_JUMP);
+    unsigned target_slot = code->code_len;
+    code_emit(code, 1); // an operand near the beginning of the prefix
+    code_emit(code, OP_HALT);
+
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, env), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: invalid bytecode");
+    code_patch(code, target_slot, target_slot + 1);
+    ASSERT_EQ(vm_run(&vm, code, env), 0);
+    ASSERT(code->verified);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(vm_run_rejects_jump_into_operand)
 {
     code_object *code = code_new();
@@ -2860,6 +3446,1032 @@ TEST(vm_run_rejects_invalid_closure_child_index)
     PASS();
 }
 
+TEST(vm_calls_report_a_missing_callee_as_stack_underflow)
+{
+    const unsigned opcodes[] = {OP_CALL, OP_TAILCALL};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, opcodes[i]);
+        code_emit(code, 0);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+    }
+    PASS();
+}
+
+TEST(vm_calls_preserve_the_callee_when_arguments_are_missing)
+{
+    const unsigned opcodes[] = {OP_CALL, OP_TAILCALL, OP_TAILCALL_TRMC, OP_RECURSE};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_false));
+        code_emit(code, opcodes[i]);
+        if (opcodes[i] == OP_RECURSE)
+            code_emit(code, 0); // target
+        code_emit(code, UINT_MAX);
+        if (opcodes[i] == OP_RECURSE)
+            code_emit(code, 0); // environment depth
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        unsigned stack_size = vm.sp;
+        unsigned callee = stack_size ? vm.stack[0] : 0;
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+        ASSERT_EQ(stack_size, 1);
+        ASSERT_EQ(callee, ctx.atom_false);
+    }
+    PASS();
+}
+
+TEST(vm_return_underflow_leaves_the_operand_stack_empty)
+{
+    const unsigned opcodes[] = {OP_RETURN, OP_RETURN_LOCALS};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, opcodes[i]);
+        if (opcodes[i] == OP_RETURN_LOCALS)
+            code_emit(code, 0);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        unsigned stack_size = vm.sp;
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+        ASSERT_EQ(stack_size, 0);
+    }
+    PASS();
+}
+
+TEST(vm_stack_operations_preserve_operands_on_underflow)
+{
+    const unsigned opcodes[] = {OP_DUP, OP_SWAP, OP_CONS, OP_SETCAR, OP_SETCDR,
+                                OP_VECTORLEN, OP_VECTORREF, OP_VECTORSET,
+                                OP_RECORDOF, OP_RECORDREF, OP_ADD, OP_SUB,
+                                OP_MUL, OP_DIV, OP_MOD, OP_ADD_INT,
+                                OP_SUB_INT, OP_MUL_INT, OP_EQ, OP_LT, OP_GT,
+                                OP_LE, OP_GE, OP_NUMEQ, OP_LT_INT_JUMPIFNOT,
+                                OP_NUMEQ_INT_JUMPIFNOT, OP_NUMEQ_JUMPIFNOT,
+                                OP_LT_JUMPIFNOT, OP_GT_JUMPIFNOT,
+                                OP_LE_JUMPIFNOT, OP_GE_JUMPIFNOT, OP_CWV_FINISH};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        unsigned expected_size =
+            opcodes[i] == OP_DUP || opcodes[i] == OP_VECTORLEN ? 0 : 1;
+        if (expected_size) {
+            code_emit(code, OP_CONST);
+            code_emit(code, code_add_const(code, store(42)));
+        }
+        code_emit(code, opcodes[i]);
+        if (instruction_size(opcodes[i]) == 2)
+            code_emit(code, code->code_len + 1); // branch target is HALT
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        unsigned stack_size = vm.sp;
+        unsigned first = stack_size ? vm.stack[0] : 0;
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+        ASSERT_EQ(stack_size, expected_size);
+        if (expected_size)
+            ASSERT_EQ(first, MAKE_FIXNUM(42));
+    }
+    PASS();
+}
+
+TEST(vm_pair_mutators_reuse_the_operand_slots)
+{
+    const unsigned opcodes[] = {OP_SETCAR, OP_SETCDR};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        unsigned initial = code_add_const(code, ctx.atom_false);
+        unsigned value = code_add_const(code, store(42));
+        const unsigned words[] = {
+            OP_CONST, initial, OP_CONST, initial, OP_CONS, OP_DUP,
+            OP_CONST, value, opcodes[i], OP_HALT,
+        };
+        for (unsigned j = 0; j < sizeof(words) / sizeof(*words); j++)
+            code_emit(code, words[j]);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        ASSERT(IS_NUM(result));
+        ASSERT_EQ(CELL_ID(result), 42);
+        ASSERT_EQ(vm.sp, 2);
+        ASSERT_EQ(vm.stack[1], result);
+        unsigned pair = vm.stack[0];
+        ASSERT(IS_PAIR(pair));
+        ASSERT_EQ(car(pair), opcodes[i] == OP_SETCAR ? result : ctx.atom_false);
+        ASSERT_EQ(cdr(pair), opcodes[i] == OP_SETCDR ? result : ctx.atom_false);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_pair_accessors_reuse_the_operand_slot)
+{
+    GC_GUARD;
+    unsigned left = alloc_cons(ctx.atom_true, ctx.atom_false);
+    gc_protect(&left);
+    unsigned right = alloc_cons(ctx.atom_false, ctx.atom_true);
+    gc_protect(&right);
+    unsigned pair = alloc_cons(left, right);
+    gc_protect(&pair);
+    const struct {
+        unsigned op;
+        unsigned *expected;
+    } cases[] = {
+        {OP_CAR, &left}, {OP_CDR, &right},
+        {OP_CAAR, &ctx.atom_true}, {OP_CDAR, &ctx.atom_false},
+        {OP_CADR, &ctx.atom_false}, {OP_CDDR, &ctx.atom_true},
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_false));
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, pair));
+        code_emit(code, cases[i].op);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        ASSERT_EQ(result, *cases[i].expected);
+        ASSERT_EQ(vm.sp, 2);
+        ASSERT_EQ(vm.stack[0], ctx.atom_false);
+        ASSERT_EQ(vm.stack[1], result);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_pair_accessors_keep_the_stack_underflow_diagnostic)
+{
+    const unsigned opcodes[] = {OP_CAR, OP_CDR, OP_CAAR, OP_CADR, OP_CDAR,
+                                OP_CDDR};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, opcodes[i]);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+    }
+    PASS();
+}
+
+TEST(vm_conditional_branches_test_the_expected_values)
+{
+    GC_GUARD;
+    struct {
+        unsigned branch_if, branch_unless, value;
+        bool test_result;
+    } cases[] = {
+        {OP_JUMPIF, OP_JUMPIFNOT, ctx.atom_false, false},
+        {OP_JUMPIF, OP_JUMPIFNOT, ctx.atom_true, true},
+        {OP_JUMPIF, OP_JUMPIFNOT, 0, true},
+        {OP_JUMPIF, OP_JUMPIFNOT, MAKE_FIXNUM(0), true},
+        {OP_JUMPIFNULL, OP_JUMPIFNOTNULL, 0, true},
+        {OP_JUMPIFNULL, OP_JUMPIFNOTNULL, MAKE_FIXNUM(0), false},
+        {OP_JUMPIFZERO, OP_JUMPIFNOTZERO, MAKE_FIXNUM(0), true},
+        {OP_JUMPIFZERO, OP_JUMPIFNOTZERO, MAKE_FIXNUM(FIXNUM_MIN), false},
+        {OP_JUMPIFZERO, OP_JUMPIFNOTZERO, MAKE_FIXNUM(FIXNUM_MAX), false},
+        {OP_JUMPIFZERO, OP_JUMPIFNOTZERO, store(INT64_MIN), false},
+    };
+    gc_protect(&cases[sizeof(cases) / sizeof(*cases) - 1].value);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        unsigned opcodes[] = {cases[i].branch_if, cases[i].branch_unless};
+        for (unsigned j = 0; j < sizeof(opcodes) / sizeof(*opcodes); j++) {
+            code_object *code = code_new();
+            ASSERT(code != NULL);
+            unsigned input = code_add_const(code, cases[i].value);
+            unsigned yes = code_add_const(code, ctx.atom_true);
+            unsigned no = code_add_const(code, ctx.atom_false);
+            const unsigned words[] = {
+                OP_CONST, input, opcodes[j], 7,
+                OP_CONST, no, OP_HALT, OP_CONST, yes, OP_HALT,
+            };
+            for (unsigned k = 0; k < sizeof(words) / sizeof(*words); k++)
+                code_emit(code, words[k]);
+
+            vm_state vm;
+            vm_init(&vm);
+            bool taken = j == 0 ? cases[i].test_result : !cases[i].test_result;
+            ASSERT_EQ(vm_run(&vm, code, empty_environment()),
+                      taken ? ctx.atom_true : ctx.atom_false);
+            ASSERT_EQ(vm.sp, 1);
+            vm_free(&vm);
+            code_free(code);
+        }
+    }
+    PASS();
+}
+
+TEST(vm_conditional_jumps_do_not_branch_on_underflow)
+{
+    const unsigned opcodes[] = {OP_JUMPIF, OP_JUMPIFNOT, OP_JUMPIFNULL,
+                                OP_JUMPIFNOTNULL, OP_JUMPIFZERO,
+                                OP_JUMPIFNOTZERO};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, opcodes[i]);
+        code_emit(code, 3);
+        code_emit(code, OP_HALT);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        unsigned ip = vm.ip;
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+        ASSERT_EQ(ip, 2);
+    }
+    PASS();
+}
+
+TEST(vm_unary_operations_do_not_produce_a_value_on_underflow)
+{
+    const unsigned opcodes[] = {
+        OP_NULLP, OP_PAIRP, OP_ADD1, OP_SUB1, OP_ZEROP, OP_NOT, OP_SYMBOLP,
+        OP_NUMBERP, OP_STRINGP, OP_VECTORP, OP_BOOLEANP, OP_LISTP,
+        OP_INTEGERP, OP_ABS, OP_CALLCC, OP_DEFSYNTAX,
+    };
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, opcodes[i]);
+        if (opcodes[i] == OP_DEFSYNTAX)
+            code_emit(code, (unsigned)intern("vm-underflow-transformer"));
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        unsigned stack_size = vm.sp;
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack underflow");
+        ASSERT_EQ(stack_size, 0);
+    }
+    PASS();
+}
+
+TEST(vm_type_predicates_replace_the_operand)
+{
+    GC_GUARD;
+    unsigned pair = alloc_cons(MAKE_FIXNUM(1), 0);
+    gc_protect(&pair);
+    unsigned str = make_string_copy("test");
+    gc_protect(&str);
+    unsigned vec = make_vector(0, 0);
+    gc_protect(&vec);
+    unsigned integer = store(7);
+    gc_protect(&integer);
+    unsigned fraction = store_inexact(1.5);
+    gc_protect(&fraction);
+
+    const struct {
+        unsigned op, operand;
+        bool expected;
+    } cases[] = {
+        {OP_NULLP, 0, true}, {OP_NULLP, pair, false},
+        {OP_PAIRP, pair, true}, {OP_PAIRP, 0, false},
+        {OP_NOT, ctx.atom_false, true}, {OP_NOT, 0, false},
+        {OP_SYMBOLP, ctx.atom_true, false},
+        {OP_NUMBERP, integer, true}, {OP_NUMBERP, fraction, true},
+        {OP_NUMBERP, 0, false},
+        {OP_STRINGP, str, true}, {OP_STRINGP, vec, false},
+        {OP_VECTORP, vec, true}, {OP_VECTORP, str, false},
+        {OP_BOOLEANP, ctx.atom_true, true}, {OP_BOOLEANP, 0, false},
+        {OP_LISTP, pair, true}, {OP_LISTP, integer, false},
+        {OP_INTEGERP, integer, true}, {OP_INTEGERP, fraction, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_false));
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, cases[i].operand));
+        code_emit(code, cases[i].op);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        ASSERT_EQ(result, cases[i].expected ? ctx.atom_true : ctx.atom_false);
+        ASSERT_EQ(vm.sp, 2);
+        ASSERT_EQ(vm.stack[0], ctx.atom_false);
+        ASSERT_EQ(vm.stack[1], result);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_run_clears_letrec_state_after_a_failed_run)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_LETREC_MARK);
+    code_emit(code, 1);
+    code_emit(code, OP_POP);
+    code_emit(code, OP_HALT);
+    code_object *next = code_new();
+    ASSERT(next != NULL);
+    code_emit(next, OP_LETREC_DONE);
+    code_emit(next, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, env), TOK_ERROR);
+    ASSERT_EQ(vm.letrec_depth, 1);
+    unsigned result = vm_run(&vm, next, env);
+    vm_free(&vm);
+    code_free(next);
+    code_free(code);
+
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: letrec initialization stack underflow");
+    PASS();
+}
+
+TEST(vm_load_does_not_enter_the_driver_on_stack_overflow)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    unsigned path = code_add_const(code, make_string_copy("/dev/null"));
+    const unsigned words[] = {
+        OP_RESERVE_LOCALS, VM_MAX_STACK_SIZE - 1,
+        OP_CONST, path, OP_PRIM, PLOAD, 1, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+    ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE - 1);
+    ASSERT_EQ(vm.fp, 0);
+    ASSERT(vm.code == code);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_load_driver_completion_preserves_the_stack_prefix)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, ctx.atom_true));
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, 0));
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(42)));
+    code_emit(code, OP_LOAD_STEP);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(deep_equal(result, MAKE_FIXNUM(42)));
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], ctx.atom_true);
+    ASSERT_EQ(vm.stack[1], MAKE_FIXNUM(42));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_load_driver_rejects_a_non_list_pending_form_value)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    code_emit(code, OP_LOAD_STEP);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    vm_push(&vm, ctx.atom_false);
+    vm_push(&vm, MAKE_FIXNUM(42));
+    unsigned result = vm_run(&vm, code, empty_environment());
+    unsigned size = vm.sp;
+    unsigned pending = size ? vm.stack[0] : 0;
+    unsigned last = size > 1 ? vm.stack[1] : 0;
+    vm_free(&vm);
+    code_free(code);
+
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: load: corrupt driver state");
+    ASSERT_EQ(size, 2);
+    ASSERT_EQ(pending, ctx.atom_false);
+    ASSERT_EQ(last, MAKE_FIXNUM(42));
+    PASS();
+}
+
+TEST(vm_arithmetic_reuses_the_freed_stack_slot)
+{
+    const struct {
+        unsigned op;
+        int64_t left, right, expected;
+    } cases[] = {
+        {OP_ADD1, FIXNUM_MAX, 0, (int64_t)FIXNUM_MAX + 1},
+        {OP_ADD1, -1, 0, 0},
+        {OP_SUB1, FIXNUM_MIN, 0, (int64_t)FIXNUM_MIN - 1},
+        {OP_SUB1, 1, 0, 0},
+        {OP_ABS, FIXNUM_MIN, 0, -(int64_t)FIXNUM_MIN},
+        {OP_ABS, FIXNUM_MIN + 1, 0, FIXNUM_MAX},
+        {OP_ABS, FIXNUM_MAX, 0, FIXNUM_MAX},
+        {OP_ABS, 0, 0, 0},
+        {OP_ABS, INT64_MAX, 0, INT64_MAX},
+        {OP_ABS, -INT64_MAX, 0, INT64_MAX},
+        {OP_ADD, FIXNUM_MAX, 1, (int64_t)FIXNUM_MAX + 1},
+        {OP_SUB, FIXNUM_MIN, 1, (int64_t)FIXNUM_MIN - 1},
+        {OP_MUL, FIXNUM_MAX, 2, (int64_t)FIXNUM_MAX * 2},
+        {OP_DIV, FIXNUM_MIN, -1, -(int64_t)FIXNUM_MIN},
+        {OP_MOD, 8, -3, -1},
+        {OP_MOD, -8, 3, 1},
+        {OP_ADD, INT64_MIN, 1, INT64_MIN + 1},
+        {OP_ADD, (int64_t)FIXNUM_MAX + 1, -1, FIXNUM_MAX},
+        {OP_ADD, 1, (int64_t)FIXNUM_MIN - 1, FIXNUM_MIN},
+        {OP_SUB, INT64_MAX, 1, INT64_MAX - 1},
+        {OP_SUB, (int64_t)FIXNUM_MAX + 1, 1, FIXNUM_MAX},
+        {OP_SUB, -2, (int64_t)FIXNUM_MIN - 1, FIXNUM_MAX},
+        {OP_MUL, INT64_MIN, 1, INT64_MIN},
+        {OP_MUL, (int64_t)FIXNUM_MAX + 1, -1, FIXNUM_MIN},
+        {OP_MUL, 0, INT64_MAX, 0},
+        {OP_DIV, INT64_MIN, 2, INT64_MIN / 2},
+        {OP_DIV, (int64_t)FIXNUM_MAX + 1, 2, ((int64_t)FIXNUM_MAX + 1) / 2},
+        {OP_DIV, 0, INT64_MIN, 0},
+        {OP_MOD, INT64_MAX, -3, -2},
+        {OP_MOD, INT64_MIN, -1, 0},
+        {OP_MOD, 1, INT64_MIN, INT64_MIN + 1},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_true));
+        code_emit(code, OP_CONST);
+        unsigned left = code_add_const(code, store(cases[i].left));
+        code_emit(code, left);
+        unsigned op = cases[i].op;
+        if (op != OP_ADD1 && op != OP_SUB1 && op != OP_ABS) {
+            code_emit(code, OP_CONST);
+            code_emit(code, code_add_const(code, store(cases[i].right)));
+        }
+        code_emit(code, op);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        for (unsigned run = 0; run < 2; run++) {
+            unsigned result = vm_run(&vm, code, empty_environment());
+            ASSERT(IS_NUM(result));
+            ASSERT_EQ(CELL_ID(result), cases[i].expected);
+            ASSERT_EQ(vm.sp, 2);
+            ASSERT_EQ(vm.stack[0], ctx.atom_true);
+            if (op == OP_ABS && cases[i].left == INT64_MAX)
+                ASSERT_EQ(result, code->constants[left]);
+            if ((op == OP_ADD || op == OP_SUB || op == OP_MUL ||
+                 op == OP_DIV || op == OP_MOD) &&
+                FITS_FIXNUM(cases[i].expected))
+                ASSERT_EQ(vm.stack[1], MAKE_FIXNUM(cases[i].expected));
+        }
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_abs_of_a_boxed_negative_integer_feeds_fixnum_arithmetic)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned one = code_add_const(code, store(1));
+    unsigned three = code_add_const(code, store(3));
+    const unsigned words[] = {
+        OP_CONST, one, OP_CONST, three, OP_PRIM, PMINUS, 2,
+        OP_ABS, OP_CONST, one, OP_ADD, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(deep_equal(result, MAKE_FIXNUM(3)));
+    ASSERT_EQ(code->code[10], OP_ADD_INT);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_abs_promotes_the_smallest_boxed_integer)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, ctx.atom_true));
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(INT64_MIN)));
+    code_emit(code, OP_ABS);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(IS_BIGNUM(result));
+    bignum *expected = bn_from_int(INT64_MIN);
+    ASSERT(expected != NULL);
+    bn_neg_ip(expected);
+    ASSERT_EQ(bn_cmp(get_bignum(result), expected), 0);
+    bn_free(expected);
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], ctx.atom_true);
+    ASSERT_EQ(vm.stack[1], result);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_fused_comparison_branches_preserve_operand_order)
+{
+    const struct {
+        unsigned op;
+        bool expected;
+    } cases[] = {
+        {OP_LT_JUMPIFNOT, true}, {OP_GT_JUMPIFNOT, false},
+        {OP_LE_JUMPIFNOT, true}, {OP_GE_JUMPIFNOT, false},
+        {OP_NUMEQ_JUMPIFNOT, false},
+    };
+    const int64_t left_values[] = {FIXNUM_MIN, 1, FIXNUM_MAX, INT64_MIN};
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        for (unsigned j = 0; j < sizeof(left_values) / sizeof(*left_values); j++) {
+            code_object *code = code_new();
+            ASSERT(code != NULL);
+            unsigned left = code_add_const(code, store(left_values[j]));
+            unsigned right = code_add_const(code, store(2));
+            unsigned yes = code_add_const(code, ctx.atom_true);
+            unsigned no = code_add_const(code, ctx.atom_false);
+            const unsigned words[] = {
+                OP_CONST, left, OP_CONST, right, cases[i].op, 9,
+                OP_CONST, yes, OP_HALT, OP_CONST, no, OP_HALT,
+            };
+            for (unsigned k = 0; k < sizeof(words) / sizeof(*words); k++)
+                code_emit(code, words[k]);
+
+            vm_state vm;
+            vm_init(&vm);
+            unsigned result = vm_run(&vm, code, empty_environment());
+            bool expected = cases[i].expected;
+            if (left_values[j] > 2 && cases[i].op != OP_NUMEQ_JUMPIFNOT)
+                expected = !expected;
+            ASSERT_EQ(result, expected ? ctx.atom_true : ctx.atom_false);
+            ASSERT_EQ(vm.sp, 1);
+            vm_free(&vm);
+            code_free(code);
+        }
+    }
+    PASS();
+}
+
+TEST(vm_comparisons_reuse_the_freed_stack_slot)
+{
+    const struct {
+        unsigned op;
+        int64_t left, right;
+        bool expected;
+    } cases[] = {
+        {OP_ZEROP, 0, 0, true}, {OP_ZEROP, -3, 0, false},
+        {OP_ZEROP, INT64_MIN, 0, false}, {OP_ZEROP, INT64_MAX, 0, false},
+        {OP_LT, -3, 2, true}, {OP_LT, 2, -3, false},
+        {OP_GT, 2, -3, true}, {OP_GT, -3, 2, false},
+        {OP_LE, -3, -3, true}, {OP_LE, 2, -3, false},
+        {OP_GE, -3, -3, true}, {OP_GE, -3, 2, false},
+        {OP_NUMEQ, -3, -3, true}, {OP_NUMEQ, -3, 2, false},
+        {OP_EQ, -3, -3, true}, {OP_EQ, -3, 2, false},
+        {OP_EQ, INT64_MAX, INT64_MAX, true}, {OP_EQ, INT64_MAX, -3, false},
+        {OP_LT, INT64_MIN, -3, true},
+        {OP_GT, -3, INT64_MAX, false},
+        {OP_LE, INT64_MAX, INT64_MAX, true},
+        {OP_GE, INT64_MIN, -3, false},
+        {OP_GE, -3, INT64_MIN, true},
+        {OP_LE, -3, INT64_MAX, true},
+        {OP_NUMEQ, INT64_MIN, INT64_MIN, true},
+        {OP_NUMEQ, INT64_MIN, 2, false},
+        {OP_NUMEQ, 2, INT64_MAX, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_true));
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, store(cases[i].left)));
+        if (cases[i].op != OP_ZEROP) {
+            code_emit(code, OP_CONST);
+            code_emit(code, code_add_const(code, store(cases[i].right)));
+        }
+        code_emit(code, cases[i].op);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        ASSERT_EQ(result, cases[i].expected ? ctx.atom_true : ctx.atom_false);
+        ASSERT_EQ(vm.sp, 2);
+        ASSERT_EQ(vm.stack[0], ctx.atom_true);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_result_only_operations_check_stack_space_before_allocating)
+{
+    const struct {
+        unsigned opcode, primitive;
+    } cases[] = {
+        {OP_PRIM, PVALUES}, {OP_PRIM, PVECTOR}, {OP_PRIM, PVECAPPEND},
+        {OP_PUSHCONT, 0},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code->use_locals = true;
+        code_emit(code, OP_RESERVE_LOCALS);
+        code_emit(code, VM_MAX_STACK_SIZE);
+        code_emit(code, cases[i].opcode);
+        if (cases[i].opcode == OP_PRIM) {
+            code_emit(code, cases[i].primitive);
+            code_emit(code, 0);
+        }
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned env = empty_environment();
+        unsigned nursery = ctx.nursery_ptr;
+        ASSERT_EQ(vm_run(&vm, code, env), TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+        ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE);
+        ASSERT_EQ(ctx.nursery_ptr, nursery);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_vector_construction_reuses_nonempty_argument_slots)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned one = code_add_const(code, store(1));
+    unsigned two = code_add_const(code, store(2));
+    const unsigned words[] = {
+        OP_PRIM, PVECTOR, 0,
+        OP_CONST, one, OP_PRIM, PVECTOR, 1,
+        OP_CONST, two, OP_PRIM, PVECTOR, 1,
+        OP_PRIM, PVECAPPEND, 2,
+        OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT(IS_VECTOR(vm.stack[0]));
+    ASSERT_EQ(vector_len(vm.stack[0]), 0);
+    ASSERT_EQ(vm.stack[1], result);
+    ASSERT(IS_VECTOR(result));
+    ASSERT_EQ(vector_len(result), 2);
+    ASSERT(deep_equal(vector_data_ptr(result)[0], MAKE_FIXNUM(1)));
+    ASSERT(deep_equal(vector_data_ptr(result)[1], MAKE_FIXNUM(2)));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_vector_length_feeds_fixnum_arithmetic)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned vec = code_add_const(code, make_vector(2, 0));
+    unsigned one = code_add_const(code, store(1));
+    const unsigned words[] = {
+        OP_CONST, vec, OP_VECTORLEN, OP_CONST, one, OP_ADD, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(IS_NUM(result));
+    ASSERT_EQ(CELL_ID(result), 3);
+    ASSERT_EQ(code->code[5], OP_ADD_INT);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_vector_access_reuses_the_operand_slots)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned sentinel = code_add_const(code, ctx.atom_true);
+    unsigned vec = code_add_const(code, make_vector(2, 0));
+    unsigned index = code_add_const(code, store(1));
+    unsigned value = code_add_const(code, store(42));
+    const unsigned words[] = {
+        OP_CONST, sentinel,
+        OP_CONST, vec, OP_CONST, index, OP_CONST, value, OP_VECTORSET,
+        OP_CONST, vec, OP_CONST, index, OP_VECTORREF,
+        OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(IS_NUM(result));
+    ASSERT_EQ(CELL_ID(result), 42);
+    ASSERT_EQ(vm.sp, 3);
+    ASSERT_EQ(vm.stack[0], ctx.atom_true);
+    ASSERT_EQ(vm.stack[1], result);
+    ASSERT_EQ(vm.stack[2], result);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_list_construction_reuses_nonempty_argument_slots)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned one = code_add_const(code, store(1));
+    unsigned two = code_add_const(code, store(2));
+    const unsigned words[] = {
+        OP_LISTN, 0,
+        OP_CONST, one, OP_CONST, two, OP_LIST2,
+        OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], 0);
+    ASSERT_EQ(vm.stack[1], result);
+    ASSERT(IS_PAIR(result));
+    ASSERT(IS_PAIR(cdr(result)));
+    ASSERT(deep_equal(car(result), MAKE_FIXNUM(1)));
+    ASSERT(deep_equal(cadr(result), MAKE_FIXNUM(2)));
+    ASSERT_EQ(cddr(result), 0);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_list_primitive_results_reuse_the_argument_slots)
+{
+    GC_GUARD;
+    unsigned items[] = {MAKE_FIXNUM(1), MAKE_FIXNUM(2)};
+    unsigned list = make_list_from_argv(2, items);
+    gc_protect(&list);
+    const unsigned opcodes[] = {OP_LENGTH, OP_REVERSE, OP_APPEND};
+
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_true));
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, list));
+        if (opcodes[i] == OP_APPEND) {
+            code_emit(code, OP_CONST);
+            code_emit(code, code_add_const(code, store(3)));
+        }
+        unsigned primitive = code->code_len;
+        code_emit(code, opcodes[i]);
+        if (opcodes[i] == OP_LENGTH) {
+            code_emit(code, OP_CONST);
+            code_emit(code, code_add_const(code, store(1)));
+            code_emit(code, OP_ADD);
+        }
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        ASSERT_EQ(vm.sp, 2);
+        ASSERT_EQ(vm.stack[0], ctx.atom_true);
+        ASSERT(deep_equal(vm.stack[1], result));
+        if (opcodes[i] == OP_LENGTH) {
+            ASSERT(deep_equal(result, MAKE_FIXNUM(3)));
+            ASSERT_EQ(code->code[primitive + 3], OP_ADD_INT);
+        } else {
+            ASSERT(IS_PAIR(result));
+            ASSERT(IS_PAIR(cdr(result)));
+            ASSERT(deep_equal(car(result),
+                              items[opcodes[i] == OP_REVERSE ? 1 : 0]));
+            ASSERT(deep_equal(cadr(result),
+                              items[opcodes[i] == OP_REVERSE ? 0 : 1]));
+            ASSERT(deep_equal(cddr(result),
+                              opcodes[i] == OP_APPEND ? MAKE_FIXNUM(3) : 0));
+        }
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_deoptimization_reuses_operands_in_the_original_order)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned left = code_add_const(code, store_inexact(9.5));
+    unsigned right = code_add_const(code, store(2));
+    code_emit(code, OP_CONST);
+    code_emit(code, left);
+    code_emit(code, OP_CONST);
+    code_emit(code, right);
+    code_emit(code, OP_SUB_INT);
+    code_emit(code, OP_CONST);
+    code_emit(code, right);
+    code_emit(code, OP_LT_INT_JUMPIFNOT);
+    code_emit(code, 10); // 7.5 < 2 is false, so skip POP.
+    code_emit(code, OP_POP);
+    code_emit(code, OP_CONST);
+    code_emit(code, right);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    vm_free(&vm);
+    ASSERT_EQ(code->code[4], OP_SUB);
+    ASSERT_EQ(code->code[7], OP_LT_JUMPIFNOT);
+    ASSERT_EQ(result, store(2));
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_callcc_captures_the_stack_without_its_procedure_operand)
+{
+    for (unsigned first_class = 0; first_class < 2; first_class++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, ctx.atom_true));
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, mk_primop(PVALUES)));
+        if (first_class) {
+            code_emit(code, OP_CONST);
+            code_emit(code, code_add_const(code, mk_primop(PCALLCC)));
+            code_emit(code, OP_CALL);
+            code_emit(code, 1);
+        } else {
+            code_emit(code, OP_CALLCC);
+        }
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        ASSERT(IS_CELL(result));
+        ASSERT_EQ(CELL_TYPE(result), BT_VMCONT);
+        vm_continuation *cont = CELL_PTR(result);
+        ASSERT_EQ(cont->sp, 1);
+        ASSERT_EQ(cont->stack[0], ctx.atom_true);
+        ASSERT_EQ(vm.sp, 2);
+        ASSERT_EQ(vm.stack[1], result);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_regular_primitive_calls_preserve_the_stack_prefix)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned plus = code_add_const(code, mk_primop(PPLUS));
+    unsigned two = code_add_const(code, store(2));
+    unsigned five = code_add_const(code, store(5));
+    const unsigned words[] = {
+        OP_PRIM, PPLUS, 0,
+        OP_CONST, two, OP_CONST, five, OP_PRIM, PPLUS, 2,
+        OP_CONST, two, OP_CONST, five, OP_CONST, plus, OP_CALL, 2,
+        OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT_EQ(vm.sp, 3);
+    ASSERT(deep_equal(vm.stack[0], MAKE_FIXNUM(0)));
+    ASSERT(deep_equal(vm.stack[1], MAKE_FIXNUM(7)));
+    ASSERT(deep_equal(result, MAKE_FIXNUM(7)));
+    ASSERT_EQ(vm.stack[2], result);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_apply_preserves_operands_if_argument_expansion_overflows)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    unsigned proc = code_add_const(code, mk_primop(PPLUS));
+    unsigned one = code_add_const(code, store(1));
+    unsigned items[] = {MAKE_FIXNUM(1), MAKE_FIXNUM(1), MAKE_FIXNUM(1)};
+    unsigned list = code_add_const(code, make_list_from_argv(3, items));
+    const unsigned words[] = {
+        OP_RESERVE_LOCALS, VM_MAX_STACK_SIZE - 3,
+        OP_CONST, proc, OP_CONST, one, OP_CONST, list,
+        OP_PRIM, PAPPLY, 3, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+    ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE);
+    ASSERT_EQ(vm.stack[vm.sp - 3], code->constants[proc]);
+    ASSERT(deep_equal(vm.stack[vm.sp - 2], MAKE_FIXNUM(1)));
+    ASSERT_EQ(list_length(vm.stack[vm.sp - 1]), 3);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(vm_run_rejects_primitive_stack_underflow)
 {
     code_object *code = code_new();
@@ -2875,6 +4487,42 @@ TEST(vm_run_rejects_primitive_stack_underflow)
     vm_free(&vm);
 
     ASSERT_EQ(result, TOK_ERROR);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_set_and_set_void_preserve_stack_effects)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned name = atom_from_string("vm-set-test");
+    gc_protect(&name);
+    ASSERT(defvar(name, ctx.atom_false, env) != TOK_ERROR);
+    unsigned sym = (unsigned)CELL_ID(name);
+
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned first = code_add_const(code, store(17));
+    unsigned second = code_add_const(code, store(42));
+    const unsigned words[] = {
+        OP_CONST, first, OP_SET, sym,
+        OP_CONST, second, OP_SET_VOID, sym,
+        OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, env);
+    ASSERT_EQ(vm.sp, 1);
+    ASSERT(deep_equal(result, MAKE_FIXNUM(17)));
+    ASSERT(deep_equal(lookup(sym, env), MAKE_FIXNUM(42)));
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: unbound variable in set!");
+    ASSERT_EQ(vm.sp, 0);
+    vm_free(&vm);
     code_free(code);
     PASS();
 }
@@ -2910,6 +4558,103 @@ TEST(vm_stack_underflow_does_not_mutate_environment)
     vm_free(&vm);
     ASSERT_EQ(lookup(CELL_ID(new_name), env), TOK_ERROR);
     code_free(define_code);
+    PASS();
+}
+
+TEST(vm_trmc_instructions_preserve_the_stack_when_the_operand_is_missing)
+{
+    const struct {
+        unsigned op, mode;
+    } cases[] = {
+        {OP_TRMC_PUSH, TRMC_MODE_FOLD},
+        {OP_TRMC_APPEND, TRMC_MODE_HOLE},
+        {OP_TRMC_SPLICE, TRMC_MODE_HOLE},
+        {OP_RETURN_LOCALS, TRMC_MODE_FOLD},
+        {OP_RETURN_LOCALS, TRMC_MODE_HOLE},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code->use_locals = true;
+        unsigned op = cases[i].op;
+        code->trmc_mode = cases[i].mode;
+        code->trmc_slot = 0;
+        code_emit(code, OP_TRMC_INIT);
+        code_emit(code, op);
+        if (op == OP_TRMC_PUSH)
+            code_emit(code, code_add_const(code, atom_from_string("+")));
+        if (op == OP_RETURN_LOCALS)
+            code_emit(code, 0);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: local slot out of bounds");
+        ASSERT_EQ(vm.sp, cases[i].mode == TRMC_MODE_FOLD ? 1 : 2);
+        for (unsigned j = 0; j < vm.sp; j++)
+            ASSERT_EQ(vm.stack[j], 0);
+        vm_free(&vm);
+        code_free(code);
+    }
+    PASS();
+}
+
+TEST(vm_trmc_replay_preserves_pending_work_on_stack_overflow)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned name = atom_from_string("vm-trmc-add");
+    gc_protect(&name);
+    unsigned plus = mk_primop(PPLUS);
+    ASSERT(defvar(name, plus, env) != TOK_ERROR);
+
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    code->trmc_mode = TRMC_MODE_FOLD;
+    unsigned op = code_add_const(code, name);
+    unsigned one = code_add_const(code, store(1));
+    unsigned two = code_add_const(code, store(2));
+    const unsigned words[] = {
+        OP_TRMC_INIT, OP_CONST, one, OP_TRMC_PUSH, op,
+        OP_RESERVE_LOCALS, VM_MAX_STACK_SIZE - 2,
+        OP_CONST, two, OP_RETURN_LOCALS, 0,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, env), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+    ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE);
+    ASSERT(IS_PAIR(vm.stack[0]));
+    ASSERT_EQ(vm.stack[vm.sp - 1], MAKE_FIXNUM(2));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_trmc_init_reserves_both_accumulator_slots_before_writing)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    code->trmc_mode = TRMC_MODE_HOLE;
+    code_emit(code, OP_RESERVE_LOCALS);
+    code_emit(code, VM_MAX_STACK_SIZE - 1);
+    code_emit(code, OP_TRMC_INIT);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+    ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE - 1);
+    vm_free(&vm);
+    code_free(code);
     PASS();
 }
 
@@ -2958,20 +4703,62 @@ TEST(vm_run_rejects_local_get_out_of_bounds)
     PASS();
 }
 
-TEST(vm_run_rejects_local_get_fast_out_of_bounds)
+TEST(vm_fixed_local_reads_select_the_expected_slot)
 {
-    code_object *code = code_new();
-    ASSERT(code != NULL);
-    code_emit(code, OP_LOCAL_GET3);
-    code_emit(code, OP_HALT);
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    const unsigned opcodes[] = {OP_LOCAL_GET0, OP_LOCAL_GET1,
+                                OP_LOCAL_GET2, OP_LOCAL_GET3};
+    for (unsigned slot = 0; slot < sizeof(opcodes) / sizeof(*opcodes); slot++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code->use_locals = true;
+        code_emit(code, opcodes[slot]);
+        code_emit(code, OP_HALT);
 
-    vm_state vm;
-    vm_init(&vm);
-    unsigned result = vm_run(&vm, code, empty_environment());
-    vm_free(&vm);
+        vm_state vm;
+        vm_init(&vm);
+        for (unsigned i = 0; i <= slot; i++)
+            vm_push(&vm, MAKE_FIXNUM(42 + i));
+        unsigned result = vm_run(&vm, code, env);
+        vm_free(&vm);
+        ASSERT_EQ(result, store(42 + slot));
 
-    ASSERT_EQ(result, TOK_ERROR);
-    code_free(code);
+        vm_init(&vm);
+        ASSERT_EQ(vm_run(&vm, code, env), TOK_ERROR);
+        vm_free(&vm);
+        code_free(code);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: local slot out of bounds");
+    }
+    PASS();
+}
+
+TEST(vm_local_set_rejects_the_operand_slot_as_a_destination)
+{
+    const unsigned opcodes[] = {OP_LOCAL_SET, OP_LOCAL_SET_VOID};
+    for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        code_emit(code, OP_CONST);
+        code_emit(code, code_add_const(code, store(42)));
+        code_emit(code, opcodes[i]);
+        code_emit(code, 0);
+        code_emit(code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        unsigned result = vm_run(&vm, code, empty_environment());
+        unsigned size = vm.sp;
+        unsigned operand = size ? vm.stack[0] : 0;
+        vm_free(&vm);
+        code_free(code);
+
+        ASSERT_EQ(result, TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error, "VM error: local slot out of bounds");
+        ASSERT_EQ(size, 1);
+        ASSERT_EQ(operand, MAKE_FIXNUM(42));
+    }
     PASS();
 }
 
@@ -3029,6 +4816,29 @@ static unsigned run_unary_opcode_on_const(unsigned opcode, unsigned value)
     vm_free(&vm);
     code_free(code);
     return result;
+}
+
+TEST(vm_zero_tests_a_rational_numerator_after_validating_the_denominator)
+{
+    GC_GUARD;
+    unsigned numerator = store(0);
+    gc_protect(&numerator);
+    unsigned denominator = store(3);
+    gc_protect(&denominator);
+    unsigned rational = alloc();
+    gc_protect(&rational);
+    CELL_TYPE(rational) = BT_RATIONAL;
+    CELL_CAR(rational) = numerator;
+    CELL_CDR(rational) = denominator;
+    ASSERT_EQ(run_unary_opcode_on_const(OP_ZEROP, rational), ctx.atom_true);
+
+    cell_set_car(rational, denominator);
+    ASSERT_EQ(run_unary_opcode_on_const(OP_ZEROP, rational), ctx.atom_false);
+
+    cell_set_cdr(rational, numerator);
+    ASSERT_EQ(run_unary_opcode_on_const(OP_ZEROP, rational), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: =: not a number");
+    PASS();
 }
 
 TEST(vm_unary_numeric_ops_reject_malformed_bignum)
@@ -3515,6 +5325,38 @@ static unsigned make_test_bytecode_closure(code_object *code, unsigned env)
     return closure;
 }
 
+TEST(vm_frame_overflow_does_not_enter_the_callee)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    unsigned closure = make_test_bytecode_closure(code, env);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, closure));
+    code_emit(code, OP_CALL);
+    code_emit(code, 0);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, env);
+    unsigned frame_count = vm.fp;
+    unsigned ip = vm.ip;
+    ASSERT_EQ(frame_count, VM_MAX_FRAMES_SIZE);
+    ASSERT_EQ(vm.frames[frame_count - 1].ip, 4);
+    ASSERT(vm.frames[frame_count - 1].code == code);
+    vm_free(&vm);
+    code_free(code);
+
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: call stack overflow");
+    ASSERT_EQ(ip, 4);
+    PASS();
+}
+
 TEST(vm_call_closure_loads_arguments_beyond_the_initial_stack)
 {
     const unsigned count = 3000;
@@ -3637,15 +5479,25 @@ TEST(vm_continuation_rejects_invalid_base_pointer)
     CELL_TYPE(cont_cell) = BT_VMCONT;
     CELL_PTR(cont_cell) = cont;
 
-    code_object *call_code = make_test_continuation_call_code(cont_cell);
+    code_object *call_code = code_new();
     ASSERT(call_code != NULL);
+    code_emit(call_code, OP_CONST);
+    code_emit(call_code, code_add_const(call_code, store(42)));
+    code_emit(call_code, OP_CONST);
+    code_emit(call_code, code_add_const(call_code, cont_cell));
+    code_emit(call_code, OP_CALL);
+    code_emit(call_code, 1);
+    code_emit(call_code, OP_HALT);
 
     vm_state vm;
     vm_init(&vm);
     unsigned result = vm_run(&vm, call_code, empty_environment());
-    vm_free(&vm);
-
     ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: restore_continuation: invalid base pointer");
+    ASSERT(vm.code == call_code);
+    ASSERT_EQ(vm.sp, 1);
+    ASSERT(deep_equal(vm.stack[0], MAKE_FIXNUM(42)));
+    vm_free(&vm);
     CELL_TYPE(cont_cell) = BT_FREE;
     CELL_PTR(cont_cell) = NULL;
     vm_continuation_unregister(cont);
@@ -3779,9 +5631,38 @@ TEST(vm_continuation_rejects_truncated_letrec_values)
     PASS();
 }
 
+TEST(vm_call_with_values_preserves_operands_on_expansion_overflow)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    unsigned consumer = code_add_const(code, mk_primop(PPLUS));
+    unsigned items[] = {MAKE_FIXNUM(1), MAKE_FIXNUM(2), MAKE_FIXNUM(3)};
+    unsigned values = code_add_const(code, values_from_argv(3, items));
+    const unsigned words[] = {
+        OP_RESERVE_LOCALS, VM_MAX_STACK_SIZE - 2,
+        OP_CONST, consumer, OP_CONST, values, OP_CWV_FINISH, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+    ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE);
+    ASSERT_EQ(vm.stack[vm.sp - 2], code->constants[consumer]);
+    ASSERT_EQ(vm.stack[vm.sp - 1], code->constants[values]);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(vm_call_with_values_rejects_cyclic_multiple_values)
 {
+    GC_GUARD;
     unsigned value_list = alloc_cons(store(1), 0);
+    gc_protect(&value_list);
     cell_set_cdr(value_list, value_list);
     unsigned multiple_values = alloc();
     CELL_TYPE(multiple_values) = BT_MULTIVAL;
@@ -3804,12 +5685,18 @@ TEST(vm_call_with_values_rejects_cyclic_multiple_values)
     code_emit(caller, 0);
     code_emit(caller, OP_CONST);
     code_emit(caller, consumer_const);
-    code_emit(caller, OP_CALLWITHVALUES);
+    code_emit(caller, OP_PRIM);
+    code_emit(caller, PCALLWITHVALUES);
+    code_emit(caller, 2);
     code_emit(caller, OP_HALT);
 
     vm_state vm;
     vm_init(&vm);
     ASSERT_EQ(vm_run(&vm, caller, empty_environment()), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: call-with-values: invalid multiple values");
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], caller->constants[consumer_const]);
+    ASSERT_EQ(vm.stack[1], producer->constants[producer_const]);
     vm_free(&vm);
     code_free(caller);
     PASS();
@@ -4102,6 +5989,70 @@ TEST(gc_updates_vm_signal_handler_root)
     PASS();
 }
 
+TEST(vm_continuation_invocation_roots_the_target_during_value_allocation)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    code_object *restore_code = code_new();
+    ASSERT(restore_code != NULL);
+    code_emit(restore_code, OP_HALT);
+
+    const unsigned counts[] = {0, 1, 2, 32};
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(*counts); i++) {
+        GC_GUARD;
+        vm_continuation *cont = checked_calloc_array(1, sizeof(*cont));
+        ASSERT(cont != NULL);
+        cont->code = restore_code;
+        unsigned cell = alloc();
+        unsigned original_cell = cell;
+        gc_protect(&cell);
+        vm_continuation_register(cont);
+        CELL_TYPE(cell) = BT_VMCONT;
+        CELL_PTR(cell) = cont;
+        gc_note_external(cell);
+
+        code_object *call_code = code_new();
+        ASSERT(call_code != NULL);
+        for (unsigned j = 0; j < counts[i]; j++) {
+            code_emit(call_code, OP_CONST);
+            code_emit(call_code, code_add_const(call_code,
+                                           counts[i] == 1 ? ctx.atom_true : store(j + 1)));
+        }
+        code_emit(call_code, OP_CONST);
+        code_emit(call_code, code_add_const(call_code, cell));
+        code_emit(call_code, OP_CALL);
+        code_emit(call_code, counts[i]);
+        code_emit(call_code, OP_HALT);
+
+        vm_state vm;
+        vm_init(&vm);
+        ASSERT(ctx.card_table != NULL);
+        ctx.nursery_ptr =
+            (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+        unsigned result = vm_run(&vm, call_code, env);
+        if (counts[i] == 1) {
+            ASSERT_EQ(cell, original_cell);
+            ASSERT_EQ(result, ctx.atom_true);
+        } else {
+            ASSERT(cell != original_cell);
+            ASSERT(IS_MULTIVAL(result));
+            unsigned values = car(result);
+            for (unsigned j = 0; j < counts[i]; j++) {
+                ASSERT(IS_PAIR(values));
+                ASSERT(deep_equal(car(values), MAKE_FIXNUM(j + 1)));
+                values = cdr(values);
+            }
+            ASSERT_EQ(values, 0);
+        }
+        ASSERT(vm.code == restore_code);
+        vm_free(&vm);
+        code_free(call_code);
+    }
+    code_free(restore_code);
+    PASS();
+}
+
 TEST(vm_continuation_restores_signal_handler)
 {
     code_object *restore_code = code_new();
@@ -4127,6 +6078,11 @@ TEST(vm_continuation_restores_signal_handler)
     unsigned result = vm_run(&vm, call_code, empty_environment());
 
     ASSERT(result != TOK_ERROR);
+    ASSERT(cont->stack == NULL);
+    ASSERT(cont->frames == NULL);
+    ASSERT_EQ(vm.sp, 1);
+    ASSERT_EQ(vm.fp, 0);
+    ASSERT(deep_equal(vm.stack[0], result));
     ASSERT_EQ(vm.signal_handler, store(41));
     vm_free(&vm);
     CELL_TYPE(cont_cell) = BT_FREE;
@@ -4999,6 +6955,43 @@ static unsigned test_record_type(const char *name, const char *first_field,
     return make_record_type(name_symbol, fields, 0);
 }
 
+TEST(vm_record_access_reuses_the_operand_slots)
+{
+    GC_GUARD;
+    unsigned rtd = test_record_type("<vm-test>", "value", NULL);
+    gc_protect(&rtd);
+    unsigned rec = make_record(rtd);
+    gc_protect(&rec);
+    vector_set_elem(rec, RECORD_FIELDS_START, ctx.atom_true);
+
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned sentinel = code_add_const(code, ctx.atom_false);
+    unsigned obj = code_add_const(code, rec);
+    unsigned type = code_add_const(code, rtd);
+    unsigned index = code_add_const(code, store(0));
+    const unsigned words[] = {
+        OP_CONST, sentinel,
+        OP_CONST, obj, OP_CONST, type, OP_RECORDOF,
+        OP_CONST, obj, OP_CONST, type, OP_CONST, index, OP_CONST, sentinel,
+        OP_RECORDREF, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT_EQ(result, ctx.atom_true);
+    ASSERT_EQ(vm.sp, 3);
+    ASSERT_EQ(vm.stack[0], ctx.atom_false);
+    ASSERT_EQ(vm.stack[1], ctx.atom_true);
+    ASSERT_EQ(vm.stack[2], ctx.atom_true);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 static char *test_write_to_string(unsigned obj, bool display)
 {
     char *buf = NULL;
@@ -5181,6 +7174,92 @@ TEST(gc_sweep_frees_record_payload_and_hash_number)
         unsigned other = make_record(rtd);
         ASSERT(object_hash_number(other) > number);
     }
+    PASS();
+}
+
+TEST(vm_raise_passes_the_original_stack_argument)
+{
+    GC_GUARD;
+    unsigned saved_env = ctx.global_environment;
+    gc_protect(&saved_env);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned handler = test_symbol("*current-exception-handler*");
+    gc_protect(&handler);
+    ASSERT(defvar(handler, mk_primop(PNOT), env) != TOK_ERROR);
+
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned value = code_add_const(code, ctx.atom_false);
+    const unsigned words[] = {
+        OP_CONST, value, OP_CONST, value, OP_PRIM, PRAISENOW, 1, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    ctx.global_environment = env;
+    unsigned result = vm_run(&vm, code, env);
+    ctx.global_environment = saved_env;
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error,
+                  "VM error: handler returned from non-continuable exception");
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT_EQ(vm.stack[0], ctx.atom_false);
+    ASSERT_EQ(vm.stack[1], ctx.atom_true);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_does_not_call_the_error_handler_without_its_argument)
+{
+    GC_GUARD;
+    unsigned saved_env = ctx.global_environment;
+    gc_protect(&saved_env);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned handler = test_symbol("*current-exception-handler*");
+    gc_protect(&handler);
+    ASSERT(defvar(handler, mk_primop(PNOT), env) != TOK_ERROR);
+
+    unsigned fields = 0;
+    gc_protect(&fields);
+    const char *names[] = {"irritants", "message", "kind"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        unsigned field = test_symbol(names[i]);
+        fields = alloc_cons(field, fields);
+    }
+    unsigned name = test_symbol("condition");
+    unsigned rtd = make_record_type(name, fields, 0);
+    ASSERT_EQ(ctx.builtin_record_types[BRT_CONDITION], 0);
+    ctx.builtin_record_types[BRT_CONDITION] = rtd;
+
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->use_locals = true;
+    code_emit(code, OP_RESERVE_LOCALS);
+    code_emit(code, VM_MAX_STACK_SIZE - 1);
+    code_emit(code, OP_CONST);
+    code_emit(code, code_add_const(code, store(42)));
+    code_emit(code, OP_LETREC_DONE);
+    code_emit(code, OP_HALT);
+
+    vm_state vm;
+    vm_init(&vm);
+    ctx.global_environment = env;
+    unsigned result = vm_run(&vm, code, env);
+    ctx.global_environment = saved_env;
+    ctx.builtin_record_types[BRT_CONDITION] = 0;
+    ASSERT_EQ(result, TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: stack overflow");
+    ASSERT(vm.code == code);
+    ASSERT_EQ(vm.fp, 0);
+    ASSERT_EQ(vm.sp, VM_MAX_STACK_SIZE);
+    ASSERT_EQ(vm.stack[vm.sp - 1], MAKE_FIXNUM(42));
+    vm_free(&vm);
+    code_free(code);
     PASS();
 }
 
@@ -5377,6 +7456,33 @@ TEST(gc_maybe_gc_threshold)
     PASS();
 }
 
+TEST(code_patch_rechecks_changed_jump_targets_only)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_emit(code, OP_JUMP);
+    code_emit(code, 2);
+    code_emit(code, OP_HALT);
+
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, env), 0);
+    ASSERT(code->verified);
+    code_patch(code, 1, 2);
+    ASSERT(code->verified);
+
+    code_patch(code, 1, 1); // this offset is an operand
+    ASSERT(!code->verified);
+    ASSERT_EQ(vm_run(&vm, code, env), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "VM error: invalid bytecode");
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(code_truncate_clears_verification_and_children)
 {
     code_object *parent = code_new();
@@ -5387,7 +7493,15 @@ TEST(code_truncate_clears_verification_and_children)
     code_emit(parent, OP_CLOSURE);
     code_emit(parent, 0);
     code_emit(parent, OP_HALT);
-    parent->verified = true;
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT(vm_run(&vm, parent, empty_environment()) != TOK_ERROR);
+    ASSERT(parent->verified);
+    code_truncate(parent, parent->code_len, 0);
+    ASSERT(parent->verified);
+    ASSERT_EQ(parent->children_len, 0);
+    ASSERT_EQ(vm_run(&vm, parent, empty_environment()), TOK_ERROR);
+    vm_free(&vm);
 
     code_truncate(parent, 1, 0);
 
@@ -5396,6 +7510,108 @@ TEST(code_truncate_clears_verification_and_children)
     ASSERT(!parent->verified);
     code_free(parent);
     code_free(child);
+    PASS();
+}
+
+TEST(code_note_line_drops_a_same_offset_replacement_matching_the_previous_line)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 10);
+    code_emit(code, OP_HALT);
+    code_note_line(code, 20);
+    ASSERT_EQ(code_line_at(code, 1), 20);
+    code_note_line(code, 10);
+    ASSERT_EQ(code->source->line_table_len, 2);
+    ASSERT_EQ(code_line_at(code, 1), 10);
+    code_emit(code, OP_HALT);
+    code_note_line(code, 30);
+    ASSERT_EQ(code_line_at(code, 2), 30);
+    code_free(code);
+    PASS();
+}
+
+TEST(code_note_line_replaces_a_full_tables_last_entry_before_growing)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 1);
+    code_source *src = code->source;
+    ASSERT(src != NULL);
+    unsigned initial_cap = src->line_table_cap;
+    while (src->line_table_len < initial_cap) {
+        code_emit(code, OP_HALT);
+        code_note_line(code, code->code_len + 1);
+    }
+
+    code_note_line(code, 100);
+    ASSERT_EQ(src->line_table_cap, initial_cap);
+    ASSERT_EQ(src->line_table_len, initial_cap);
+    ASSERT_EQ(code_line_at(code, code->code_len), 100);
+
+    code_emit(code, OP_HALT);
+    code_note_line(code, 101);
+    ASSERT(src->line_table_cap > initial_cap);
+    ASSERT_EQ(src->line_table_len, initial_cap + 2);
+    ASSERT_EQ(code_line_at(code, code->code_len - 1), 100);
+    ASSERT_EQ(code_line_at(code, code->code_len), 101);
+    code_free(code);
+    PASS();
+}
+
+TEST(code_line_lookup_uses_the_last_entry_at_or_before_the_offset)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code->source_line = 10;
+    for (unsigned i = 0; i < 100; i++) {
+        code_emit(code, OP_HALT);
+        code_emit(code, OP_HALT);
+        code_note_line(code, 100 + i);
+    }
+    code_source *src = code->source;
+    ASSERT(src && src->line_table_len == 200);
+    src->line_table[100] = src->line_table[98]; // a relocated pair of entries
+
+    ASSERT_EQ(code_line_at(code, 0), 10);
+    ASSERT_EQ(code_line_at(code, 2), 100);
+    ASSERT_EQ(code_line_at(code, 99), 148);
+    ASSERT_EQ(code_line_at(code, 100), 150);
+    ASSERT_EQ(code_line_at(code, 103), 150);
+    ASSERT_EQ(code_line_at(code, UINT_MAX), 199);
+    code_truncate(code, 100, 0);
+    ASSERT_EQ(src->line_table_len, 102);
+    ASSERT_EQ(code_line_at(code, 100), 150);
+    ASSERT_EQ(code_line_at(code, UINT_MAX), 150);
+    code_free(code);
+    PASS();
+}
+
+TEST(code_truncate_keeps_the_replacement_line_and_discards_later_lines)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    code_note_line(code, 10);
+    code_emit(code, OP_HALT);
+    code_note_line(code, 20);
+    code_emit(code, OP_HALT);
+    code_note_line(code, 30);
+    code_emit(code, OP_HALT);
+
+    code_truncate(code, 1, 0);
+    code_emit(code, OP_HALT);
+    code_emit(code, OP_HALT);
+    ASSERT_EQ(code_line_at(code, 0), 10);
+    ASSERT_EQ(code_line_at(code, 1), 20);
+    ASSERT_EQ(code_line_at(code, 2), 20);
+
+    code_note_line(code, 20);
+    ASSERT_EQ(code->source->line_table_len, 4);
+    code_note_line(code, 40);
+    code_note_line(code, 50);
+    ASSERT_EQ(code->source->line_table_len, 6);
+    ASSERT_EQ(code_line_at(code, code->code_len), 50);
+    code_free(code);
     PASS();
 }
 
@@ -5813,6 +8029,8 @@ int main(void)
     RUN_TEST(list_append_builds_list);
     RUN_TEST(list_append_copy_preserves_old_to_young_link);
     RUN_TEST(numeric_comparison_roots_middle_argument_across_gc);
+    RUN_TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix);
+    RUN_TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap);
     RUN_TEST(append_primitive_roots_arguments_across_gc);
 
     // Deep equality
@@ -5854,6 +8072,8 @@ int main(void)
     RUN_TEST(make_halt_cont_test);
     RUN_TEST(code_free_unregisters_tree);
     RUN_TEST(code_register_is_idempotent);
+    RUN_TEST(adding_constants_keeps_the_instruction_boundary_cache);
+    RUN_TEST(adding_child_code_keeps_the_parent_instruction_boundary_cache);
     RUN_TEST(code_constant_index_tracks_moving_constants);
     RUN_TEST(gc_collect_code_handles_cyclic_children);
     RUN_TEST(minor_gc_code_update_ignores_inconsistent_storage_metadata);
@@ -5874,18 +8094,71 @@ int main(void)
     RUN_TEST(peephole_optimize_preserves_recursive_call_operands);
     RUN_TEST(peephole_optimize_preserves_primitive_guard_operands);
     RUN_TEST(peephole_optimize_does_not_thread_into_operand);
+    RUN_TEST(peephole_threads_a_long_acyclic_jump_chain);
+    RUN_TEST(peephole_leaves_jump_cycles_intact);
+    RUN_TEST(peephole_threads_jumps_without_shrinking_the_code);
+    RUN_TEST(peephole_threads_live_jumps_across_removed_blocks);
+    RUN_TEST(peephole_relocates_an_unthreaded_jump_after_dead_code_removal);
+    RUN_TEST(peephole_relocates_a_branch_to_the_end_of_compacted_code);
+    RUN_TEST(peephole_relocates_two_branches_to_the_same_instruction);
+    RUN_TEST(peephole_drops_source_lines_for_removed_trailing_instructions);
+    RUN_TEST(peephole_removes_unreachable_code_after_a_local_return);
+    RUN_TEST(peephole_relocates_a_branch_past_removed_dead_code);
+    RUN_TEST(peephole_fused_comparison_keeps_the_comparison_source_line);
+    RUN_TEST(peephole_still_fuses_duplicate_constants_without_branches);
+    RUN_TEST(peephole_uses_relocated_jump_targets_after_cse);
+    RUN_TEST(peephole_preserves_an_out_of_range_branch_for_vm_validation);
+    RUN_TEST(peephole_fuses_local_assignment_when_the_result_is_discarded);
     RUN_TEST(peephole_optimize_keeps_cdr_of_cadr);
     RUN_TEST(vm_run_rejects_truncated_bytecode);
     RUN_TEST(vm_run_rejects_inconsistent_code_storage_metadata);
     RUN_TEST(vm_run_rejects_invalid_constant_index);
     RUN_TEST(vm_run_rejects_unknown_opcode);
+    RUN_TEST(vm_verification_accepts_a_backward_branch_to_an_opcode_boundary);
+    RUN_TEST(vm_verification_checks_a_late_branch_after_a_straight_line_prefix);
     RUN_TEST(vm_run_rejects_jump_into_operand);
     RUN_TEST(vm_run_rejects_invalid_closure_child_index);
+    RUN_TEST(vm_calls_report_a_missing_callee_as_stack_underflow);
+    RUN_TEST(vm_calls_preserve_the_callee_when_arguments_are_missing);
+    RUN_TEST(vm_return_underflow_leaves_the_operand_stack_empty);
+    RUN_TEST(vm_stack_operations_preserve_operands_on_underflow);
+    RUN_TEST(vm_pair_accessors_keep_the_stack_underflow_diagnostic);
+    RUN_TEST(vm_pair_accessors_reuse_the_operand_slot);
+    RUN_TEST(vm_pair_mutators_reuse_the_operand_slots);
+    RUN_TEST(vm_conditional_jumps_do_not_branch_on_underflow);
+    RUN_TEST(vm_conditional_branches_test_the_expected_values);
+    RUN_TEST(vm_unary_operations_do_not_produce_a_value_on_underflow);
+    RUN_TEST(vm_type_predicates_replace_the_operand);
+    RUN_TEST(vm_run_clears_letrec_state_after_a_failed_run);
+    RUN_TEST(vm_load_driver_rejects_a_non_list_pending_form_value);
+    RUN_TEST(vm_load_driver_completion_preserves_the_stack_prefix);
+    RUN_TEST(vm_load_does_not_enter_the_driver_on_stack_overflow);
+    RUN_TEST(vm_arithmetic_reuses_the_freed_stack_slot);
+    RUN_TEST(vm_abs_promotes_the_smallest_boxed_integer);
+    RUN_TEST(vm_abs_of_a_boxed_negative_integer_feeds_fixnum_arithmetic);
+    RUN_TEST(vm_comparisons_reuse_the_freed_stack_slot);
+    RUN_TEST(vm_zero_tests_a_rational_numerator_after_validating_the_denominator);
+    RUN_TEST(vm_fused_comparison_branches_preserve_operand_order);
+    RUN_TEST(vm_list_primitive_results_reuse_the_argument_slots);
+    RUN_TEST(vm_list_construction_reuses_nonempty_argument_slots);
+    RUN_TEST(vm_vector_access_reuses_the_operand_slots);
+    RUN_TEST(vm_vector_length_feeds_fixnum_arithmetic);
+    RUN_TEST(vm_vector_construction_reuses_nonempty_argument_slots);
+    RUN_TEST(vm_result_only_operations_check_stack_space_before_allocating);
+    RUN_TEST(vm_deoptimization_reuses_operands_in_the_original_order);
     RUN_TEST(vm_run_rejects_primitive_stack_underflow);
+    RUN_TEST(vm_apply_preserves_operands_if_argument_expansion_overflows);
+    RUN_TEST(vm_regular_primitive_calls_preserve_the_stack_prefix);
+    RUN_TEST(vm_callcc_captures_the_stack_without_its_procedure_operand);
     RUN_TEST(vm_stack_underflow_does_not_mutate_environment);
+    RUN_TEST(vm_set_and_set_void_preserve_stack_effects);
     RUN_TEST(vm_reserve_locals_clears_slots_without_overwriting_existing_values);
+    RUN_TEST(vm_trmc_init_reserves_both_accumulator_slots_before_writing);
+    RUN_TEST(vm_trmc_replay_preserves_pending_work_on_stack_overflow);
+    RUN_TEST(vm_trmc_instructions_preserve_the_stack_when_the_operand_is_missing);
     RUN_TEST(vm_run_rejects_local_get_out_of_bounds);
-    RUN_TEST(vm_run_rejects_local_get_fast_out_of_bounds);
+    RUN_TEST(vm_fixed_local_reads_select_the_expected_slot);
+    RUN_TEST(vm_local_set_rejects_the_operand_slot_as_a_destination);
     RUN_TEST(vm_run_rejects_local_set_out_of_bounds);
     RUN_TEST(vm_unary_numeric_ops_reject_malformed_bignum);
     RUN_TEST(vm_vector_ops_reject_malformed_payload);
@@ -5903,6 +8176,7 @@ int main(void)
     RUN_TEST(vm_lookup_cache_follows_binding_references);
     RUN_TEST(vm_lookup_cache_entry_belongs_to_one_instruction);
     RUN_TEST(vm_call_closure_rejects_invalid_bytecode);
+    RUN_TEST(vm_frame_overflow_does_not_enter_the_callee);
     RUN_TEST(vm_call_closure_loads_arguments_beyond_the_initial_stack);
     RUN_TEST(vm_call_closure_rejects_invalid_parameter_metadata);
     RUN_TEST(vm_continuation_rejects_oversized_stack);
@@ -5911,6 +8185,7 @@ int main(void)
     RUN_TEST(vm_continuation_rejects_oversized_frame_stack);
     RUN_TEST(vm_continuation_rejects_truncated_letrec_values);
     RUN_TEST(vm_call_with_values_rejects_cyclic_multiple_values);
+    RUN_TEST(vm_call_with_values_preserves_operands_on_expansion_overflow);
     RUN_TEST(execute_pattern_rejects_unknown_opcode);
     RUN_TEST(execute_pattern_rejects_invalid_literal_index);
     RUN_TEST(execute_pattern_rejects_invalid_binding_slot);
@@ -5926,6 +8201,7 @@ int main(void)
     RUN_TEST(vm_continuation_capture_copies_after_gc);
     RUN_TEST(gc_updates_vm_signal_handler_root);
     RUN_TEST(vm_continuation_restores_signal_handler);
+    RUN_TEST(vm_continuation_invocation_roots_the_target_during_value_allocation);
     RUN_TEST(gc_updates_active_vm_letrec_roots);
     RUN_TEST(gc_closes_unreachable_file_port);
     RUN_TEST(gc_forgets_unreachable_file_port_reader_state);
@@ -5986,12 +8262,15 @@ int main(void)
     RUN_TEST(gc_preserves_direct_vector_root);
     RUN_TEST(gc_ignores_malformed_hash_table_payload);
     RUN_TEST(gc_ignores_malformed_vector_payload);
+    RUN_TEST(vm_record_access_reuses_the_operand_slots);
     RUN_TEST(gc_preserves_record_and_its_type);
     RUN_TEST(old_record_set_to_nursery_object_survives_minor_gc);
     RUN_TEST(records_are_disjoint_from_vectors);
     RUN_TEST(writer_prints_records_with_stable_hash_numbers);
     RUN_TEST(gc_sweep_frees_record_payload_and_hash_number);
     RUN_TEST(make_error_object_needs_a_condition_type);
+    RUN_TEST(vm_does_not_call_the_error_handler_without_its_argument);
+    RUN_TEST(vm_raise_passes_the_original_stack_argument);
     RUN_TEST(equal_compares_char_sets_by_contents);
     RUN_TEST(gc_stress_many_allocations);
     RUN_TEST(gc_stress_deep_nesting);
@@ -5999,7 +8278,12 @@ int main(void)
     RUN_TEST(gc_preserves_permanent_atoms);
     RUN_TEST(gc_heap_usage_percent);
     RUN_TEST(gc_maybe_gc_threshold);
+    RUN_TEST(code_patch_rechecks_changed_jump_targets_only);
     RUN_TEST(code_truncate_clears_verification_and_children);
+    RUN_TEST(code_note_line_replaces_a_full_tables_last_entry_before_growing);
+    RUN_TEST(code_line_lookup_uses_the_last_entry_at_or_before_the_offset);
+    RUN_TEST(code_note_line_drops_a_same_offset_replacement_matching_the_previous_line);
+    RUN_TEST(code_truncate_keeps_the_replacement_line_and_discards_later_lines);
     RUN_TEST(peephole_optimize_prim_tail_flag_survives);
 
     TEST_SUMMARY("context & env");

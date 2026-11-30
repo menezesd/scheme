@@ -5569,10 +5569,12 @@ static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
     if (structural_depth >= 1024)
         return false;
     if (IS_VECTOR(x)) {
-        unsigned len = vector_len(x);
-        for (unsigned i = 0; i < len; i++) {
-            if (!qq_analyze_template(vector_data_ptr(x)[i], cctx, depth,
-                                 structural_depth + 1, has_unquote))
+        const vector_data *vector = GET_VECTOR_PTR(x);
+        if (!vector_data_well_formed(vector))
+            return true;
+        for (unsigned i = 0; i < vector->len; i++) {
+            if (!qq_analyze_template(vector->data[i], cctx, depth,
+                                     structural_depth + 1, has_unquote))
                 return false;
         }
         return true;
@@ -5665,10 +5667,13 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
     gc_protect(&x);
 
     if (IS_VECTOR(x)) {
-        unsigned len = vector_len(x);
+        const vector_data *vector = GET_VECTOR_PTR(x);
+        unsigned len = vector_data_well_formed(vector) ? vector->len : 0;
         unsigned segments = 0, pending = 0;
         for (unsigned i = 0; i < len; i++) {
-            unsigned elem = vector_data_ptr(x)[i];
+            // The rooted vector keeps its backing array alive. GC forwards
+            // the elements in place when it moves their cells.
+            unsigned elem = vector->data[i];
             if (qq_is_splice(elem, cctx->env, depth)) {
                 if (pending) {
                     emit3(cctx, OP_PRIM, PVECTOR, pending);

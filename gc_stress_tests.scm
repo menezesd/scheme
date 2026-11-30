@@ -261,6 +261,39 @@
          #(#(left "a") #("b" right)))
        (list `#(#(left (a b)) #((c d) right))
              `#(#(left ,(string-copy "a")) #(,(string-copy "b") right))))
+(check "vector quasiquote retains later siblings during macro compilation"
+       '#("first" #("second") "third")
+       `#(,(let-syntax ((build (syntax-rules () ((_ x) (string-copy x)))))
+             (build "first"))
+          #(,(string-copy "second"))
+          ,(string-copy "third")))
+(check "vector quasiquote analyzes active forms at either end"
+       '(22 "left" left right "right" 2)
+       (let ((runs 0))
+         (let ((v `#(,(begin (set! runs (+ runs 1)) (string-copy "left"))
+                     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+                     ,@(begin (set! runs (+ runs 1)) (list 'left 'right))
+                     right)))
+           (vector-set! v 21 (string-copy "right"))
+           (list (vector-length v) (vector-ref v 0) (vector-ref v 19)
+                 (vector-ref v 20) (vector-ref v 21) runs))))
+(check "deep vector quasiquote evaluates an active splice once"
+       '((start "left" "right" end) 1)
+       (let ((runs 0))
+         (let ((v `
+                      #(#(#(#(#(#(
+                      #(#(#(#(#(#(
+                      #(#(#(#(#(#(
+                      #(#(#(#(#(#(
+                      #(start ,@(begin
+                                  (set! runs (+ runs 1))
+                                  (list (string-copy "left")
+                                        (string-copy "right")))
+                              end)))))))))))))))))))))))))))
+           (let loop ((depth 24) (value v))
+             (if (= depth 0)
+                 (list (vector->list value) runs)
+                 (loop (- depth 1) (vector-ref value 0)))))))
 (check "macro vector templates preserve ellipsis order across collection"
        '(#("prefix" #("a") #("b") "suffix") #("prefix" "suffix"))
        (let-syntax ((build (syntax-rules ()
@@ -364,6 +397,130 @@
              (e (string-copy "five")))
          (list (list a b c d e)
                (call-with-values (lambda () (values e d c b a)) list))))
+(check "mixed exact comparisons preserve order without multiplying by one"
+       '(#t #t #f #t)
+       (let* ((n (+ 100000000000000000000 7))
+              (f (/ (+ (* n 3) 1) 3)))
+         (list (< n f) (> f n) (= f n) (< f (+ n 1)))))
+(check "opposite signs determine exact rational order"
+       '(#t #t #f #t #t)
+       (let ((negative (/ -100000000000000000001 3))
+             (positive (/ 100000000000000000001 7)))
+         (list (< negative positive) (> positive negative)
+               (= negative positive) (< negative 0) (> positive -1))))
+(check "rationals with a shared denominator compare their exact numerators"
+       '(#t #t #t #f #t)
+       (let ((a (/ -9223372036854775808 3))
+             (b (/ 9223372036854775808 3))
+             (same (/ 18446744073709551616 6))
+             (different-denom (/ 9223372036854775808 5)))
+         (list (< a b) (>= b a) (= b same) (= a same)
+               (> b different-denom))))
+(check "bignums compare in both directions against machine integer limits"
+       '(#t #t #t #t #f #t #t)
+       (let* ((high 9223372036854775807)
+              (low (- -9223372036854775807 1))
+              (above (+ high 1))
+              (below (- low 1)))
+         (list (< high above) (> above high)
+               (< below low) (> low below) (= above high)
+               (if (> above 1) #t #f) (< -1 above))))
+(check "bignum comparison preserves sign and low-order differences"
+       '(#t #t #t #f #t)
+       (let* ((n (+ 100000000000000000000000000000000000001 1))
+              (next (+ n 1))
+              (same (- next 1)))
+         (list (< n next) (< (- next) (- n)) (= n same)
+               (= n next) (>= next same))))
+(check "rationals with equal bignum denominators compare without rounding"
+       '(#t #t #f #t)
+       (let ((a (/ -1 100000000000000000003))
+             (b (/ 2 (+ 100000000000000000000 3)))
+             (same (/ 4 200000000000000000006)))
+         (list (< a b) (= b same) (= a b) (>= b a))))
+(check "complex equality retains imaginary components across real comparison"
+       '(#t #f #f)
+       (let ((a (make-rectangular (/ 7 3) (/ 13 5)))
+             (b (make-rectangular (/ 14 6) (/ 26 10)))
+             (different-imag (make-rectangular (/ 7 3) (/ 14 5)))
+             (different-real (make-rectangular (/ 8 3) (/ 13 5))))
+         (list (= a b) (= a different-imag) (= a different-real))))
+(check "zero? retains its operand across comparison allocations"
+       '(#f #f "=: not a number")
+       (list (zero? (/ 1 3))
+             (zero? (make-rectangular 0 1))
+             (guard (e ((error-object? e) (error-object-message e)))
+               (zero? (string-copy "not numeric")))))
+(check "division builds and reduces rational results from fixnums"
+       '(-3/4 -3/4 3/4 1073741824/3)
+       (let ((a (+ 2 4)) (b (+ 5 3)) (low (- 0 1073741824)))
+         (list (/ a (- b)) (/ (- a) b) (/ (- a) (- b)) (/ low -3))))
+(check "mixed integer division reduces rationals at the boxed boundaries"
+       '(-536870912/3 -3/536870912 -9223372036854775808/3
+         9223372036854775808/3 -3/9223372036854775808)
+       (let ((wide (+ 1073741823 1))
+             (low (- -9223372036854775807 1))
+             (three (+ 2 1)))
+         (list (/ wide -6) (/ 6 (- wide)) (/ low three)
+               (/ low (- three)) (/ three low))))
+(check "mixed comparisons retain precision across the double integer boundary"
+       '(#t #t #f #t #t #t #f #t)
+       (let* ((limit (+ 9007199254740991 1))
+              (rounded (exact->inexact limit))
+              (larger (+ limit 1))
+              (negative (- limit))
+              (negative-inexact (exact->inexact negative))
+              (smaller (- negative 1)))
+         (list (= rounded limit)
+               (<= limit rounded)
+               (= larger rounded)
+               (if (> larger rounded) #t #f)
+               (if (< rounded larger) #t #f)
+               (= negative-inexact negative)
+               (= smaller negative-inexact)
+               (if (> negative-inexact smaller) #t #f))))
+(check "two inexact operands retain IEEE comparison behavior"
+       '(#t #t #f #f #t)
+       (let ((negative-zero -0.0) (positive-zero 0.0)
+             (finite (exact->inexact (/ 9 4))) (nan +nan.0))
+         (list (= negative-zero positive-zero)
+               (< finite +inf.0)
+               (<= nan finite)
+               (if (= nan nan) #t #f)
+               (if (>= finite negative-zero) #t #f))))
+(check "fixnum and inexact comparisons preserve numeric ordering"
+       '(#t #t #f #f #t #t)
+       (let ((low (- 0 1073741824))
+             (high (+ 1073741822 1))
+             (z (- 1 1)))
+         (list (< low -1073741823.5)
+               (> 1073741823.5 high)
+               (>= +nan.0 high)
+               (= z +nan.0)
+               (if (= -0.0 z) #t #f)
+               (if (<= high +inf.0) #t #f))))
+(check "numeric comparisons retain mixed operands across collection"
+       '(#t #t #t #f yes yes)
+       (let ((small (+ 1 1))
+             (fraction (/ 1 3))
+             (inexact (exact->inexact (/ 49 8))))
+         (list (< fraction small)
+               (> small fraction)
+               (<= small inexact)
+               (= fraction small)
+               (if (>= inexact small) 'yes 'no)
+               (if (= (exact->inexact small) small) 'yes 'no))))
+(check "first-class values retains heap arguments across collection"
+       '(() ("one") ("one" "two" "three"))
+       (let ((emit values))
+         (list (call-with-values (lambda () (emit)) list)
+               (call-with-values (lambda () (emit (string-copy "one"))) list)
+               (call-with-values
+                   (lambda ()
+                     (emit (string-copy "one")
+                           (string-copy "two")
+                           (string-copy "three")))
+                 list))))
 (check "reverse copies pairs and retains their elements across collection"
        '(#t ("three" "two" "changed") ("one" "two" "three"))
        (let* ((one (string-copy "one"))
@@ -846,6 +1003,13 @@
                  (read (open-input-string
                         (call-with-output-string
                          (lambda (port) (write source port))))))))
+
+(check "boxing a nested list leaves the enclosing stack operands intact"
+       '("prefix" ("first" 10000000 "middle" -20000000 "last") "suffix")
+       (list (string-copy "prefix")
+             (list (string-copy "first") (+ 9999999 1) (string-copy "middle")
+                   (- -19999999 1) (string-copy "last"))
+             (string-copy "suffix")))
 
 ;; (command-line) is the script's own view of its invocation - its name and
 ;; arguments - without vesper's options. make test-gcstress runs this file as

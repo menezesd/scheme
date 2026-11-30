@@ -121,85 +121,85 @@ static bool instruction_fits(const unsigned *code, unsigned len, unsigned ip,
     return true;
 }
 
-static bool code_is_well_formed(const unsigned *code, unsigned len)
+static bool mark_jump_targets(const unsigned *code, unsigned len,
+                              bool *is_jump_target)
 {
+    unsigned remaining = 0;
     for (unsigned i = 0; i < len;) {
         unsigned size;
         if (!instruction_fits(code, len, i, &size))
             return false;
-        i += size;
-    }
-    return true;
-}
-
-static void mark_jump_targets(const unsigned *code, unsigned len,
-                              bool *is_jump_target)
-{
-    for (unsigned i = 0; i < len;) {
-        unsigned op = code[i];
-        unsigned size = instruction_size(op);
-        if (is_jump_opcode(op)) {
+        if (is_jump_opcode(code[i])) {
             unsigned target = code[i + 1];
-            if (target <= len)
+            if (target > len)
+                return false;
+            if (!is_jump_target[target]) {
                 is_jump_target[target] = true;
+                if (target != len)
+                    remaining++;
+            }
         }
         i += size;
     }
+    // Every target except the end marker must be an instruction start.
+    for (unsigned i = 0; i < len && remaining; i += instruction_size(code[i]))
+        if (is_jump_target[i])
+            remaining--;
+    return remaining == 0;
 }
 
-static void mark_dead_until_target(const unsigned *code, unsigned len,
-                                   const bool *is_jump_target, bool *remove,
-                                   unsigned start)
+static unsigned mark_dead_until_target(unsigned len,
+                                       const bool *is_jump_target, bool *remove,
+                                       unsigned start)
 {
-    for (unsigned i = start; i < len && !is_jump_target[i];) {
-        unsigned size = instruction_size(code[i]);
-        for (unsigned j = 0; j < size && i + j < len; j++) {
-            remove[i + j] = true;
-        }
-        i += size;
-    }
+    // Every marked target has already been checked for an instruction boundary.
+    unsigned i = start;
+    for (; i < len && !is_jump_target[i]; i++)
+        remove[i] = true;
+    return i;
 }
 
 // ============================================================================
 // Common Subexpression Elimination (CSE)
 // ============================================================================
 
+static void relocate_source_lines(code_source *source, const unsigned *offsets,
+                                  unsigned old_len, unsigned new_len)
+{
+    if (!source)
+        return;
+    unsigned written = 0;
+    for (unsigned i = 0; i + 1 < source->line_table_len; i += 2) {
+        unsigned old_ip = source->line_table[i];
+        unsigned ip = old_ip < old_len ? offsets[old_ip] : new_len;
+        // Removed trailing instructions have no surviving successor.
+        if (old_ip < old_len && ip == new_len)
+            continue;
+        unsigned line = source->line_table[i + 1];
+        if (written && source->line_table[written - 2] == ip)
+            written -= 2; // The last line at a shared offset wins.
+        if (written && source->line_table[written - 1] == line)
+            continue;
+        source->line_table[written++] = ip;
+        source->line_table[written++] = line;
+    }
+    source->line_table_len = written;
+}
+
 // CSE pass: detect consecutive identical CONST/LOOKUP and use DUP, and fuse
-// comparisons with a following JUMPIFNOT. This pass rebuilds the code array
+// comparisons with a following JUMPIFNOT. This pass compacts the code array
 // to handle instruction size changes. (Constant arithmetic needs no pass
 // here: compile_call folds calls whose arguments are all constants, and a
 // mutable binding's GUARD_PRIMITIVE separates the operands from the opcode.)
-static void cse_pass(code_object *code)
+static void cse_pass(code_object *code, bool *is_jump_target,
+                     unsigned *offset_map)
 {
-    if (!code || code->code_len < 4)
-        return;
-
     unsigned *c = code->code;
     unsigned len = code->code_len;
-    if (!code_is_well_formed(c, len))
+    if (len < 4)
         return;
 
-    // Allocate new code buffer (max same size as original)
-    unsigned *new_code = checked_malloc_array(len, sizeof(unsigned));
-    if (!new_code)
-        return;
-
-    // First, identify jump targets to avoid unsafe optimizations
-    bool *is_jump_target = calloc_array_plus_one(len, sizeof(bool));
-    if (!is_jump_target) {
-        free(new_code);
-        return;
-    }
-    mark_jump_targets(c, len, is_jump_target);
-
-    // Build offset map as we go (old position -> new position)
-    unsigned *offset_map = calloc_array_plus_one(len, sizeof(unsigned));
-    if (!offset_map) {
-        free(new_code);
-        free(is_jump_target);
-        return;
-    }
-
+    // Rewrites only shrink instructions, so output cannot overtake input.
     unsigned write = 0;
     unsigned i = 0;
     while (i < len) {
@@ -212,11 +212,11 @@ static void cse_pass(code_object *code)
         if (op == OP_CONST && i + 3 < len && c[i + 2] == OP_CONST &&
             c[i + 1] == c[i + 3] && !is_jump_target[i + 2]) {
             // Emit CONST x
-            new_code[write++] = OP_CONST;
-            new_code[write++] = c[i + 1];
+            c[write++] = OP_CONST;
+            c[write++] = c[i + 1];
             offset_map[i + 2] = write;
             // Emit DUP instead of second CONST
-            new_code[write++] = OP_DUP;
+            c[write++] = OP_DUP;
             i += 4; // Skip both CONST instructions
             continue;
         }
@@ -225,13 +225,13 @@ static void cse_pass(code_object *code)
         if (op == OP_LOOKUP && i + 7 < len && c[i + 4] == OP_LOOKUP &&
             c[i + 1] == c[i + 5] && !is_jump_target[i + 4]) {
             // Emit first LOOKUP x d o
-            new_code[write++] = OP_LOOKUP;
-            new_code[write++] = c[i + 1];
-            new_code[write++] = c[i + 2];
-            new_code[write++] = c[i + 3];
+            c[write++] = OP_LOOKUP;
+            c[write++] = c[i + 1];
+            c[write++] = c[i + 2];
+            c[write++] = c[i + 3];
             offset_map[i + 4] = write;
             // Emit DUP instead of second LOOKUP
-            new_code[write++] = OP_DUP;
+            c[write++] = OP_DUP;
             i += 8;
             continue;
         }
@@ -249,50 +249,44 @@ static void cse_pass(code_object *code)
             default: break;
             }
             if (fused_op) {
-                new_code[write++] = fused_op;
-                new_code[write++] = c[i + 2]; // jump target
+                c[write++] = fused_op;
+                c[write++] = c[i + 2]; // jump target
+                // Preserve the comparison line for errors in the fused op.
                 offset_map[i + 1] = write;
-                offset_map[i + 2] = write;
                 i += 3;
                 continue;
             }
         }
 
-        // Copy instruction unchanged
-        for (unsigned j = 0; j < size && i + j < len; j++) {
-            new_code[write++] = c[i + j];
+        // Instructions before the first rewrite are already in place.
+        if (write != i) {
+            for (unsigned j = 0; j < size; j++)
+                c[write + j] = c[i + j];
         }
+        write += size;
         i += size;
     }
     offset_map[len] = write; // End marker
 
     // Fix jump targets if any instructions were removed
     if (write < len) {
+        memset(is_jump_target, 0, ((size_t)write + 1) * sizeof(*is_jump_target));
         for (unsigned j = 0; j < write;) {
-            unsigned op = new_code[j];
+            unsigned op = c[j];
             unsigned size = instruction_size(op);
 
             if (is_jump_opcode(op)) {
-                unsigned old_target = new_code[j + 1];
-                // Find the new target using offset map
-                // Search for the closest mapped position
-                unsigned new_target = write; // default to end
-                if (old_target <= len) {
-                    new_target = offset_map[old_target];
-                }
-                new_code[j + 1] = new_target;
+                unsigned old_target = c[j + 1];
+                unsigned new_target = offset_map[old_target];
+                c[j + 1] = new_target;
+                is_jump_target[new_target] = true;
             }
             j += size;
         }
 
-        // Copy back to original
-        memcpy(code->code, new_code, write * sizeof(unsigned));
+        relocate_source_lines(code->source, offset_map, len, write);
         code->code_len = write;
     }
-
-    free(offset_map);
-    free(is_jump_target);
-    free(new_code);
 }
 
 // ============================================================================
@@ -300,23 +294,50 @@ static void cse_pass(code_object *code)
 // ============================================================================
 
 // Peephole optimization with proper jump target fixup
+static void thread_jumps(unsigned *code, unsigned len, const bool *remove,
+                         unsigned *resolved)
+{
+    const unsigned visiting = UINT_MAX, cyclic = UINT_MAX - 1;
+    if (len >= cyclic)
+        return;
+    for (unsigned i = 0; i < len;) {
+        unsigned op = code[i];
+        if (!remove[i] && is_jump_opcode(op)) {
+            unsigned start = code[i + 1];
+            unsigned target = start;
+            // Targets have already been validated as instruction boundaries.
+            while (target < len && code[target] == OP_JUMP &&
+                   !resolved[target]) {
+                resolved[target] = visiting;
+                target = code[target + 1];
+            }
+
+            unsigned result = target + 1;
+            if (target < len && code[target] == OP_JUMP)
+                result = resolved[target] == visiting ? cyclic : resolved[target];
+            // Record the result for every jump on this path, including any
+            // prefix leading into a cycle. Each jump is visited at most twice.
+            for (unsigned p = start;
+                 p < len && code[p] == OP_JUMP && resolved[p] == visiting;) {
+                resolved[p] = result;
+                p = code[p + 1];
+            }
+            if (result != cyclic)
+                code[i + 1] = result - 1;
+        }
+        i += instruction_size(op);
+    }
+}
+
 void peephole_optimize(code_object *code)
 {
-    if (code)
-        code->verified = false; // the instruction array is about to change
     if (!code || code->optimizing || code->code_len < 2 ||
         code->code_len > code->code_cap ||
         code->children_len > code->children_cap || !code->code ||
         (code->children_len != 0 && !code->children))
         return;
 
-    if (!code_is_well_formed(code->code, code->code_len))
-        return;
-
     code->optimizing = true;
-
-    // Run CSE pass first (handles instruction size changes separately)
-    cse_pass(code);
 
     unsigned *c = code->code;
     unsigned len = code->code_len;
@@ -327,11 +348,16 @@ void peephole_optimize(code_object *code)
         code->optimizing = false;
         return;
     }
-    mark_jump_targets(c, len, is_jump_target);
+    if (!mark_jump_targets(c, len, is_jump_target)) {
+        code->verified = false;
+        free(is_jump_target);
+        code->optimizing = false;
+        return;
+    }
 
     // First pass: identify which bytes to remove and build offset map
     // offset_map[old] = new offset after compaction
-    unsigned *offset_map = checked_calloc_array(len, sizeof(unsigned));
+    unsigned *offset_map = calloc_array_plus_one(len, sizeof(unsigned));
     if (!offset_map) {
         free(is_jump_target);
         code->optimizing = false;
@@ -346,14 +372,12 @@ void peephole_optimize(code_object *code)
         return;
     }
 
-    // Reuse the relocation table as an instruction-boundary map until
-    // compaction. Peephole replacements preserve widths until then.
-    // (The code was checked well formed above and cse_pass preserves that,
-    // so a zero size cannot occur; stop rather than spin if it ever does.)
-    for (unsigned i = 0, size; i < len && (size = instruction_size(c[i])) != 0;
-         i += size)
-        offset_map[i] = 1;
+    cse_pass(code, is_jump_target, offset_map);
+    if (len != code->code_len)
+        code->verified = false;
+    len = code->code_len;
 
+    bool has_jump_chain = false;
     // Mark patterns to remove
     for (unsigned i = 0; i < len;) {
         // Skip positions already marked for removal
@@ -364,23 +388,26 @@ void peephole_optimize(code_object *code)
 
         unsigned op = c[i];
         unsigned size = instruction_size(op);
+        has_jump_chain |= op == OP_JUMP && is_jump_target[i];
 
         // ================================================================
         // Dead Code Elimination: remove unreachable code after terminators
         // ================================================================
 
-        // Pattern: RETURN/HALT followed by non-jump-target code -> remove dead code
-        if ((op == OP_RETURN || op == OP_HALT) && i + 1 < len) {
-            // Mark all instructions after RETURN/HALT until we hit a jump target
-            mark_dead_until_target(c, len, is_jump_target, remove, i + size);
-            i += size;
+        // Return instructions and HALT never fall through.
+        if (op == OP_RETURN || op == OP_RETURN_LOCALS || op == OP_HALT) {
+            // Remove instructions up to the next jump target.
+            i = mark_dead_until_target(len, is_jump_target, remove,
+                                       i + size);
             continue;
         }
 
         // Pattern: unconditional JUMP followed by non-jump-target code -> remove dead code
         if (op == OP_JUMP && i + 2 < len && !is_jump_target[i + 2]) {
-            mark_dead_until_target(c, len, is_jump_target, remove, i + 2);
-            // Don't skip - continue to check other patterns for JUMP
+            // The fallthrough is not a target, so this jump cannot point
+            // to the next instruction.
+            i = mark_dead_until_target(len, is_jump_target, remove, i + 2);
+            continue;
         }
 
         // ================================================================
@@ -486,10 +513,10 @@ void peephole_optimize(code_object *code)
             continue;
         }
 
-        // Fuse: SET sym, POP -> SET_VOID sym (common in loop variable updates)
-        if (op == OP_SET && i + 2 < len && c[i + 2] == OP_POP &&
-            !is_jump_target[i + 2]) {
-            c[i] = OP_SET_VOID;
+        // Use the void assignment when the assigned value is discarded.
+        if ((op == OP_SET || op == OP_LOCAL_SET) && i + 2 < len &&
+            c[i + 2] == OP_POP && !is_jump_target[i + 2]) {
+            c[i] = op == OP_SET ? OP_SET_VOID : OP_LOCAL_SET_VOID;
             remove[i + 2] = true;
             i += 2;
             continue;
@@ -534,75 +561,63 @@ void peephole_optimize(code_object *code)
     }
 
     // ========================================================================
-    // Jump Threading: follow chains of unconditional JUMPs to final target
-    // ========================================================================
-    for (unsigned i = 0; i < len;) {
-        unsigned op = c[i];
-        unsigned size = instruction_size(op);
+    // Reuse the relocation table to cache jump destinations before compaction.
+    if (has_jump_chain) {
+        memset(offset_map, 0, (size_t)len * sizeof(*offset_map));
+        thread_jumps(c, len, remove, offset_map);
+    }
 
-        // Thread any jump instruction
-        if (is_jump_opcode(op)) {
+    unsigned first_removed = 0;
+    while (first_removed < len && !remove[first_removed])
+        first_removed++;
 
-            unsigned target = c[i + 1];
-            unsigned visited_count = 0;
-            const unsigned max_chain = 10; // Prevent infinite loops
+    if (first_removed < len) {
+        // Before the first removal, offsets have not changed.
+        for (unsigned i = 0; i < first_removed; i++)
+            offset_map[i] = i;
+        unsigned final_len = first_removed;
+        for (unsigned i = first_removed; i < len; i++) {
+            offset_map[i] = final_len;
+            if (!remove[i])
+                final_len++;
+        }
 
-            // Follow chain of unconditional JUMPs
-            while (visited_count < max_chain && target < len &&
-                   offset_map[target] && c[target] == OP_JUMP) {
-                target = c[target + 1];
-                visited_count++;
-            }
+        offset_map[len] = final_len;
 
-            // Update target if we found a shorter path
-            if (target != c[i + 1]) {
-                c[i + 1] = target;
+        // Relocate branches in the unchanged prefix without copying it.
+        for (unsigned i = 0; i < first_removed; i += instruction_size(c[i])) {
+            if (is_jump_opcode(c[i])) {
+                unsigned target = c[i + 1];
+                c[i + 1] = offset_map[target];
             }
         }
-        i += size;
-    }
 
-    // Build offset map
-    unsigned new_offset = 0;
-    for (unsigned i = 0; i < len; i++) {
-        offset_map[i] = new_offset;
-        if (!remove[i])
-            new_offset++;
-    }
-    // Map for end-of-code (jump targets can point here)
-    unsigned final_len = new_offset;
+        // Compact the remaining instructions and fix their jump targets.
+        unsigned write = first_removed;
+        for (unsigned read = first_removed; read < len;) {
+            unsigned op = c[read];
+            unsigned size = instruction_size(op);
 
-    // Second pass: compact code and fix jump targets
-    unsigned write = 0;
-    for (unsigned read = 0; read < len;) {
-        unsigned op = c[read];
-        unsigned size = instruction_size(op);
+            if (remove[read]) {
+                read += size;
+                continue;
+            }
 
-        if (remove[read]) {
+            c[write++] = op;
+            unsigned operand = 1;
+            // Only the first operand of a branch is relocated.
+            if (size > 1 && is_jump_opcode(op)) {
+                c[write++] = offset_map[c[read + operand]];
+                operand++;
+            }
+            for (; operand < size; operand++)
+                c[write++] = c[read + operand];
             read += size;
-            continue;
         }
 
-        // Copy opcode
-        c[write++] = op;
-
-        // Only the first operand is a branch target. Other operands (such
-        // as RECURSE's arity and lexical depth) are data even if their values
-        // happen to equal opcode numbers.
-        for (unsigned j = 1; j < size; j++) {
-            unsigned operand = c[read + j];
-            if (j == 1 && is_jump_opcode(op))
-                operand = operand < len ? offset_map[operand] : final_len;
-            c[write++] = operand;
-        }
-        read += size;
-    }
-
-    code->code_len = write;
-    for (unsigned i = 0; code->source && i + 1 < code->source->line_table_len;
-         i += 2) {
-        unsigned ip = code->source->line_table[i];
-        code->source->line_table[i] = ip < len ? offset_map[ip] : final_len;
+        code->verified = false;
+        code->code_len = write;
+        relocate_source_lines(code->source, offset_map, len, final_len);
     }
 
     free(offset_map);

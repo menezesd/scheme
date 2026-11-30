@@ -23,37 +23,76 @@ static bool compare_exact_reals(unsigned a, unsigned b, int *cmp_out)
         return false;
     }
 
-    GC_GUARD;
-    gc_protect(&a);
-    gc_protect(&b);
+    bool a_rational = IS_RATIONAL(a), b_rational = IS_RATIONAL(b);
+    bool a_negative = is_negative_number(a_rational ? CELL_CAR(a) : a);
+    bool b_negative = is_negative_number(b_rational ? CELL_CAR(b) : b);
+    if (a_negative != b_negative &&
+        (!a_rational || !is_negative_number(CELL_CDR(a))) &&
+        (!b_rational || !is_negative_number(CELL_CDR(b)))) {
+        *cmp_out = a_negative ? -1 : 1;
+        return true;
+    }
 
-    unsigned an, ad, bn, bd;
-    get_rational_cells(a, &an, &ad);
+    if (a_rational && b_rational) {
+        unsigned a_denom = CELL_CDR(a), b_denom = CELL_CDR(b);
+        int64_t ad, bd;
+        bool same_positive_denom = exact_int64_value(a_denom, &ad) && ad > 0 &&
+                                   exact_int64_value(b_denom, &bd) && ad == bd;
+        if (IS_BIGNUM(a_denom) && IS_BIGNUM(b_denom)) {
+            const bignum *left = get_bignum(a_denom);
+            const bignum *right = get_bignum(b_denom);
+            same_positive_denom =
+                left && right && bn_sign(left) > 0 && bn_cmp(left, right) == 0;
+        }
+        if (same_positive_denom &&
+            compare_exact_integers(CELL_CAR(a), CELL_CAR(b), cmp_out))
+            return true;
+    }
+
+    unsigned an = a_rational ? CELL_CAR(a) : a;
+    unsigned ad = a_rational ? CELL_CDR(a) : MAKE_FIXNUM(1);
+    unsigned bn = b_rational ? CELL_CAR(b) : b;
+    unsigned bd = b_rational ? CELL_CDR(b) : MAKE_FIXNUM(1);
+    int64_t a_num, a_den, b_num, b_den;
+    if (exact_int64_value(an, &a_num) && exact_int64_value(ad, &a_den) &&
+        exact_int64_value(bn, &b_num) && exact_int64_value(bd, &b_den)) {
+#if defined(__SIZEOF_INT128__)
+        // A signed 128-bit integer holds every product of two int64_t values.
+        __int128 x = (__int128)a_num * b_den;
+        __int128 y = (__int128)b_num * a_den;
+#else
+        int64_t x, y;
+        if (__builtin_mul_overflow(a_num, b_den, &x) ||
+            __builtin_mul_overflow(b_num, a_den, &y))
+            goto boxed_products;
+#endif
+        *cmp_out = x < y ? -1 : x > y ? 1 : 0;
+        return true;
+    }
+
+#if !defined(__SIZEOF_INT128__)
+boxed_products:;
+#endif
+
+    GC_GUARD;
     gc_protect(&an);
     gc_protect(&ad);
-    get_rational_cells(b, &bn, &bd);
     gc_protect(&bn);
     gc_protect(&bd);
 
-    unsigned left = multiply_cells(an, bd);
-    if (left == TOK_ERROR) {
-        gc_unprotect(6);
+    unsigned left = exact_integer_equals(bd, 1) ? an : multiply_cells(an, bd);
+    if (left == TOK_ERROR)
         return false;
-    }
     gc_protect(&left);
 
-    unsigned right = multiply_cells(bn, ad);
-    if (right == TOK_ERROR) {
-        gc_unprotect(7);
+    unsigned right = exact_integer_equals(ad, 1) ? bn : multiply_cells(bn, ad);
+    if (right == TOK_ERROR)
         return false;
-    }
 
     if (!compare_exact_integers(left, right, cmp_out)) {
-        gc_unprotect(7);
         show_error("comparison: invalid exact integer");
         return false;
     }
-    gc_unprotect(7);
     return true;
 }
 
@@ -71,22 +110,14 @@ static unsigned complex_numeq(unsigned a, unsigned b)
     gc_protect(&br);
     gc_protect(&bi);
 
+    // numeric_compare roots its own argument array.
     unsigned real_args[2] = {ar, br};
-    gc_protect(&real_args[0]);
-    gc_protect(&real_args[1]);
     unsigned real_eq = numeric_compare(2, real_args, CMP_EQ);
-    gc_unprotect(2);
-    if (real_eq == TOK_ERROR || real_eq == ctx.atom_false) {
-        gc_unprotect(6);
+    if (real_eq == TOK_ERROR || real_eq == ctx.atom_false)
         return real_eq;
-    }
 
     unsigned imag_args[2] = {ai, bi};
-    gc_protect(&imag_args[0]);
-    gc_protect(&imag_args[1]);
-    unsigned imag_eq = numeric_compare(2, imag_args, CMP_EQ);
-    gc_unprotect(8);
-    return imag_eq;
+    return numeric_compare(2, imag_args, CMP_EQ);
 }
 
 static bool compare_number_pair(unsigned prev, unsigned curr, cmp_op op,
@@ -166,9 +197,6 @@ static bool compare_number_pair(unsigned prev, unsigned curr, cmp_op op,
 
 unsigned numeric_compare(unsigned argc, unsigned *argv, cmp_op op)
 {
-    GC_GUARD;
-    for (unsigned i = 0; i < argc; i++)
-        gc_protect(&argv[i]);
     if (argc == 0)
         return ctx.atom_true;
 
@@ -177,26 +205,30 @@ unsigned numeric_compare(unsigned argc, unsigned *argv, cmp_op op)
     if (!check_numeric_argv(argc, argv, name))
         return TOK_ERROR;
 
+    unsigned i = 1;
     unsigned first = argv[0];
     int64_t prev_int;
     if (exact_int64_value(first, &prev_int)) {
-        for (unsigned i = 1; i < argc; i++) {
+        for (; i < argc; i++) {
             unsigned c = argv[i];
             int64_t curr;
             if (!exact_int64_value(c, &curr))
-                goto slow_path;
+                break;
             if (!APPLY_CMP_OP(op, prev_int, curr))
                 return ctx.atom_false;
             prev_int = curr;
         }
-        return ctx.atom_true;
     }
+    if (i == argc)
+        return ctx.atom_true;
 
-    slow_path:;
+    GC_GUARD;
+    for (unsigned j = 0; j < argc; j++)
+        gc_protect(&argv[j]);
     // Pair comparison can allocate while converting inexact values or
     // cross-multiplying rationals. Read both operands from rooted argv on
     // every iteration rather than carrying a stale local across a collection.
-    for (unsigned i = 1; i < argc; i++) {
+    for (; i < argc; i++) {
         bool ok;
         if (!compare_number_pair(argv[i - 1], argv[i], op, name, &ok))
             return TOK_ERROR;
