@@ -272,10 +272,37 @@
 (test "nested filter/map terminates" '() (nested-filter-map 100 start-list))
 
 ;; Fold stress
+(test "delete-duplicates handles many distinct elements" 30000
+      (length (delete-duplicates (iota 30000))))
+(test "delete-duplicates! handles many distinct elements" 30000
+      (length (delete-duplicates! (iota 30000))))
+
+(test "make-circular-list handles two million elements" #t
+      (let ((cycle (make-circular-list 2000000 'x)))
+        (eq? (list-tail cycle 2000000) cycle)))
+(test "concatenation handles two million lists" '(#t #t)
+      (let ((chunks (make-list 2000000 '())))
+        (list (null? (concatenate chunks))
+              (null? (concatenate! chunks)))))
+(test "string-append* handles two million strings" ""
+      (string-append* (make-list 2000000 "")))
+(test "string-joiner* handles more than a million strings" ""
+      ((string-joiner*) (make-list 1100000 "")))
+(test "append-map handles more than a million results" '(#t #t)
+      (let ((items (make-list 1100000 #f)))
+        (list (null? (append-map (lambda (x) '()) items))
+              (null? (append-map! (lambda (x) '()) items)))))
+
 (define (fold-stress n)
   (fold + 0 (iota n)))
 
 (test "fold 10000 elements" 49995000 (fold-stress 10000))
+(test "fold-right handles 400000 tuples without stack overflow" 400000
+      (fold-right (lambda (a b acc) (+ acc 1)) 0
+                  (iota 400000) (circular-list 'x)))
+(test "pair-fold-right handles 400000 tuples without stack overflow" 400000
+      (pair-fold-right (lambda (a b acc) (+ acc 1)) 0
+                       (iota 400000) (circular-list 'x)))
 
 ;; Compose many functions
 (define (compose-n n f)

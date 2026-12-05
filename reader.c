@@ -1072,11 +1072,10 @@ static unsigned parse_real_component(const char *s, int radix,
                                       reader_exactness exactness)
 {
     size_t len = strlen(s);
-    // A component must be real: reject a nested imaginary suffix. (Radices
-    // of 19 and up only reach here whole, and 'i' is a digit there.)
+    // A component must be real. Below radix 19, 'i' cannot be a digit and
+    // therefore denotes a nested imaginary suffix.
     if (!len ||
-        ((radix == 2 || radix == 8 || radix == 10 || radix == 16) &&
-         (s[len - 1] == 'i' || s[len - 1] == 'I')))
+        (radix < 19 && (s[len - 1] == 'i' || s[len - 1] == 'I')))
         return ctx.atom_false;
 
     unsigned value;
@@ -1178,15 +1177,26 @@ unsigned parse_number_string(const char *s, int default_radix)
         s += 2;
     }
 
-    // Radices other than 2/8/10/16 come only from string->number's radix
-    // argument (number->string accepts 2-36 too). Support exact integers and
-    // rationals there; in radix 19 and up 'i' is a digit, so complex syntax
-    // would be ambiguous anyway.
-    if (!standard_radix(radix))
-        return parse_real_component(s, radix, exactness);
+    // In radix 19 and above, a trailing 'i' is also an integer digit. Only
+    // treat it as an imaginary suffix if a non-leading sign separates two
+    // components. number->string emits an explicit zero real part for pure
+    // imaginary values in those radices, making its output unambiguous.
+    if (!standard_radix(radix)) {
+        size_t len = strlen(s);
+        if (len <= 1 || (s[len - 1] != 'i' && s[len - 1] != 'I'))
+            return parse_real_component(s, radix, exactness);
+        if (radix >= 19) {
+            bool separated = false;
+            for (size_t i = 1; i < len - 1; i++)
+                if (s[i] == '+' || s[i] == '-')
+                    separated = true;
+            if (!separated)
+                return parse_real_component(s, radix, exactness);
+        }
+    }
 
     const char *polar = strchr(s, '@');
-    if (polar) {
+    if (polar && standard_radix(radix)) {
         GC_GUARD;
         unsigned magnitude = parse_component_slice(
             s, (size_t)(polar - s), radix, exactness, false);
@@ -2576,6 +2586,39 @@ bool reader_port_ungetc(FILE *port, int c)
     ps->line = state.line_before;
     ps->col = state.col_before;
     ps->pos = ftell(port);
+    return true;
+}
+
+bool reader_port_unget_bytes(FILE *port, const char *bytes, size_t length)
+{
+    if (length == 0)
+        return true;
+    const reader_char_state *history;
+    int history_len, pushback_len;
+    if (reader_port == port) {
+        history = reader_history;
+        history_len = reader_history_len;
+        pushback_len = reader_pushback_len;
+    } else {
+        port_reader_state *ps = port_state_find(port);
+        if (!ps)
+            return false;
+        history = ps->history;
+        history_len = ps->history_len;
+        pushback_len = ps->pushback_len;
+    }
+    if (length > (size_t)history_len ||
+        length > (size_t)(READER_PUSHBACK_CAP - pushback_len))
+        return false;
+    for (size_t i = 0; i < length; i++) {
+        if (history[(size_t)history_len - length + i].c !=
+            (unsigned char)bytes[i])
+            return false;
+    }
+    for (size_t i = length; i > 0; i--) {
+        if (!reader_port_ungetc(port, (unsigned char)bytes[i - 1]))
+            return false; // Preflight guarantees this cannot fail.
+    }
     return true;
 }
 

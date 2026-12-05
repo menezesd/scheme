@@ -34,6 +34,8 @@ make test     # Run the Scheme test suite (test.scm) on the bytecode VM
 make test-interpreter # Run the same suite on the CPS interpreter
 make test-c   # Run the C unit tests
 make test-prop # Run the property tests (property_tests.scm)
+make test-numeric-oracle # Check exact arithmetic, float rounding, and complex radices in both engines
+make test-port-readiness # Check nonblocking UTF-8 reads on a blocking pipe in both engines
 make test-r5rs # Run the R5RS conformance tests in both engines
 make test-stress # Run the stress tests (stress_tests.scm)
 make test-repl-exit # Check REPL exit codes and input handling in both engines

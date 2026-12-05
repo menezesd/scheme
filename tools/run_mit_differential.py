@@ -756,6 +756,12 @@ PROBES.extend(mit_library_probes())
 # Probes where vesper deliberately differs from MIT. Keep this list short and
 # justified; each entry is (probe, reason).
 EXPECTED_DEVIATIONS = {
+    # Vesper short-circuits before inspecting the dotted tail. MIT validates
+    # the full input first; dotted lists are outside SRFI-1's input contract.
+    "(any odd? (list-copy '(1 . tail)))":
+        "Vesper returns the first true result without inspecting the tail",
+    "(every even? (list-copy '(1 . tail)))":
+        "Vesper returns the first false result without inspecting the tail",
     # MIT's vector-copy! copies backwards, which corrupts this overlap. R7RS
     # requires the result to be as if the source were copied first.
     "(let ((v (vector 1 2 3 4 5))) (vector-copy! v 0 v 2 5) v)":

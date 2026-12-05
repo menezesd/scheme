@@ -1219,25 +1219,37 @@
 
 ; member and assoc with a comparison procedure. Without one they are the C
 ; equal? searches, which also reject circular lists instead of looping.
+(define (%search-with-comparator obj lst compare who association?)
+  ; Brent's cycle detection checks each item before reporting a cycle, so a
+  ; key in a circular list is still found, just as in the built-in searches.
+  (let loop ((rest lst) (checkpoint lst) (steps 0) (limit 1))
+    (cond ((null? rest) #f)
+          ((not (pair? rest))
+           (error (string-append who (if association?
+                                        ": improper association list"
+                                        ": improper list"))))
+          ((and association? (not (pair? (car rest))))
+           (error (string-append who ": improper association list")))
+          ((compare obj (if association? (caar rest) (car rest)))
+           (if association? (car rest) rest))
+          (else
+           (let ((next (cdr rest)) (new-steps (+ steps 1)))
+             (cond ((eq? next checkpoint)
+                    (error (string-append who ": circular list")))
+                   ((= new-steps limit) (loop next next 0 (* limit 2)))
+                   (else (loop next checkpoint new-steps limit))))))))
+
 (define (member obj lst . maybe-compare)
   (cond ((null? maybe-compare) (%member obj lst))
         ((pair? (cdr maybe-compare)) (error "member: too many arguments"))
         ((null? lst) #f)
         (else
          (let ((compare (%require-procedure "member" (car maybe-compare))))
-           (let loop ((lst lst))
-             (cond ((null? lst) #f)
-                   ((not (pair? lst)) (error "member: improper list"))
-                   ((compare obj (car lst)) lst)
-                   (else (loop (cdr lst)))))))))
+           (%search-with-comparator obj lst compare "member" #f)))))
 
 (define (member-procedure predicate)
   (lambda (obj lst)
-    (let loop ((lst lst))
-      (cond ((null? lst) #f)
-            ((not (pair? lst)) (error "member-procedure: improper list"))
-            ((predicate obj (car lst)) lst)
-            (else (loop (cdr lst)))))))
+    (%search-with-comparator obj lst predicate "member-procedure" #f)))
 
 ; Association list functions
 (define (alist? object)
@@ -1253,12 +1265,7 @@
         ((null? alist) #f)
         (else
          (let ((compare (%require-procedure "assoc" (car maybe-compare))))
-           (let loop ((alist alist))
-             (cond ((null? alist) #f)
-                   ((not (and (pair? alist) (pair? (car alist))))
-                    (error "assoc: improper association list"))
-                   ((compare obj (caar alist)) (car alist))
-                   (else (loop (cdr alist)))))))))
+           (%search-with-comparator obj alist compare "assoc" #t)))))
 
 ;;; ============================================================================
 ;;; Numeric predicates
@@ -1608,7 +1615,7 @@
         (if (%search-list-end? lsts)
             #f
             (let ((next (map cdr lsts)))
-              (if (%search-list-end? next)
+              (if (%search-list-final? next)
                   (apply pred (map car lsts))
                   (or (apply pred (map car lsts))
                       (loop next))))))))
@@ -1623,7 +1630,7 @@
         (if (%search-list-end? lsts)
             #t
             (let ((next (map cdr lsts)))
-              (if (%search-list-end? next)
+              (if (%search-list-final? next)
                   (apply pred (map car lsts))
                   (and (apply pred (map car lsts))
                        (loop next))))))))
@@ -1634,6 +1641,16 @@
   (and (pair? lists)
        (or (null-list? (car lists))
            (%search-list-end? (cdr lists)))))
+
+; Recognize a definite final tuple without raising on an unvisited dotted
+; tail. A preceding improper tail prevents a later empty list from ending the
+; traversal, matching %search-list-end?'s left-to-right checks.
+(define (%search-list-final? lists)
+  (and (pair? lists)
+       (let ((lst (car lists)))
+         (cond ((null? lst) #t)
+               ((pair? lst) (%search-list-final? (cdr lists)))
+               (else #f)))))
 
 ; MIT's folds validate every current tail even if one has already ended.
 ; Map and the other traversals stop inspecting arguments at the first end.
@@ -1689,12 +1706,16 @@
         (if (null? rev)
             acc
             (loop (cdr rev) (proc (car rev) acc))))
-      (let loop ((lists (cons lst more-lists)))
+      ; Collect each tuple before calling proc, then reduce from the right.
+      ; Keeping the tuples on the heap avoids a call frame per element.
+      (let collect ((lists (cons lst more-lists)) (tuples '()))
         (if (%fold-list-end? lists)
-            init
-            (apply proc
-                   (append (map car lists)
-                           (list (loop (map cdr lists)))))))))
+            (let loop ((tuples tuples) (acc init))
+              (if (null? tuples)
+                  acc
+                  (loop (cdr tuples)
+                        (apply proc (append (car tuples) (list acc))))))
+            (collect (map cdr lists) (cons (map car lists) tuples))))))
 
 ; reduce - like fold but uses first element as initial value; returns
 ; ridentity for an empty list (SRFI-1 signature: (reduce f ridentity list))
@@ -1747,11 +1768,33 @@
 
 ; flatten - flatten nested list structure
 (define (flatten lst)
-  (if (pair? lst)
-      (%require-proper-list "flatten" lst))
-  (cond ((null? lst) '())
-        ((not (pair? lst)) (list lst))
-        (else (append (flatten (car lst)) (flatten (cdr lst))))))
+  (let ((active (make-strong-eq-hash-table)))
+    (letrec ((resume
+              (lambda (parents acc)
+                (if (null? parents)
+                    (reverse acc)
+                    (walk (caar parents) (cdar parents) (cdr parents) acc))))
+             (enter
+              (lambda (node parents acc)
+                (cond ((null? node) (resume parents acc))
+                      ((not (pair? node)) (resume parents (cons node acc)))
+                      (else
+                       (%require-proper-list "flatten" node)
+                       (if (hash-table-exists? active node)
+                           (error "flatten: circular structure"))
+                       (hash-table-set! active node #t)
+                       (walk node node parents acc)))))
+             (walk
+              (lambda (rest root parents acc)
+                (if (null? rest)
+                    (begin (hash-table-delete! active root)
+                           (resume parents acc))
+                    (let ((item (car rest)) (next (cdr rest)))
+                      (cond ((null? item) (walk next root parents acc))
+                            ((pair? item)
+                             (enter item (cons (cons next root) parents) acc))
+                            (else (walk next root parents (cons item acc)))))))))
+      (enter lst '() '()))))
 
 ; last - return last element of list
 (define (last lst)
@@ -1805,17 +1848,27 @@
       (error "make-circular-list: too many arguments"))
   (if (= k 0)
       '()
-      (apply circular-list
-             (make-list k (if (null? fill) #f (car fill))))))
+      (let ((items (make-list k (if (null? fill) #f (car fill)))))
+        ; Avoid passing every element as an argument to circular-list: large
+        ; argument lists can overflow the VM stack.
+        (set-cdr! (last-pair items) items)
+        items)))
 
 ; xcons - like cons but with reversed arguments
 (define (xcons d a) (cons a d))
 
 ; cons* - like list but last arg is tail
 (define (cons* first . rest)
-  (if (null? rest)
-      first
-      (cons first (apply cons* rest))))
+  (cond ((null? rest) first)
+        ((null? (cdr rest)) (cons first (car rest)))
+        (else
+         ; Build from the final argument instead of repeatedly applying cons*
+         ; to successively shorter argument lists.
+         (let ((rev (reverse rest)))
+           (let loop ((remaining (cdr rev)) (tail (car rev)))
+             (if (null? remaining)
+                 (cons first tail)
+                 (loop (cdr remaining) (cons (car remaining) tail))))))))
 
 ; make-list - create list of n elements, optionally filled with fill
 (define (make-list n . fill)
@@ -2002,7 +2055,7 @@
 ; concatenate - append all lists in list-of-lists
 (define (concatenate lists)
   (%require-proper-list "concatenate" lists)
-  (apply append lists))
+  (%concatenate lists))
 
 ; append-reverse - (append (reverse rev-head) tail)
 (define (append-reverse rev-head tail)
@@ -2071,12 +2124,14 @@
                         acc
                         (loop (cdr pairs) (proc (car pairs) acc))))
                   (collect (cdr tail) (cons tail pairs))))
-            (let loop ((lists (cons lst more-lists)))
+            (let collect ((lists (cons lst more-lists)) (tuples '()))
               (if (%search-list-end? lists)
-                  init
-                  (apply proc
-                         (append lists
-                                 (list (loop (map cdr lists)))))))))))
+                  (let loop ((tuples tuples) (acc init))
+                    (if (null? tuples)
+                        acc
+                        (loop (cdr tuples)
+                              (apply proc (append (car tuples) (list acc))))))
+                  (collect (map cdr lists) (cons lists tuples))))))))
 
 ; reduce-right - like reduce but right-associative
 (define (reduce-right proc init lst)
@@ -2111,7 +2166,9 @@
     (let loop ((seed seed) (acc tail))
       (if (p seed)
           acc
-          (loop (g seed) (cons (f seed) acc))))))
+          ; Compute the current element before g can mutate the seed.
+          (let ((value (f seed)))
+            (loop (g seed) (cons value acc)))))))
 
 ; append-map - map then append results
 (define (append-map proc lst . lsts)
@@ -2119,7 +2176,7 @@
       '()
       (begin
         (%require-circular-lists "append-map" (cons lst lsts))
-        (apply append (apply map proc lst lsts)))))
+        (concatenate (apply map proc lst lsts)))))
 
 ; append-map! - map then destructively append the resulting lists.
 (define (append-map! proc lst . lsts)
@@ -2127,7 +2184,7 @@
       '()
       (begin
         (%require-circular-lists "append-map!" (cons lst lsts))
-        (apply append! (apply map proc lst lsts)))))
+        (concatenate! (apply map proc lst lsts)))))
 
 ; filter-map - map and filter in one pass over one or more lists.
 (define (filter-map proc lst . more-lists)
@@ -2227,6 +2284,8 @@
         (filter (lambda (y) (not (eq x y))) lst))))
 
 ; delete-duplicates - remove duplicate elements
+(define %delete-duplicates-equal? equal?)
+
 (define (delete-duplicates lst . maybe-eq)
   (if (> (length maybe-eq) 1)
       (error "delete-duplicates: too many arguments"))
@@ -2237,11 +2296,26 @@
         (let ((eq (%require-procedure
                    "delete-duplicates"
                    (if (null? maybe-eq) equal? (car maybe-eq)))))
-          (let loop ((lst lst) (seen '()))
-            (cond ((null? lst) (reverse seen))
-                  ((any (lambda (y) (eq y (car lst))) seen)
-                   (loop (cdr lst) seen))
-                  (else (loop (cdr lst) (cons (car lst) seen)))))))))
+          (if (eq? eq %delete-duplicates-equal?)
+              ; Built-in equal? is pure, so a table avoids comparing each
+              ; element against every earlier one. Preserve the first object.
+              (let ((table (make-equal-hash-table)))
+                (let loop ((rest lst) (seen '()))
+                  (if (null? rest)
+                      (reverse seen)
+                      (let ((value (car rest)))
+                        (if (hash-table-exists? table value)
+                            (loop (cdr rest) seen)
+                            (begin
+                              (hash-table-set! table value #t)
+                              (loop (cdr rest) (cons value seen))))))))
+              ; A custom comparator may have effects and may be asymmetric;
+              ; retain the original argument order and sequence of calls.
+              (let loop ((lst lst) (seen '()))
+                (cond ((null? lst) (reverse seen))
+                      ((any (lambda (y) (eq y (car lst))) seen)
+                       (loop (cdr lst) seen))
+                      (else (loop (cdr lst) (cons (car lst) seen))))))))))
 
 ;;; ============================================================================
 ;;; Additional SRFI-1 Association Lists
@@ -2423,6 +2497,9 @@
 ; replaced by the next argument, matching MIT's destructive behavior.  The
 ; last argument may be any object.
 (define (append! . lists)
+  (%append-lists! lists))
+
+(define (%append-lists! lists)
   (if (pair? lists)
       (let validate ((rest lists))
         (if (pair? (cdr rest))
@@ -2438,18 +2515,25 @@
            (if (null? (cdr lists)) (car lists) (skip (cdr lists))))
           (else
            (let ((result (car lists)))
-             (let attach ((last (last-pair result)) (rest (cdr lists)))
-               (cond ((null? rest) result)
-                     ((null? (car rest)) (attach last (cdr rest)))
-                     (else
-                      (set-cdr! last (car rest))
-                      (attach (if (pair? (car rest)) (last-pair (car rest)) last)
-                              (cdr rest))))))))))
+             (if (null? (cdr lists))
+                 result
+                 (let attach ((last (last-pair result)) (rest (cdr lists)))
+                   (cond ((null? rest) result)
+                         ; The final argument is shared as-is, including a
+                         ; circular list, an atom, or the empty list.
+                         ((null? (cdr rest))
+                          (set-cdr! last (car rest))
+                          result)
+                         ((null? (car rest)) (attach last (cdr rest)))
+                         (else
+                          (set-cdr! last (car rest))
+                          (attach (if (pair? (car rest)) (last-pair (car rest)) last)
+                                  (cdr rest)))))))))))
 
 ; concatenate! - destructive concatenate
 (define (concatenate! list-of-lists)
   (%require-proper-list "concatenate!" list-of-lists)
-  (apply append! list-of-lists))
+  (%append-lists! list-of-lists))
 
 ; reverse! - destructive reverse
 (define (reverse! lst)
@@ -2585,6 +2669,16 @@
         (filter! (lambda (y) (not (eq x y))) lst))))
 
 ; delete-duplicates! - destructive delete-duplicates
+; These keys cannot contain a reference to a pair that this operation rewires.
+(define (%delete-duplicates-stable-keys? lst)
+  (let loop ((rest lst))
+    (or (null? rest)
+        (let ((value (car rest)))
+          (and (or (null? value) (boolean? value) (number? value)
+                   (char? value) (symbol? value) (string? value)
+                   (bytevector? value))
+               (loop (cdr rest)))))))
+
 (define (delete-duplicates! lst . maybe-eq)
   (if (> (length maybe-eq) 1)
       (error "delete-duplicates!: too many arguments"))
@@ -2595,12 +2689,42 @@
         (let ((eq (%require-procedure
                    "delete-duplicates!"
                    (if (null? maybe-eq) equal? (car maybe-eq)))))
-          (let loop ((curr lst))
-            (if (null? curr)
-                lst
-                (begin
-                  (set-cdr! curr (delete! (car curr) (cdr curr) eq))
-                  (loop (cdr curr)))))))))
+          (if (and (eq? eq %delete-duplicates-equal?)
+                   (%delete-duplicates-stable-keys? lst))
+              (let ((table (make-equal-hash-table)) (end (length lst)))
+                ; A duplicate is removed during the pass for its first
+                ; occurrence. Record that pass for each pair; survivors use
+                ; END, after all removal passes. Traverse right-to-left to
+                ; find the next pair still present when each pair is removed.
+                (let collect ((rest lst) (index 0) (entries '()))
+                  (if (null? rest)
+                      (let rebuild ((entries entries) (later '()))
+                        (if (null? entries)
+                            lst
+                            (let* ((entry (car entries)) (pass (car entry))
+                                   (pair (cdr entry)))
+                              (let prune ((later later))
+                                (if (and (pair? later) (< (caar later) pass))
+                                    (prune (cdr later))
+                                    (begin
+                                      (set-cdr! pair (if (null? later) '()
+                                                         (cdar later)))
+                                      (rebuild (cdr entries)
+                                               (cons entry later))))))))
+                      (let* ((value (car rest))
+                             (first (hash-table-ref/default table value #f)))
+                        (if (not first) (hash-table-set! table value index))
+                        (collect (cdr rest) (+ index 1)
+                                 (cons (cons (if first first end) rest)
+                                       entries))))))
+              ; Compound keys can contain the very pairs being modified.
+              ; Custom comparators can also observe each intermediate state.
+              (let loop ((curr lst))
+                (if (null? curr)
+                    lst
+                    (begin
+                      (set-cdr! curr (delete! (car curr) (cdr curr) eq))
+                      (loop (cdr curr))))))))))
 
 ; alist-delete! - destructive alist-delete
 (define (alist-delete! key alist . maybe-eq)
@@ -3450,6 +3574,56 @@
                 (min start (car range))
                 (max end (cdr range)))))))))
 
+; Build canonical ranges from distinct code points.
+(define (%char-set-note-code seen code codes)
+  (if (hash-table-exists? seen code)
+      codes
+      (begin (hash-table-set! seen code #t)
+             (cons code codes))))
+
+(define (%char-set-from-codes codes)
+  (let loop ((codes (list-sort < codes)) (start #f) (end #f) (ranges '()))
+    (cond ((null? codes)
+           (%make-char-set 'ranges
+                           (reverse (if start (cons (cons start end) ranges)
+                                        ranges))))
+          ((not start)
+           (loop (cdr codes) (car codes) (+ (car codes) 1) ranges))
+          ((= (car codes) end)
+           (loop (cdr codes) start (+ end 1) ranges))
+          (else
+           (loop (cdr codes) (car codes) (+ (car codes) 1)
+                 (cons (cons start end) ranges))))))
+
+(define (%char-set-from-string string)
+  (let ((seen (make-strong-eqv-hash-table))
+        (length (string-length string)))
+    (let loop ((i 0) (codes '()))
+      (if (= i length)
+          (%char-set-from-codes codes)
+          (loop (+ i 1)
+                (%char-set-note-code seen
+                                     (char->integer (string-ref string i))
+                                     codes))))))
+
+; Merge arbitrary finite ranges in O(n log n), coalescing touching and
+; overlapping ranges and discarding empty ones.
+(define (%char-set-normalize-ranges ranges)
+  (let loop ((rest (list-sort (lambda (a b) (< (car a) (car b))) ranges))
+             (start #f) (end #f) (out '()))
+    (if (null? rest)
+        (reverse (if start (cons (cons start end) out) out))
+        (let ((a (caar rest)) (b (cdar rest)))
+          (cond ((= a b) (loop (cdr rest) start end out))
+                ((not start) (loop (cdr rest) a b out))
+                ((<= a end) (loop (cdr rest) start (max end b) out))
+                (else (loop (cdr rest) a b (cons (cons start end) out))))))))
+
+(define (%char-set-collect-ranges ranges out)
+  (if (null? ranges)
+      out
+      (%char-set-collect-ranges (cdr ranges) (cons (car ranges) out))))
+
 (define (%char-set-range-element? code element)
   (and (%char-set-range-well-formed? element)
        (>= code (car element))
@@ -3527,12 +3701,7 @@
          (list element)
          (error "char-set: invalid code-point range")))
     ((string? element)
-     (let loop ((i 0) (ranges '()))
-       (if (= i (string-length element))
-           ranges
-           (let ((code (char->integer (string-ref element i))))
-             (loop (+ i 1)
-                   (%char-set-range-insert ranges code (+ code 1)))))))
+     (%char-set-payload (%char-set-from-string element)))
     ((char-set? element)
      (if (eq? (%char-set-kind element) 'ranges)
          (%char-set-payload element)
@@ -3550,14 +3719,10 @@
     (if (null? xs)
         (let loop ((xs elements) (ranges '()))
           (if (null? xs)
-              (%make-char-set 'ranges ranges)
-              (let add ((rs (%char-set-finite-element-range (car xs)))
-                        (out ranges))
-                (if (null? rs)
-                    (loop (cdr xs) out)
-                    (add (cdr rs)
-                         (%char-set-range-insert
-                          out (caar rs) (cdar rs)))))))
+              (%make-char-set 'ranges (%char-set-normalize-ranges ranges))
+              (loop (cdr xs)
+                    (%char-set-collect-ranges
+                     (%char-set-finite-element-range (car xs)) ranges))))
         (if (or (symbol? (car xs))
                 (and (char-set? (car xs))
                      (eq? (%char-set-kind (car xs)) 'predicate)))
@@ -3640,7 +3805,8 @@
               (loop (cdr ranges)
                     (cons (if (= (+ (car range) 1) (cdr range))
                               (car range)
-                              range)
+                              ; Do not expose the set's mutable range pair.
+                              (cons (car range) (cdr range)))
                           out)))))))
 
 (define (char-set=? . sets)
@@ -3706,11 +3872,10 @@
         (if (every %char-set-finite? sets)
             (%make-char-set
              'ranges
-             (fold (lambda (set acc)
-                     (fold (lambda (r acc)
-                             (%char-set-range-insert acc (car r) (cdr r)))
-                           acc (%char-set-payload set)))
-                   '() sets))
+             (%char-set-normalize-ranges
+              (fold (lambda (set acc)
+                      (%char-set-collect-ranges (%char-set-payload set) acc))
+                    '() sets)))
         (%make-char-set 'predicate
                         (lambda (code)
                           (any (lambda (set) (code-point-in-set? code set))
@@ -3964,23 +4129,28 @@
   (%require-proper-list "list->char-set" chars)
   (if (> (length maybe-base) 1)
       (error "list->char-set: too many arguments"))
-  (for-each (lambda (char)
-              (if (not (char? char))
-                  (error "list->char-set: expected character")))
-            chars)
-  (if (null? maybe-base)
-      (apply char-set chars)
-      (char-set-union (car maybe-base) (apply char-set chars))))
+  (let ((seen (make-strong-eqv-hash-table)))
+    (let loop ((rest chars) (codes '()))
+      (if (null? rest)
+          (let ((result (%char-set-from-codes codes)))
+            (if (null? maybe-base)
+                result
+                (char-set-union (car maybe-base) result)))
+          (let ((char (car rest)))
+            (if (not (char? char))
+                (error "list->char-set: expected character"))
+            (loop (cdr rest)
+                  (%char-set-note-code seen (char->integer char) codes)))))))
 
 (define (string->char-set string . maybe-base)
   (if (not (string? string))
       (error "string->char-set: expected string"))
   (if (> (length maybe-base) 1)
       (error "string->char-set: too many arguments"))
-  (if (null? maybe-base)
-      (apply char-set (string->list string))
-      (char-set-union (car maybe-base)
-                      (apply char-set (string->list string)))))
+  (let ((result (%char-set-from-string string)))
+    (if (null? maybe-base)
+        result
+        (char-set-union (car maybe-base) result))))
 
 (define (char-set->list set)
   (%require-char-set "char-set->list" set)
@@ -4001,14 +4171,16 @@
 
 (define (char-set-size set)
   (%require-char-set "char-set-size" set)
-  (let count ((ranges (char-set->code-points set)) (n 0))
-    (if (null? ranges)
-        n
-        (let ((range (car ranges)))
-          (count (cdr ranges)
-                 (+ n (if (integer? range)
-                          1
-                          (- (cdr range) (car range)))))))))
+  (if (%char-set-finite? set)
+      (%char-set-ranges-size (%char-set-payload set))
+      (let count ((ranges (char-set->code-points set)) (n 0))
+        (if (null? ranges)
+            n
+            (let ((range (car ranges)))
+              (count (cdr ranges)
+                     (+ n (if (integer? range)
+                              1
+                              (- (cdr range) (car range))))))))))
 
 (define (char-set-count predicate set)
   (%require-char-set "char-set-count" set)
@@ -4705,7 +4877,7 @@
       (if (not (string? string))
           (error "string-append*: expected a list of strings")))
     strings)
-  (apply string-append strings))
+  (%string-concatenate strings))
 
 (define (string-compare string1 string2 if-eq if-lt if-gt)
   (cond ((string=? string1 string2) (if-eq))
@@ -4915,7 +5087,7 @@
                (write-string (car xs) port)
                (loop (cdr xs) #f))))))))
 
-(define (string-joiner . args)
+(define (%make-string-list-joiner args)
   (check-keyword-args args '(infix prefix suffix) "string-joiner")
   (let ((infix (keyword-arg args 'infix ""))
         (prefix (keyword-arg args 'prefix ""))
@@ -4924,14 +5096,17 @@
             (not (string? prefix))
             (not (string? suffix)))
         (error "string-joiner: infix, prefix, and suffix must be strings"))
-    (lambda strings
+    (lambda (strings)
+      (%require-proper-list "string-joiner*" strings)
       (string-join (map (lambda (s) (string-append prefix s suffix)) strings)
                    infix))))
 
+(define (string-joiner . args)
+  (let ((join (%make-string-list-joiner args)))
+    (lambda strings (join strings))))
+
 (define (string-joiner* . args)
-  (let ((joiner (apply string-joiner args)))
-    (lambda (strings)
-      (apply joiner strings))))
+  (%make-string-list-joiner args))
 
 (define (delimiter-procedure delimiter)
   (cond ((procedure? delimiter) delimiter)
@@ -5838,12 +6013,25 @@
       (fold-left proc (car lst) (cdr lst))))
 
 ; MIT's argument order is (list predicate); the results are any's and
-; every's (the predicate's own true value).
+; every's (the predicate's own true value). MIT checks the successor before
+; applying the predicate, so a dotted final tail remains an error even when
+; the last element would otherwise decide the result.
+(define (%mit-quantify items predicate exists?)
+  (let loop ((rest items))
+    (if (null-list? rest)
+        (not exists?)
+        (let ((next (cdr rest)))
+          (if (null-list? next)
+              (predicate (car rest))
+              (if exists?
+                  (or (predicate (car rest)) (loop next))
+                  (and (predicate (car rest)) (loop next))))))))
+
 (define (there-exists? items predicate)
-  (any predicate items))
+  (%mit-quantify items predicate #t))
 
 (define (for-all? items predicate)
-  (every predicate items))
+  (%mit-quantify items predicate #f))
 
 (define (%list-head who lst k)
   (let loop ((lst lst) (k k) (acc '()))

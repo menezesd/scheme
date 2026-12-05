@@ -1672,10 +1672,11 @@ static unsigned number_to_string_value(unsigned num, int radix,
         if (imag == TOK_ERROR)
             return TOK_ERROR;
         gc_protect(&imag);
-        // Match the writer (and MIT Scheme): omit an exact zero real part
-        // and write an exact unit imaginary part as a bare sign.
+        // Match the writer by omitting an exact zero real part, except where
+        // 'i' is also a radix digit and the zero disambiguates the suffix.
+        // Write an exact unit imaginary part as a bare sign.
         const char *real_text = exact_integer_equals(CELL_CAR(num), 0)
-                                    ? ""
+                                    ? (radix >= 19 ? "0" : "")
                                     : GET_STRING_PTR(real);
         const char *imag_text = GET_STRING_PTR(imag);
         if (exact_integer_equals(CELL_CDR(num), 1))
@@ -1819,6 +1820,8 @@ static unsigned apply_list_primitive(unsigned prim_id, unsigned argc,
         return length_value(argv[0], "length");
     case PAPPEND:
         return prim_append(argc, argv);
+    case PCONCATENATE:
+        return prim_concatenate(argv[0]);
     case PREVERSE:
         return prim_reverse(argc, argv);
     case PLISTCOPY:
@@ -1856,6 +1859,8 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
         return string_set_value(argv[0], argv[1], argv[2], "string-set!");
     case PSTRAPP:
         return prim_string_append(argc, argv);
+    case PSTRINGCONCATENATE:
+        return prim_string_concatenate(argv[0]);
     case PSUBSTR:
         return prim_substring(argc, argv);
     case PSTRSLICE:
@@ -2467,6 +2472,10 @@ static uint64_t scheme_hash(unsigned key)
                    : PRIM_FNV_OFFSET_BASIS;
     case BT_NUM:
     case BT_CHAR:
+    // eq? compares procedure cells of these types by their payloads. Use
+    // the same hash for equal payloads, including when nested in equal keys.
+    case BT_FUNCTION:
+    case BT_BUILTIN:
     // BT_INEXACT belongs in this group: deep_equal (the equal? used by
     // hash_key_equal) compares inexacts by CELL_ID, which holds the double's
     // bit pattern, so hashing by CELL_ID is exactly consistent with it.
@@ -2572,11 +2581,11 @@ static uint64_t hash_key_bounded(unsigned key, unsigned *remaining)
 static uint64_t hash_key_for_table(hash_table_data *ht, unsigned key)
 {
     if (ht->equiv == HASH_EQ)
-        return (IS_FIXNUM(key) || IS_ATOM(key) || IS_NUM(key) || IS_CHAR(key))
+        return eq_compares_payload(key)
                    ? scheme_hash(key)
                    : (uint64_t)key * PRIM_FNV_PRIME;
     if (ht->equiv == HASH_EQV && !is_numeric(key))
-        return (IS_FIXNUM(key) || IS_ATOM(key) || IS_CHAR(key))
+        return eq_compares_payload(key)
                    ? scheme_hash(key)
                    : (uint64_t)key * PRIM_FNV_PRIME;
 
@@ -3371,6 +3380,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PLIST:
     case PLENGTH:
     case PAPPEND:
+    case PCONCATENATE:
     case PREVERSE:
     case PLISTCOPY:
     case PLASTPAIR:
@@ -3449,6 +3459,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTRREF:
     case PSTRSET:
     case PSTRAPP:
+    case PSTRINGCONCATENATE:
     case PSUBSTR:
     case PSTRSLICE:
     case PSTR2SYM:

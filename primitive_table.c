@@ -451,6 +451,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PREADU8FILE] = PRIM("%read-u8-file", 1, 1, BOOTSTRAP | NO_ALLOC),
     [PINTEGERLENGTH] = PRIM("%integer-length", 1, 1, BOOTSTRAP),
     [PLISTCOPY] = PRIM("%list-copy", 1, 1, BOOTSTRAP),
+    [PCONCATENATE] = PRIM("%concatenate", 1, 1, BOOTSTRAP),
+    [PSTRINGCONCATENATE] = PRIM("%string-concatenate", 1, 1, BOOTSTRAP),
     [PVECSPLICE] = PRIM("%quasiquote-vector-splice", 1, 1, BOOTSTRAP),
 
     // Introspection

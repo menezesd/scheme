@@ -249,6 +249,67 @@ static unsigned file_input_ready(FILE *fport, const char *name)
                        (pfd.revents & (POLLIN | POLLHUP | POLLERR)));
 }
 
+// Validate each continuation as it arrives. The first continuation also
+// determines whether a three- or four-byte sequence is overlong, encodes a
+// surrogate, or exceeds Unicode's upper bound.
+static const char *utf8_prefix_error(unsigned char lead, unsigned char byte,
+                                     size_t index)
+{
+    if ((byte & 0xC0) != 0x80)
+        return "invalid UTF-8 continuation byte";
+    if (index == 1 &&
+        ((lead == 0xE0 && byte < 0xA0) ||
+         (lead == 0xED && byte >= 0xA0) ||
+         (lead == 0xF0 && byte < 0x90) ||
+         (lead == 0xF4 && byte >= 0x90)))
+        return "invalid UTF-8 sequence";
+    return NULL;
+}
+
+// Readiness of the first byte is not enough for a UTF-8 character. Inspect
+// up to four bytes without blocking, then restore them so the actual read (or
+// a different operation) sees the original stream unchanged.
+static unsigned file_character_ready(FILE *fport, const char *name)
+{
+    unsigned ready = file_input_ready(fport, name);
+    if (ready != ctx.atom_true)
+        return ready;
+
+    bool had_eof = feof(fport) != 0;
+    int first = reader_port_getc(fport);
+    if (first == EOF) {
+        if (!had_eof && !ferror(fport))
+            clearerr(fport);
+        return ctx.atom_true; // EOF or an error is immediately observable.
+    }
+    char bytes[4];
+    bytes[0] = (char)first;
+    size_t count = 1;
+    size_t width = scheme_utf8_sequence_length((unsigned char)first);
+    if (width == 0)
+        width = 1; // The read will report an invalid leading byte.
+    while (count < width) {
+        ready = file_input_ready(fport, name);
+        if (ready != ctx.atom_true)
+            break;
+        int next = reader_port_getc(fport);
+        if (next == EOF) {
+            if (!had_eof && !ferror(fport))
+                clearerr(fport);
+            break; // A truncated sequence or read error is ready to report.
+        }
+        bytes[count++] = (char)next;
+        if (utf8_prefix_error((unsigned char)first, (unsigned char)next,
+                              count - 1))
+            break; // The reader can report this error without another byte.
+    }
+    if (!reader_port_unget_bytes(fport, bytes, count)) {
+        show_error("%s: could not restore input", name);
+        return TOK_ERROR;
+    }
+    return ready;
+}
+
 static int extract_optional_port(unsigned argc, unsigned *argv,
                                  unsigned argc_with_port, port_dir dir,
                                  FILE **fport, string_port **sport,
@@ -321,6 +382,13 @@ static int read_or_peek_utf8_file_char(FILE *fport, bool peek,
             goto restore_input_pos;
         }
         bytes[i] = (char)c;
+        const char *prefix_error = utf8_prefix_error(
+            (unsigned char)bytes[0], (unsigned char)c, i);
+        if (prefix_error) {
+            *error_msg = prefix_error;
+            *byte_len = i + 1;
+            goto restore_input_pos;
+        }
     }
     size_t offset = 0;
     if (*byte_len == 1) {
@@ -338,11 +406,9 @@ static int read_or_peek_utf8_file_char(FILE *fport, bool peek,
 restore_input_pos:
     // Restore on every path so a failed read leaves the port position
     // untouched; otherwise one bad byte is silently skipped
-    for (size_t i = *byte_len; i > 0; i--) {
-        if (!reader_port_ungetc(fport, (unsigned char)bytes[i - 1])) {
-            *error_msg = "could not restore input";
-            return -1;
-        }
+    if (!reader_port_unget_bytes(fport, bytes, *byte_len)) {
+        *error_msg = "could not restore input";
+        return -1;
     }
     return *error_msg ? -1 : 1;
 }
@@ -792,7 +858,7 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
         if (ptype == 0) {
             if (!require_textual_file_port(fport, "read-char-no-hang"))
                 return TOK_ERROR;
-            unsigned ready = file_input_ready(fport, "read-char-no-hang");
+            unsigned ready = file_character_ready(fport, "read-char-no-hang");
             if (ready != ctx.atom_true)
                 return ready; // #f, or TOK_ERROR
         }
@@ -852,15 +918,11 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
         }
         char encoded[4];
         size_t encoded_len = 0;
-        if (!scheme_utf8_encode_scalar((uint32_t)c, encoded, &encoded_len)) {
-            show_error("unread-char: invalid character");
+        if (!encode_char_utf8(c, encoded, &encoded_len, "unread-char"))
             return TOK_ERROR;
-        }
-        for (size_t i = encoded_len; i > 0; i--) {
-            if (!reader_port_ungetc(fport, (unsigned char)encoded[i - 1])) {
-                show_error("unread-char: character was not most recently read");
-                return TOK_ERROR;
-            }
+        if (!reader_port_unget_bytes(fport, encoded, encoded_len)) {
+            show_error("unread-char: character was not most recently read");
+            return TOK_ERROR;
         }
         return argv[0];
     }
@@ -907,7 +969,7 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
             // String port: never blocks (a char or the eof object is ready)
             return ctx.atom_true;
         }
-        return file_input_ready(fport, "char-ready?");
+        return file_character_ready(fport, "char-ready?");
     }
     case PU8READY: {
         FILE *fport;

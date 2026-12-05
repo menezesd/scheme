@@ -55,6 +55,31 @@ unsigned prim_append(unsigned argc, unsigned *argv)
     return result ? result : last;
 }
 
+// Like append, but consume its arguments from a list without expanding them
+// onto the VM stack. The final element remains shared and may be any object.
+unsigned prim_concatenate(unsigned lists)
+{
+    unsigned count;
+    if (!list_length_checked(lists, &count, "concatenate"))
+        return TOK_ERROR;
+    if (!count)
+        return 0;
+    GC_GUARD;
+    unsigned result = 0, tail = 0;
+    gc_protect(&lists);
+    gc_protect(&result);
+    gc_protect(&tail);
+    while (--count) {
+        if (!list_append_copy(&result, &tail, car(lists), "append"))
+            return TOK_ERROR;
+        lists = cdr(lists);
+    }
+    unsigned last = car(lists);
+    if (tail)
+        cell_set_cdr(tail, last);
+    return result ? result : last;
+}
+
 unsigned prim_reverse(unsigned argc, unsigned *argv)
 {
     (void)argc; // apply_primitive_argv checked the count

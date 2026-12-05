@@ -32,7 +32,7 @@ UBSAN_OBJS = $(SRCS:.c=.ubsan.o)
 UBSAN_CFLAGS = $(DEBUG_CFLAGS) -fsanitize=undefined
 UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
-.PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-r5rs test-stress test-sanitize test-ubsan test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
+.PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
         lint test-fuzz test-lineedit
 
 all: $(TARGET)
@@ -204,6 +204,14 @@ test_unicode_case: test_unicode_case.c $(INTERP_OBJS) unicode_case_test_data.h t
 test-prop: $(TARGET)
 	@./$(TARGET) property_tests.scm
 
+# Independent arbitrary-precision and IEEE-754 checks in both engines.
+test-numeric-oracle: $(TARGET)
+	@python3 tools/test_numeric_oracle.py
+
+# Partial UTF-8 on a blocking pipe must not make no-hang reads block.
+test-port-readiness: $(TARGET)
+	@python3 tools/test_nonblocking_ports.py
+
 # Run R5RS conformance tests (in both VM and interpreter modes)
 test-r5rs: $(TARGET)
 	@for mode in "" "--interpreter"; do \
@@ -364,7 +372,7 @@ test-lineedit: $(TARGET)
 
 # Run all tests, including the UBSan-only smoke path that works on macOS
 # systems where ASan can hang before main.
-test-all: lint test test-interpreter test-c test-prop test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
+test-all: lint test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
 
 clean:
 	rm -f $(OBJS) $(DEBUG_OBJS) $(SAN_OBJS) $(UBSAN_OBJS) $(TARGET) \

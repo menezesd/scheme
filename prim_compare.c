@@ -42,6 +42,18 @@ static bool integer_view_init(integer_view *view, unsigned value)
     return true;
 }
 
+static int integer_view_compare_magnitude(const integer_view *a,
+                                          const integer_view *b)
+{
+    if (a->len != b->len)
+        return a->len < b->len ? -1 : 1;
+    for (size_t i = a->len; i > 0; i--) {
+        if (a->limbs[i - 1] != b->limbs[i - 1])
+            return a->limbs[i - 1] < b->limbs[i - 1] ? -1 : 1;
+    }
+    return 0;
+}
+
 // Generate successive little-endian limbs of (magnitude * factor) << shift.
 // The factor is at most a double's significand (53 bits). Streaming products
 // avoids allocating a temporary bignum even for arbitrarily large rationals.
@@ -215,6 +227,14 @@ static bool compare_exact_reals(unsigned a, unsigned b, int *cmp_out)
     int a_sign = an.sign * ad.sign, b_sign = bn.sign * bd.sign;
     if (a_sign != b_sign || !a_sign) {
         *cmp_out = (a_sign > b_sign) - (a_sign < b_sign);
+        return true;
+    }
+
+    // Equal denominator magnitudes cancel even for noncanonical signs.
+    // Avoid streaming quadratic-size products for large common denominators.
+    if (integer_view_compare_magnitude(&ad, &bd) == 0) {
+        int cmp = integer_view_compare_magnitude(&an, &bn);
+        *cmp_out = a_sign < 0 ? -cmp : cmp;
         return true;
     }
 

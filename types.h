@@ -854,6 +854,8 @@ enum primitive_id {
     PLISTCOPY,
     PVECSPLICE,
     PBYTEVECPREPENDCHUNKS,
+    PCONCATENATE,
+    PSTRINGCONCATENATE,
     PRIM_COUNT // Total number of primitives
 };
 

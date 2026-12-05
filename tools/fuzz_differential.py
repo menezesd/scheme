@@ -102,6 +102,10 @@ def render(node):
 INT, RAT, REAL, BOOL, CHAR, STR, SYM, ILIST, VEC, ANY = (
     "int", "rat", "real", "bool", "char", "str", "sym", "ilist", "vec", "any")
 PRINTABLE = [INT, RAT, REAL, BOOL, CHAR, STR, SYM, ILIST, VEC]
+# Keep later expressions well-typed when a global initializer raises. The
+# error is still reported, but its fallback must match the generator's type.
+GLOBAL_FALLBACK = {INT: "0", RAT: "0", REAL: "0.0", BOOL: "#f",
+                   CHAR: "#\\a", STR: '""', ILIST: "'()", VEC: "'#()"}
 
 FIXNUM_EDGES = ["1073741823", "1073741824", "-1073741824", "2147483647",
                 "2147483648", "-2147483649", "4294967296", "4611686018427387903",
@@ -1432,7 +1436,8 @@ class Gen:
             name = "%sg%d" % (p, self.r.randint(0, 999))
             if any(name in v for v in self.globals.values()):
                 continue
-            forms.append(["define", name, ["%v", ["lambda", [], self.gen(t, env, top)]]])
+            forms.append(["define", name, ["%v", ["lambda", [], self.gen(t, env, top)],
+                                           GLOBAL_FALLBACK[t]]])
             self.globals.setdefault(t, []).append(name)
         if self.chance(0.3):
             h = p + "h"
@@ -1516,11 +1521,12 @@ PRELUDE = """\
       (with-exception-handler
         (lambda (e) (%show-error e) (newline) (k #f))
         (lambda () (write (thunk)) (newline))))))
-(define (%v thunk)
+(define (%v thunk . fallback)
   (call-with-current-continuation
     (lambda (k)
       (with-exception-handler
-        (lambda (e) (display "define: ") (%show-error e) (newline) (k 'failed))
+        (lambda (e) (display "define: ") (%show-error e) (newline)
+          (k (if (null? fallback) 'failed (car fallback))))
         thunk))))
 (define (%begin n) (newline) (display "@@") (display n) (newline))
 """

@@ -41,6 +41,10 @@ int reader_port_peekc(FILE *port);
 // Returns false if the byte cannot be restored.
 bool reader_port_ungetc(FILE *port, int c);
 
+// Restore a byte sequence atomically, only if all bytes match recent input
+// and the entire sequence fits in the pushback buffer.
+bool reader_port_unget_bytes(FILE *port, const char *bytes, size_t length);
+
 // Discard saved reader state for a port before closing it
 void reader_forget_port(FILE *port);
 

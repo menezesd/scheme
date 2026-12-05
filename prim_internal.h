@@ -1393,6 +1393,7 @@ unsigned string_compare(unsigned argc, unsigned *argv, cmp_op op,
 
 // List operations (prim_list.c)
 unsigned prim_append(unsigned argc, unsigned *argv);
+unsigned prim_concatenate(unsigned lists);
 unsigned prim_reverse(unsigned argc, unsigned *argv);
 // PCAAR..PCDDDDR
 unsigned prim_cxr(unsigned prim_id, unsigned argc, unsigned *argv);
@@ -1403,6 +1404,7 @@ unsigned prim_list_ref(unsigned argc, unsigned *argv);
 
 // String operations (prim_string.c)
 unsigned prim_string_append(unsigned argc, unsigned *argv);
+unsigned prim_string_concatenate(unsigned strings);
 unsigned prim_substring(unsigned argc, unsigned *argv);
 unsigned prim_string_slice(unsigned argc, unsigned *argv);
 unsigned string_foldcase_non_ascii(const char *s);

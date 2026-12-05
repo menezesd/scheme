@@ -298,6 +298,178 @@ TEST(equal_hash_table_handles_cyclic_numeric_payload)
     PASS();
 }
 
+TEST(nonblocking_file_character_readiness_waits_for_utf8)
+{
+    int fds[2];
+    ASSERT(pipe(fds) == 0);
+    int flags = fcntl(fds[0], F_GETFL);
+    ASSERT(flags >= 0 && fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) == 0);
+    FILE *input = fdopen(fds[0], "r");
+    ASSERT(input != NULL);
+    GC_GUARD;
+    unsigned port = make_file_port_cell(input, false, true, true, BT_INPORT,
+                                        "test input");
+    ASSERT(port != TOK_ERROR);
+    gc_protect(&port);
+    unsigned args[] = {port};
+    const unsigned char scalar[] = {0xF0, 0x9F, 0x98, 0x80};
+    ASSERT(write(fds[1], scalar, 1) == 1);
+    ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_false);
+    ASSERT_EQ(apply_primitive_argv(PREADCHARNOHANG, 1, args), ctx.atom_false);
+    ASSERT(write(fds[1], scalar + 1, 2) == 2);
+    ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_false);
+    ASSERT_EQ(apply_primitive_argv(PREADCHARNOHANG, 1, args), ctx.atom_false);
+    ASSERT(write(fds[1], scalar + 3, 1) == 1);
+    ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_true);
+    unsigned value = apply_primitive_argv(PREADCHARNOHANG, 1, args);
+    ASSERT(IS_CHAR(value) && GET_CHAR_CODE(value) == 0x1F600);
+    gc_protect(&value);
+    args[0] = port; // Allocating the character can move the port.
+    ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_false);
+    ASSERT_EQ(apply_primitive_argv(PREADCHARNOHANG, 1, args), ctx.atom_false);
+    unsigned unread_args[] = {value, port};
+    ASSERT_EQ(apply_primitive_argv(PUNREADCHAR, 2, unread_args), value);
+    ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_true);
+    value = apply_primitive_argv(PREADCHARNOHANG, 1, args);
+    ASSERT(IS_CHAR(value) && GET_CHAR_CODE(value) == 0x1F600);
+    args[0] = port;
+
+    const struct {
+        unsigned char bytes[4];
+        size_t length;
+        int scalar;
+    } boundaries[] = {
+        {{0xE0, 0xA0, 0x80}, 3, 0x0800},
+        {{0xED, 0x9F, 0xBF}, 3, 0xD7FF},
+        {{0xEE, 0x80, 0x80}, 3, 0xE000},
+        {{0xF0, 0x90, 0x80, 0x80}, 4, 0x10000},
+        {{0xF4, 0x8F, 0xBF, 0xBF}, 4, 0x10FFFF},
+    };
+    for (unsigned i = 0; i < sizeof(boundaries) / sizeof(*boundaries); i++) {
+        ASSERT(write(fds[1], boundaries[i].bytes, boundaries[i].length) ==
+               (ssize_t)boundaries[i].length);
+        ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_true);
+        value = apply_primitive_argv(PREADCHARNOHANG, 1, args);
+        ASSERT(IS_CHAR(value) && GET_CHAR_CODE(value) == boundaries[i].scalar);
+        args[0] = port;
+    }
+
+    // Invalid prefixes are already errors even while the writer stays open.
+    // They must not require more bytes, and a failed read must restore them.
+    const unsigned char invalid[][2] = {
+        {0xF0, '('}, {0xE0, 0x80}, {0xED, 0xA0},
+        {0xF0, 0x80}, {0xF4, 0x90},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+        ASSERT(write(fds[1], invalid[i], 2) == 2);
+        ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_true);
+        ASSERT_EQ(apply_primitive_argv(PREADCHARNOHANG, 1, args), TOK_ERROR);
+        ASSERT_STR_EQ(ctx.last_error,
+                      i == 0 ? "read-char-no-hang: invalid UTF-8 continuation byte"
+                             : "read-char-no-hang: invalid UTF-8 sequence");
+        ASSERT_EQ(reader_port_pending_bytes(input), 2);
+        ASSERT_EQ(reader_port_getc(input), invalid[i][0]);
+        ASSERT_EQ(reader_port_getc(input), invalid[i][1]);
+    }
+
+    // A truncated character at EOF is ready: the read reports an error
+    // without blocking and without consuming the incomplete bytes.
+    ASSERT(write(fds[1], scalar, 2) == 2);
+    ASSERT(close(fds[1]) == 0);
+    ASSERT_EQ(apply_primitive_argv(PCHARREADY, 1, args), ctx.atom_true);
+    ASSERT_EQ(apply_primitive_argv(PREADCHARNOHANG, 1, args), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "read-char-no-hang: truncated UTF-8 sequence");
+    ASSERT_EQ(apply_primitive_argv(PREADCHARNOHANG, 1, args), TOK_ERROR);
+    ASSERT_EQ(apply_primitive_argv(PCLOSEINPUT, 1, args), 0);
+    PASS();
+}
+
+TEST(equivalent_procedure_cells_work_as_hash_keys)
+{
+    GC_GUARD;
+    unsigned first = mk_primop(PPLUS), second = 0, table = 0;
+    gc_protect(&first);
+    gc_protect(&second);
+    gc_protect(&table);
+    second = mk_primop(PPLUS);
+    ASSERT(first != second);
+    ASSERT(values_eq(first, second));
+    ASSERT(deep_equal(first, second));
+
+    const unsigned makers[] = {PMAKEEQHASHTABLE, PMAKEEQVHASHTABLE,
+                               PMAKEEQUALHASHTABLE};
+    for (unsigned i = 0; i < sizeof(makers) / sizeof(*makers); i++) {
+        table = apply_primitive_argv(makers[i], 0, NULL);
+        ASSERT(IS_HASHTABLE(table));
+        unsigned args[] = {table, first, MAKE_FIXNUM(123)};
+        int64_t first_hash, second_hash;
+        ASSERT(exact_int64_value(apply_primitive_argv(PHASHTABLEHASH, 2, args),
+                                 &first_hash));
+        args[0] = table;
+        args[1] = second;
+        ASSERT(exact_int64_value(apply_primitive_argv(PHASHTABLEHASH, 2, args),
+                                 &second_hash));
+        ASSERT_EQ(first_hash, second_hash);
+        args[0] = table;
+        args[1] = first;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        args[1] = second;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(123));
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEEXISTS, 2, args), ctx.atom_true);
+        gc(0);
+        args[0] = table;
+        args[1] = second;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(123));
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEDELETE, 2, args), 0);
+        unsigned size = apply_primitive_argv(PHASHTABLESIZE, 1, args);
+        ASSERT(IS_NUM(size) && CELL_ID(size) == 0);
+    }
+
+    // equal? and equal-keyed tables also compare procedures nested in data.
+    unsigned left = alloc_cons(first, 0), right = 0;
+    gc_protect(&left);
+    gc_protect(&right);
+    right = alloc_cons(second, 0);
+    ASSERT(deep_equal(left, right));
+    table = apply_primitive_argv(PMAKEEQUALHASHTABLE, 0, NULL);
+    unsigned args[] = {table, left, MAKE_FIXNUM(42)};
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+    args[1] = right;
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(42));
+
+    first = make_typed_cell(BT_FUNCTION, MAKE_FIXNUM(1), MAKE_FIXNUM(2));
+    second = make_typed_cell(BT_FUNCTION, MAKE_FIXNUM(1), MAKE_FIXNUM(2));
+    ASSERT(values_eq(first, second));
+    ASSERT(deep_equal(first, second));
+    for (unsigned i = 0; i < sizeof(makers) / sizeof(*makers); i++) {
+        table = apply_primitive_argv(makers[i], 0, NULL);
+        args[0] = table;
+        args[1] = first;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        args[1] = second;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(42));
+    }
+
+    // Closure payloads are heap references and change when their children
+    // move. Rehashing after collection must use the updated payload.
+    left = alloc_cons(MAKE_FIXNUM(1), 0);
+    right = alloc_cons(MAKE_FIXNUM(2), 0);
+    first = make_typed_cell(BT_FUNCTION, left, right);
+    second = make_typed_cell(BT_FUNCTION, left, right);
+    for (unsigned i = 0; i < sizeof(makers) / sizeof(*makers); i++) {
+        table = apply_primitive_argv(makers[i], 0, NULL);
+        args[0] = table;
+        args[1] = first;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        gc(0);
+        args[0] = table;
+        args[1] = second;
+        ASSERT(values_eq(first, second));
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(42));
+    }
+    PASS();
+}
+
 TEST(utf8_cursor_distinguishes_reused_buffer_addresses)
 {
     char *buffer = checked_string_copy_len("a𝄞b", sizeof("a𝄞b") - 1);
@@ -1550,6 +1722,45 @@ TEST(numeric_comparison_roots_middle_argument_across_gc)
     PASS();
 }
 
+TEST(large_binding_lists_preserve_validation_order)
+{
+    GC_GUARD;
+    unsigned bindings = 0, binding = 0, symbol = 0;
+    gc_protect(&bindings);
+    gc_protect(&binding);
+    gc_protect(&symbol);
+    for (int i = 39; i >= 0; i--) {
+        char name[32];
+        snprintf(name, sizeof(name), "binding-validation-%d", i);
+        int id = intern(name);
+        symbol = alloc();
+        CELL_TYPE(symbol) = BT_ATOM;
+        CELL_ID(symbol) = id;
+        binding = alloc_cons(MAKE_FIXNUM(i), 0);
+        binding = alloc_cons(symbol, binding);
+        bindings = alloc_cons(binding, bindings);
+    }
+    ASSERT(binding_list_valid(bindings, "let"));
+    unsigned last = bindings;
+    for (unsigned i = 0; i < 39; i++)
+        last = cdr(last);
+    unsigned first_binding = car(bindings), last_binding = car(last);
+    cell_set_car(last_binding, car(first_binding));
+    ASSERT(!binding_list_valid(bindings, "let"));
+    ASSERT_STR_EQ(ctx.last_error, "let: duplicate binding");
+    ASSERT(binding_list_valid(bindings, "let*"));
+
+    // A duplicate at the first binding precedes a malformed later binding.
+    cell_set_cdr(last_binding, MAKE_FIXNUM(7));
+    ASSERT(!binding_list_valid(bindings, "let"));
+    ASSERT_STR_EQ(ctx.last_error, "let: duplicate binding");
+    // But a malformed first binding takes precedence over that duplicate.
+    cell_set_cdr(first_binding, MAKE_FIXNUM(7));
+    ASSERT(!binding_list_valid(bindings, "let"));
+    ASSERT_STR_EQ(ctx.last_error, "let: invalid binding syntax");
+    PASS();
+}
+
 TEST(numeric_comparison_streams_the_slow_suffix_after_an_integer_prefix)
 {
     GC_GUARD;
@@ -1627,31 +1838,33 @@ TEST(large_rational_pairs_stream_cross_products)
         "340282366920938463463374607431768211454",
         "-340282366920938463463374607431768211455",
         "99999999999999999999999999999999999999999999999999999999999999999999",
-        "1"
+        "1",
+        "340282366920938463463374607431768211453"
     };
     const char *denominators[] = {
         "340282366920938463463374607431768211457",
         "340282366920938463463374607431768211455",
         "340282366920938463463374607431768211457",
         "100000000000000000000000000000000000001",
-        "99999999999999999999999999999999999999999999999999999999999999999999"
+        "99999999999999999999999999999999999999999999999999999999999999999999",
+        "340282366920938463463374607431768211457"
     };
-    unsigned values[5] = {0};
-    for (unsigned i = 0; i < 5; i++)
+    unsigned values[6] = {0};
+    for (unsigned i = 0; i < 6; i++)
         gc_protect(&values[i]);
     unsigned n = 0, d = 0, left = 0, right = 0;
     gc_protect(&n);
     gc_protect(&d);
     gc_protect(&left);
     gc_protect(&right);
-    for (unsigned i = 0; i < 5; i++) {
+    for (unsigned i = 0; i < 6; i++) {
         n = store_bignum(bn_from_string(numerators[i], 10));
         d = store_bignum(bn_from_string(denominators[i], 10));
         values[i] = normalize_rational_cells(n, d);
         ASSERT(IS_RATIONAL(values[i]));
     }
-    for (unsigned i = 0; i < 5; i++) {
-        for (unsigned j = 0; j < 5; j++) {
+    for (unsigned i = 0; i < 6; i++) {
+        for (unsigned j = 0; j < 6; j++) {
             left = multiply_cells(CELL_CAR(values[i]), CELL_CDR(values[j]));
             right = multiply_cells(CELL_CAR(values[j]), CELL_CDR(values[i]));
             int cmp;
@@ -1667,6 +1880,35 @@ TEST(large_rational_pairs_stream_cross_products)
                 ASSERT_EQ(ctx.minor_gc_count, minor);
                 ASSERT_EQ(ctx.major_gc_count, major);
             }
+        }
+    }
+    PASS();
+}
+
+TEST(rational_common_denominator_handles_noncanonical_signs)
+{
+    GC_GUARD;
+    unsigned values[4] = {0};
+    for (unsigned i = 0; i < 4; i++)
+        gc_protect(&values[i]);
+    const int nums[] = {2, -3, -2, 3};
+    const int dens[] = {5, -5, 5, -5};
+    for (unsigned i = 0; i < 4; i++) {
+        values[i] = alloc();
+        CELL_TYPE(values[i]) = BT_RATIONAL;
+        CELL_CAR(values[i]) = MAKE_FIXNUM(nums[i]);
+        CELL_CDR(values[i]) = MAKE_FIXNUM(dens[i]);
+    }
+    const int ranks[] = {2, 3, 1, 0};
+    for (unsigned i = 0; i < 4; i++) {
+        for (unsigned j = 0; j < 4; j++) {
+            unsigned args[] = {values[i], values[j]};
+            unsigned nursery = ctx.nursery_ptr;
+            ASSERT_EQ(numeric_compare(2, args, CMP_LT),
+                      ranks[i] < ranks[j] ? ctx.atom_true : ctx.atom_false);
+            ASSERT_EQ(numeric_compare(2, args, CMP_EQ),
+                      ranks[i] == ranks[j] ? ctx.atom_true : ctx.atom_false);
+            ASSERT_EQ(ctx.nursery_ptr, nursery);
         }
     }
     PASS();
@@ -8154,6 +8396,8 @@ int main(void)
     RUN_TEST(malformed_symbol_payload_is_safe);
     RUN_TEST(out_of_range_value_is_not_a_cell);
     RUN_TEST(equal_hash_table_handles_cyclic_numeric_payload);
+    RUN_TEST(nonblocking_file_character_readiness_waits_for_utf8);
+    RUN_TEST(equivalent_procedure_cells_work_as_hash_keys);
     RUN_TEST(string_slice_set_survives_an_exhausted_nursery);
     RUN_TEST(string_set_of_existing_scalar_keeps_buffers_registered);
     RUN_TEST(string_port_sync_distinguishes_reused_buffer_addresses);
@@ -8225,9 +8469,11 @@ int main(void)
     RUN_TEST(list_append_builds_list);
     RUN_TEST(list_append_copy_preserves_old_to_young_link);
     RUN_TEST(numeric_comparison_roots_middle_argument_across_gc);
+    RUN_TEST(large_binding_lists_preserve_validation_order);
     RUN_TEST(numeric_comparison_streams_the_slow_suffix_after_an_integer_prefix);
     RUN_TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap);
     RUN_TEST(large_rational_pairs_stream_cross_products);
+    RUN_TEST(rational_common_denominator_handles_noncanonical_signs);
     RUN_TEST(mixed_numeric_comparisons_are_exact_and_allocation_free);
     RUN_TEST(append_primitive_roots_arguments_across_gc);
 

@@ -211,6 +211,33 @@ static bool bn_is_even(const bignum *a)
 static unsigned exact_rational_round(unsigned x, round_mode mode,
                                      const char *name)
 {
+    int64_t small_num, small_den;
+    if (exact_int64_value(CELL_CAR(x), &small_num) &&
+        exact_int64_value(CELL_CDR(x), &small_den)) {
+        if (small_den <= 0) {
+            show_error("%s: invalid rational", name);
+            return TOK_ERROR;
+        }
+        int64_t quotient = small_num / small_den;
+        int64_t remainder = small_num % small_den;
+        if (remainder) {
+            if (mode == ROUND_FLOOR && remainder < 0)
+                quotient--;
+            else if (mode == ROUND_CEILING && remainder > 0)
+                quotient++;
+            else if (mode == ROUND_NEAREST) {
+                // |remainder| < small_den <= INT64_MAX, so both the
+                // negation and the subtraction are safe even for INT64_MIN.
+                int64_t magnitude = remainder < 0 ? -remainder : remainder;
+                int64_t complement = small_den - magnitude;
+                if (magnitude > complement ||
+                    (magnitude == complement && quotient % 2 != 0))
+                    quotient += remainder < 0 ? -1 : 1;
+            }
+        }
+        return store(quotient);
+    }
+
     bignum *num = to_bignum(CELL_CAR(x));
     bignum *den = to_bignum(CELL_CDR(x));
     bignum *rem = NULL;

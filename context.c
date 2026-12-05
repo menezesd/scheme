@@ -3033,10 +3033,51 @@ bool lambda_params_valid(unsigned params)
     return lambda_params_validate(params, NULL, NULL);
 }
 
+typedef struct {
+    int64_t id;
+    unsigned position;
+} binding_name_position;
+
+static int compare_binding_name_positions(const void *lhs, const void *rhs)
+{
+    const binding_name_position *a = lhs, *b = rhs;
+    if (a->id != b->id)
+        return a->id < b->id ? -1 : 1;
+    return (a->position > b->position) - (a->position < b->position);
+}
+
 bool binding_list_valid(unsigned bindings, const char *name)
 {
-    if (!list_length_checked(bindings, NULL, name))
+    unsigned count;
+    if (!list_length_checked(bindings, &count, name))
         return false;
+    bool check_duplicates = strcmp(name, "let*") != 0;
+    unsigned first_duplicate = UINT_MAX;
+    bool indexed = false;
+    // Preserve the first duplicate's position, so malformed earlier
+    // bindings still produce the same error as the simple forward walk.
+    if (check_duplicates && count >= 32) {
+        binding_name_position *names = checked_malloc_array(count, sizeof(*names));
+        if (names) {
+            unsigned used = 0, position = 0;
+            FORLIST(b, bindings) {
+                unsigned binding = car(b);
+                if (IS_PAIR(binding) && IS_ATOM(car(binding)))
+                    names[used++] = (binding_name_position){
+                        CELL_ID(car(binding)), position};
+                position++;
+            }
+            qsort(names, used, sizeof(*names), compare_binding_name_positions);
+            for (unsigned i = 1; i < used; i++) {
+                if (names[i - 1].id == names[i].id &&
+                    names[i - 1].position < first_duplicate)
+                    first_duplicate = names[i - 1].position;
+            }
+            free(names);
+            indexed = true;
+        }
+    }
+    unsigned position = 0;
     FORLIST(b, bindings) {
         unsigned binding = car(b);
         unsigned len = 0;
@@ -3046,7 +3087,11 @@ bool binding_list_valid(unsigned bindings, const char *name)
             show_error("%s: invalid binding syntax", name);
             return false;
         }
-        if (strcmp(name, "let*") != 0) {
+        if (check_duplicates && indexed && position == first_duplicate) {
+            show_error("%s: duplicate binding", name);
+            return false;
+        }
+        if (check_duplicates && !indexed) {
             int64_t id = CELL_ID(car(binding));
             for (unsigned rest = cdr(b); rest; rest = cdr(rest)) {
                 unsigned other = car(rest);
@@ -3057,6 +3102,7 @@ bool binding_list_valid(unsigned bindings, const char *name)
                 }
             }
         }
+        position++;
     }
     return true;
 }
@@ -3530,6 +3576,8 @@ static bool deep_equal_seen(unsigned a, unsigned b, equal_seen_set *seen)
         case BT_CHAR:
         case BT_ATOM:
         case BT_INEXACT:
+        case BT_FUNCTION:
+        case BT_BUILTIN:
             result = CELL_ID(a) == CELL_ID(b);
             break;
         case BT_BIGNUM:
@@ -3646,6 +3694,8 @@ bool deep_equal(unsigned a, unsigned b)
     case BT_CHAR:
     case BT_ATOM:
     case BT_INEXACT:
+    case BT_FUNCTION:
+    case BT_BUILTIN:
         return CELL_ID(a) == CELL_ID(b);
     case BT_STRING:
         return equal_string_contents(a, b);

@@ -1464,6 +1464,27 @@ TEST(first_character_read_can_be_unread_before_a_datum_read)
     PASS();
 }
 
+TEST(port_byte_sequence_pushback_is_atomic)
+{
+    char data[] = {(char)0xCE, (char)0xBB, 'X'};
+    const char wrong[] = {(char)0xC2, (char)0xBB};
+    const char correct[] = {(char)0xCE, (char)0xBB};
+    FILE *port = fmemopen(data, sizeof(data), "r");
+    ASSERT(port != NULL);
+    ASSERT_EQ(reader_port_getc(port), 0xCE);
+    ASSERT_EQ(reader_port_getc(port), 0xBB);
+    ASSERT(!reader_port_unget_bytes(port, wrong, sizeof(wrong)));
+    ASSERT_EQ(reader_port_pending_bytes(port), 0);
+    ASSERT(reader_port_unget_bytes(port, correct, sizeof(correct)));
+    ASSERT_EQ(reader_port_pending_bytes(port), 2);
+    ASSERT_EQ(reader_port_getc(port), 0xCE);
+    ASSERT_EQ(reader_port_getc(port), 0xBB);
+    ASSERT_EQ(reader_port_getc(port), 'X');
+    reader_forget_port(port);
+    fclose(port);
+    PASS();
+}
+
 TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten)
 {
     FILE *first = fmemopen((void *)"ab", 2, "r");
@@ -1935,6 +1956,7 @@ int main(void)
     RUN_TEST(reader_tracks_line);
     RUN_TEST(reader_preserves_multi_char_pushback_across_port_reads);
     RUN_TEST(first_character_read_can_be_unread_before_a_datum_read);
+    RUN_TEST(port_byte_sequence_pushback_is_atomic);
     RUN_TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten);
     RUN_TEST(read_trailing_dot_decimal);
     RUN_TEST(read_labeled_booleans_stay_booleans);

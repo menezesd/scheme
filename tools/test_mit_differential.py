@@ -3,6 +3,7 @@
 import contextlib
 import io
 import subprocess
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -69,6 +70,25 @@ class DifferentialComparisonTests(unittest.TestCase):
         self.assertEqual(fuzzer.signature(engines, mit=True), ('error', 'value'))
         engines['mit'] = result('1.\n<error>\n')
         self.assertIsNone(fuzzer.signature(engines, mit=True))
+
+    def test_fuzzer_failed_initializers_keep_global_types(self):
+        predicates = {fuzzer.INT: 'exact-integer?', fuzzer.RAT: 'rational?',
+                      fuzzer.REAL: 'inexact?', fuzzer.BOOL: 'boolean?',
+                      fuzzer.CHAR: 'char?', fuzzer.STR: 'string?',
+                      fuzzer.ILIST: 'list?', fuzzer.VEC: 'vector?'}
+        expressions = [
+            f"(write ({predicate} (%v (lambda () (error \"bad initializer\")) {fuzzer.GLOBAL_FALLBACK[kind]}))) (newline)"
+            for kind, predicate in predicates.items()
+        ]
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.scm') as source:
+            source.write(fuzzer.PRELUDE + '\n'.join(expressions))
+            source.flush()
+            for engine in ([], ['--interpreter']):
+                with self.subTest(engine=engine):
+                    result = subprocess.run([fuzzer.VESPER, *engine, source.name],
+                                            text=True, capture_output=True, check=True)
+                    self.assertEqual(result.stdout.count('define: <error '), len(predicates))
+                    self.assertEqual(result.stdout.count('\n#t\n'), len(predicates))
 
 
 if __name__ == '__main__':

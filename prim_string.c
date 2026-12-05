@@ -79,6 +79,42 @@ unsigned prim_string_append(unsigned argc, unsigned *argv)
     return make_string_immutable_owned(result);
 }
 
+// Concatenate a list directly, without expanding it into VM arguments.
+unsigned prim_string_concatenate(unsigned strings)
+{
+    unsigned count;
+    if (!list_length_checked(strings, &count, "string-append*"))
+        return TOK_ERROR;
+    size_t total = 0;
+    unsigned rest = strings;
+    for (unsigned i = 0; i < count; i++, rest = cdr(rest)) {
+        const char *s = require_string_ptr(car(rest), "string-append*");
+        if (!s)
+            return TOK_ERROR;
+        size_t length = *s ? scheme_utf8_byte_length(s) : 0;
+        if (length > SIZE_MAX - total - 1) {
+            show_error("string-append*: result too large");
+            return TOK_ERROR;
+        }
+        total += length;
+    }
+    char *result = checked_malloc_flex(0, total + 1, 1);
+    if (!result) {
+        show_error("string-append*: out of memory");
+        return TOK_ERROR;
+    }
+    char *pos = result;
+    rest = strings;
+    for (unsigned i = 0; i < count; i++, rest = cdr(rest)) {
+        const char *s = GET_STRING_PTR(car(rest));
+        size_t length = *s ? scheme_utf8_byte_length(s) : 0;
+        memcpy(pos, s, length);
+        pos += length;
+    }
+    *pos = '\0';
+    return make_string_immutable_owned(result);
+}
+
 static bool utf8_decode_next_codepoint_string(const char *s, size_t byte_len,
                                               size_t *offset,
                                               uint32_t *codepoint,
