@@ -1550,7 +1550,7 @@ TEST(numeric_comparison_roots_middle_argument_across_gc)
     PASS();
 }
 
-TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix)
+TEST(numeric_comparison_streams_the_slow_suffix_after_an_integer_prefix)
 {
     GC_GUARD;
     unsigned args[] = {MAKE_FIXNUM(-1), MAKE_FIXNUM(0), 0, 0, 0};
@@ -1572,7 +1572,7 @@ TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix)
     ctx.nursery_ptr =
         (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
     ASSERT_EQ(numeric_compare(5, args, CMP_LT), ctx.atom_true);
-    ASSERT(ctx.minor_gc_count > collections);
+    ASSERT_EQ(ctx.minor_gc_count, collections);
     ASSERT(IS_INEXACT(args[2]));
     ASSERT(IS_RATIONAL(args[3]));
     ASSERT(IS_RATIONAL(args[4]));
@@ -1616,6 +1616,59 @@ TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap)
     ASSERT_EQ(ctx.nursery_ptr, nursery);
     vm_free(&vm);
     code_free(code);
+    PASS();
+}
+
+TEST(large_rational_pairs_stream_cross_products)
+{
+    GC_GUARD;
+    const char *numerators[] = {
+        "340282366920938463463374607431768211455",
+        "340282366920938463463374607431768211454",
+        "-340282366920938463463374607431768211455",
+        "99999999999999999999999999999999999999999999999999999999999999999999",
+        "1"
+    };
+    const char *denominators[] = {
+        "340282366920938463463374607431768211457",
+        "340282366920938463463374607431768211455",
+        "340282366920938463463374607431768211457",
+        "100000000000000000000000000000000000001",
+        "99999999999999999999999999999999999999999999999999999999999999999999"
+    };
+    unsigned values[5] = {0};
+    for (unsigned i = 0; i < 5; i++)
+        gc_protect(&values[i]);
+    unsigned n = 0, d = 0, left = 0, right = 0;
+    gc_protect(&n);
+    gc_protect(&d);
+    gc_protect(&left);
+    gc_protect(&right);
+    for (unsigned i = 0; i < 5; i++) {
+        n = store_bignum(bn_from_string(numerators[i], 10));
+        d = store_bignum(bn_from_string(denominators[i], 10));
+        values[i] = normalize_rational_cells(n, d);
+        ASSERT(IS_RATIONAL(values[i]));
+    }
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned j = 0; j < 5; j++) {
+            left = multiply_cells(CELL_CAR(values[i]), CELL_CDR(values[j]));
+            right = multiply_cells(CELL_CAR(values[j]), CELL_CDR(values[i]));
+            int cmp;
+            ASSERT(compare_exact_integers(left, right, &cmp));
+            for (unsigned op = CMP_EQ; op <= CMP_GE; op++) {
+                unsigned args[] = {values[i], values[j]};
+                unsigned nursery = ctx.nursery_ptr;
+                unsigned minor = ctx.minor_gc_count, major = ctx.major_gc_count;
+                bool expected = APPLY_CMP_OP((cmp_op)op, cmp, 0);
+                ASSERT_EQ(numeric_compare(2, args, (cmp_op)op),
+                          expected ? ctx.atom_true : ctx.atom_false);
+                ASSERT_EQ(ctx.nursery_ptr, nursery);
+                ASSERT_EQ(ctx.minor_gc_count, minor);
+                ASSERT_EQ(ctx.major_gc_count, major);
+            }
+        }
+    }
     PASS();
 }
 
@@ -8172,8 +8225,9 @@ int main(void)
     RUN_TEST(list_append_builds_list);
     RUN_TEST(list_append_copy_preserves_old_to_young_link);
     RUN_TEST(numeric_comparison_roots_middle_argument_across_gc);
-    RUN_TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix);
+    RUN_TEST(numeric_comparison_streams_the_slow_suffix_after_an_integer_prefix);
     RUN_TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap);
+    RUN_TEST(large_rational_pairs_stream_cross_products);
     RUN_TEST(mixed_numeric_comparisons_are_exact_and_allocation_free);
     RUN_TEST(append_primitive_roots_arguments_across_gc);
 

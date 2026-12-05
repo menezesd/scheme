@@ -204,75 +204,37 @@ static bool compare_exact_reals(unsigned a, unsigned b, int *cmp_out)
             *cmp_out = -*cmp_out;
         return true;
     }
-    bool a_negative = is_negative_number(a_rational ? CELL_CAR(a) : a);
-    bool b_negative = is_negative_number(b_rational ? CELL_CAR(b) : b);
-    if (a_negative != b_negative &&
-        (!a_rational || !is_negative_number(CELL_CDR(a))) &&
-        (!b_rational || !is_negative_number(CELL_CDR(b)))) {
-        *cmp_out = a_negative ? -1 : 1;
+    integer_view an, ad, bn, bd;
+    if (!integer_view_init(&an, CELL_CAR(a)) ||
+        !integer_view_init(&ad, CELL_CDR(a)) ||
+        !integer_view_init(&bn, CELL_CAR(b)) ||
+        !integer_view_init(&bd, CELL_CDR(b)) || !ad.sign || !bd.sign) {
+        show_error("comparison: invalid exact number");
+        return false;
+    }
+    int a_sign = an.sign * ad.sign, b_sign = bn.sign * bd.sign;
+    if (a_sign != b_sign || !a_sign) {
+        *cmp_out = (a_sign > b_sign) - (a_sign < b_sign);
         return true;
     }
 
-    if (a_rational && b_rational) {
-        unsigned a_denom = CELL_CDR(a), b_denom = CELL_CDR(b);
-        int64_t ad, bd;
-        bool same_positive_denom = exact_int64_value(a_denom, &ad) && ad > 0 &&
-                                   exact_int64_value(b_denom, &bd) && ad == bd;
-        if (IS_BIGNUM(a_denom) && IS_BIGNUM(b_denom)) {
-            const bignum *left = get_bignum(a_denom);
-            const bignum *right = get_bignum(b_denom);
-            same_positive_denom =
-                left && right && bn_sign(left) > 0 && bn_cmp(left, right) == 0;
-        }
-        if (same_positive_denom &&
-            compare_exact_integers(CELL_CAR(a), CELL_CAR(b), cmp_out))
-            return true;
-    }
-
-    unsigned an = a_rational ? CELL_CAR(a) : a;
-    unsigned ad = a_rational ? CELL_CDR(a) : MAKE_FIXNUM(1);
-    unsigned bn = b_rational ? CELL_CAR(b) : b;
-    unsigned bd = b_rational ? CELL_CDR(b) : MAKE_FIXNUM(1);
-    int64_t a_num, a_den, b_num, b_den;
-    if (exact_int64_value(an, &a_num) && exact_int64_value(ad, &a_den) &&
-        exact_int64_value(bn, &b_num) && exact_int64_value(bd, &b_den)) {
-#if defined(__SIZEOF_INT128__)
-        // A signed 128-bit integer holds every product of two int64_t values.
-        __int128 x = (__int128)a_num * b_den;
-        __int128 y = (__int128)b_num * a_den;
-#else
-        int64_t x, y;
-        if (__builtin_mul_overflow(a_num, b_den, &x) ||
-            __builtin_mul_overflow(b_num, a_den, &y))
-            goto boxed_products;
-#endif
-        *cmp_out = x < y ? -1 : x > y ? 1 : 0;
+    size_t left_len = an.len + bd.len, right_len = bn.len + ad.len;
+    if (left_len < right_len - 1 || right_len < left_len - 1) {
+        int cmp = left_len < right_len ? -1 : 1;
+        *cmp_out = a_sign < 0 ? -cmp : cmp;
         return true;
     }
-
-#if !defined(__SIZEOF_INT128__)
-boxed_products:;
-#endif
-
-    GC_GUARD;
-    gc_protect(&an);
-    gc_protect(&ad);
-    gc_protect(&bn);
-    gc_protect(&bd);
-
-    unsigned left = exact_integer_equals(bd, 1) ? an : multiply_cells(an, bd);
-    if (left == TOK_ERROR)
-        return false;
-    gc_protect(&left);
-
-    unsigned right = exact_integer_equals(ad, 1) ? bn : multiply_cells(bn, ad);
-    if (right == TOK_ERROR)
-        return false;
-
-    if (!compare_exact_integers(left, right, cmp_out)) {
-        show_error("comparison: invalid exact integer");
-        return false;
+    product_limbs left = {.a = &an, .b = &bd};
+    product_limbs right = {.a = &bn, .b = &ad};
+    size_t count = left_len > right_len ? left_len : right_len;
+    int cmp = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t x = product_limbs_next(&left);
+        uint32_t y = product_limbs_next(&right);
+        if (x != y)
+            cmp = x < y ? -1 : 1;
     }
+    *cmp_out = a_sign < 0 ? -cmp : cmp;
     return true;
 }
 
@@ -396,14 +358,11 @@ unsigned numeric_compare(unsigned argc, unsigned *argv, cmp_op op)
     if (i == argc)
         return ctx.atom_true;
 
-    // Mixed real comparisons do not allocate, including the shadow-stack
-    // storage used for roots. Exact rational pairs and complex equality can
-    // still allocate, so root the entire argument vector if any such pair
-    // occurs, including arguments after the integer fast-path prefix.
+    // Real comparisons do not allocate. Complex equality can allocate, so
+    // root the entire argument vector when a complex pair occurs.
     bool may_allocate = false;
     for (unsigned j = i; j < argc; j++) {
-        if (IS_COMPLEX(argv[j - 1]) || IS_COMPLEX(argv[j]) ||
-            (IS_RATIONAL(argv[j - 1]) && IS_RATIONAL(argv[j]))) {
+        if (IS_COMPLEX(argv[j - 1]) || IS_COMPLEX(argv[j])) {
             may_allocate = true;
             break;
         }
