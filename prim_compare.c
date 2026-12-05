@@ -12,6 +12,178 @@ static bool is_exact_real_number(unsigned x)
     return IS_EXACT_INT(x) || IS_RATIONAL(x);
 }
 
+// A non-owning magnitude view of either an immediate/machine integer or a
+// bignum. Comparisons below never allocate or move the Scheme heap.
+typedef struct {
+    const limb_t *limbs;
+    size_t len;
+    limb_t local[2];
+    int sign;
+} integer_view;
+
+static bool integer_view_init(integer_view *view, unsigned value)
+{
+    int64_t n;
+    if (exact_int64_value(value, &n)) {
+        uint64_t magnitude = n < 0 ? (uint64_t)(-(n + 1)) + 1 : (uint64_t)n;
+        view->local[0] = (limb_t)magnitude;
+        view->local[1] = (limb_t)(magnitude >> LIMB_BITS);
+        view->limbs = view->local;
+        view->len = view->local[1] ? 2 : (view->local[0] ? 1 : 0);
+        view->sign = (n > 0) - (n < 0);
+        return true;
+    }
+    const bignum *number = IS_BIGNUM(value) ? get_bignum(value) : NULL;
+    if (!number)
+        return false;
+    view->limbs = number->limbs;
+    view->len = number->len;
+    view->sign = bn_sign(number);
+    return true;
+}
+
+// Generate successive little-endian limbs of (magnitude * factor) << shift.
+// The factor is at most a double's significand (53 bits). Streaming products
+// avoids allocating a temporary bignum even for arbitrarily large rationals.
+typedef struct {
+    const integer_view *value;
+    uint32_t low, high;
+    uint64_t carry;
+    size_t index, zero_limbs, count;
+    unsigned shift;
+    uint32_t previous;
+} scaled_limbs;
+
+static void scaled_limbs_init(scaled_limbs *s, const integer_view *value,
+                              uint64_t factor, unsigned shift)
+{
+    *s = (scaled_limbs){.value = value, .low = (uint32_t)factor,
+                        .high = (uint32_t)(factor >> LIMB_BITS),
+                        .zero_limbs = shift / LIMB_BITS,
+                        .shift = shift % LIMB_BITS};
+    s->count = s->zero_limbs + value->len + 3;
+}
+
+static uint32_t scaled_limbs_next(scaled_limbs *s)
+{
+    size_t index = s->index++;
+    if (index < s->zero_limbs)
+        return 0;
+    index -= s->zero_limbs;
+    uint64_t digit = index < s->value->len ? s->value->limbs[index] : 0;
+    uint64_t product = digit * s->low + (uint32_t)s->carry;
+    s->carry = (product >> LIMB_BITS) + digit * s->high +
+               (s->carry >> LIMB_BITS);
+    uint32_t word = (uint32_t)product;
+    if (s->shift) {
+        uint32_t shifted = (word << s->shift) |
+                           (s->previous >> (LIMB_BITS - s->shift));
+        s->previous = word;
+        return shifted;
+    }
+    return word;
+}
+
+// Stream a product of two arbitrary magnitudes without allocating it. The
+// accumulator is three limbs wide, so carries remain exact even when a
+// product column contains many limb pairs.
+typedef struct {
+    const integer_view *a, *b;
+    size_t index;
+    uint64_t carry_low, carry_high;
+} product_limbs;
+
+static uint32_t product_limbs_next(product_limbs *s)
+{
+    size_t k = s->index++;
+    uint64_t low = s->carry_low, high = s->carry_high;
+    size_t first = k >= s->b->len ? k - s->b->len + 1 : 0;
+    size_t end = k < s->a->len ? k + 1 : s->a->len;
+    for (size_t i = first; i < end; i++) {
+        uint64_t product = (uint64_t)s->a->limbs[i] * s->b->limbs[k - i];
+        uint64_t before = low;
+        low += product;
+        high += low < before;
+    }
+    s->carry_low = (low >> LIMB_BITS) | (high << LIMB_BITS);
+    s->carry_high = high >> LIMB_BITS;
+    return (uint32_t)low;
+}
+
+// Compare a rational against an integer without boxing the cross product.
+static bool compare_rational_integer(unsigned rational, unsigned integer,
+                                     int *order)
+{
+    integer_view numerator, denominator, other;
+    if (!integer_view_init(&numerator, CELL_CAR(rational)) ||
+        !integer_view_init(&denominator, CELL_CDR(rational)) ||
+        !integer_view_init(&other, integer) || !denominator.sign) {
+        show_error("comparison: invalid exact number");
+        return false;
+    }
+    int rational_sign = numerator.sign * denominator.sign;
+    if (rational_sign != other.sign || !rational_sign) {
+        *order = (rational_sign > other.sign) - (rational_sign < other.sign);
+        return true;
+    }
+    size_t product_max = denominator.len + other.len;
+    if (numerator.len < product_max - 1 || numerator.len > product_max) {
+        int cmp = numerator.len < product_max - 1 ? -1 : 1;
+        *order = rational_sign < 0 ? -cmp : cmp;
+        return true;
+    }
+    product_limbs product = {.a = &denominator, .b = &other};
+    size_t count = product_max + 1;
+    if (numerator.len > count)
+        count = numerator.len;
+    int cmp = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t left = i < numerator.len ? numerator.limbs[i] : 0;
+        uint32_t right = product_limbs_next(&product);
+        if (left != right)
+            cmp = left < right ? -1 : 1;
+    }
+    *order = rational_sign < 0 ? -cmp : cmp;
+    return true;
+}
+
+// Compare an exact real against a finite double without rounding the exact
+// operand. frexp decomposes the double into an integer significand and a
+// power of two, leaving only shifted integer products to compare.
+static bool compare_exact_double(unsigned exact, double inexact, int *order)
+{
+    unsigned numerator = IS_RATIONAL(exact) ? CELL_CAR(exact) : exact;
+    unsigned denominator = IS_RATIONAL(exact) ? CELL_CDR(exact) : MAKE_FIXNUM(1);
+    integer_view n, d;
+    if (!integer_view_init(&n, numerator) || !integer_view_init(&d, denominator) ||
+        d.sign == 0) {
+        show_error("comparison: invalid exact number");
+        return false;
+    }
+    int exact_sign = n.sign * d.sign;
+    int double_sign = (inexact > 0) - (inexact < 0);
+    if (exact_sign != double_sign || exact_sign == 0) {
+        *order = (exact_sign > double_sign) - (exact_sign < double_sign);
+        return true;
+    }
+    int exponent;
+    double fraction = frexp(fabs(inexact), &exponent);
+    uint64_t significand = (uint64_t)ldexp(fraction, DBL_MANT_DIG);
+    exponent -= DBL_MANT_DIG;
+    scaled_limbs left, right;
+    scaled_limbs_init(&left, &n, 1, exponent < 0 ? (unsigned)-exponent : 0);
+    scaled_limbs_init(&right, &d, significand, exponent > 0 ? (unsigned)exponent : 0);
+    size_t count = left.count > right.count ? left.count : right.count;
+    int cmp = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t a = scaled_limbs_next(&left), b = scaled_limbs_next(&right);
+        if (a != b)
+            cmp = a < b ? -1 : 1;
+    }
+    *order = exact_sign < 0 ? -cmp : cmp;
+    return true;
+}
+
 static bool compare_exact_reals(unsigned a, unsigned b, int *cmp_out)
 {
     // Only rationals need cross-multiplying; integers compare directly
@@ -24,6 +196,14 @@ static bool compare_exact_reals(unsigned a, unsigned b, int *cmp_out)
     }
 
     bool a_rational = IS_RATIONAL(a), b_rational = IS_RATIONAL(b);
+    if (a_rational != b_rational) {
+        if (!compare_rational_integer(a_rational ? a : b,
+                                      a_rational ? b : a, cmp_out))
+            return false;
+        if (!a_rational)
+            *cmp_out = -*cmp_out;
+        return true;
+    }
     bool a_negative = is_negative_number(a_rational ? CELL_CAR(a) : a);
     bool b_negative = is_negative_number(b_rational ? CELL_CAR(b) : b);
     if (a_negative != b_negative &&
@@ -102,11 +282,12 @@ static unsigned complex_numeq(unsigned a, unsigned b)
     gc_protect(&a);
     gc_protect(&b);
 
-    unsigned ar, ai, br, bi;
-    get_complex_cells(a, &ar, &ai);
+    unsigned ar = IS_COMPLEX(a) ? CELL_CAR(a) : a;
+    unsigned ai = IS_COMPLEX(a) ? CELL_CDR(a) : MAKE_FIXNUM(0);
     gc_protect(&ar);
     gc_protect(&ai);
-    get_complex_cells(b, &br, &bi);
+    unsigned br = IS_COMPLEX(b) ? CELL_CAR(b) : b;
+    unsigned bi = IS_COMPLEX(b) ? CELL_CDR(b) : MAKE_FIXNUM(0);
     gc_protect(&br);
     gc_protect(&bi);
 
@@ -146,8 +327,8 @@ static bool compare_number_pair(unsigned prev, unsigned curr, cmp_op op,
         return true;
     }
 
-    // Mixed exact/inexact: convert the inexact side to an exact rational and
-    // compare mathematically. Converting the exact side to double instead
+    // Mixed exact/inexact: compare mathematically without boxing either side.
+    // Converting the exact side to double instead
     // would collapse values that differ beyond 53 bits of precision
     // (e.g. (= (+ (expt 2 53) 1) (exact->inexact (expt 2 53)))).
     if (prev_exact != curr_exact) {
@@ -173,18 +354,11 @@ static bool compare_number_pair(unsigned prev, unsigned curr, cmp_op op,
                                  : APPLY_CMP_OP(op, d, e);
             return true;
         }
-        GC_GUARD;
-        gc_protect(&prev);
-        gc_protect(&curr);
-        unsigned converted = prim_inexact_to_exact(prev_exact ? curr : prev);
-        if (converted == TOK_ERROR)
-            return false;
         int cmp;
-        bool cmp_ok = prev_exact
-                          ? compare_exact_reals(prev, converted, &cmp)
-                          : compare_exact_reals(converted, curr, &cmp);
-        if (!cmp_ok)
+        if (!compare_exact_double(prev_exact ? prev : curr, d, &cmp))
             return false;
+        if (!prev_exact)
+            cmp = -cmp;
         *ok_out = APPLY_CMP_OP(op, cmp, 0);
         return true;
     }
@@ -222,12 +396,25 @@ unsigned numeric_compare(unsigned argc, unsigned *argv, cmp_op op)
     if (i == argc)
         return ctx.atom_true;
 
+    // Mixed real comparisons do not allocate, including the shadow-stack
+    // storage used for roots. Exact rational pairs and complex equality can
+    // still allocate, so root the entire argument vector if any such pair
+    // occurs, including arguments after the integer fast-path prefix.
+    bool may_allocate = false;
+    for (unsigned j = i; j < argc; j++) {
+        if (IS_COMPLEX(argv[j - 1]) || IS_COMPLEX(argv[j]) ||
+            (IS_RATIONAL(argv[j - 1]) && IS_RATIONAL(argv[j]))) {
+            may_allocate = true;
+            break;
+        }
+    }
     GC_GUARD;
-    for (unsigned j = 0; j < argc; j++)
-        gc_protect(&argv[j]);
-    // Pair comparison can allocate while converting inexact values or
-    // cross-multiplying rationals. Read both operands from rooted argv on
-    // every iteration rather than carrying a stale local across a collection.
+    if (may_allocate) {
+        for (unsigned j = 0; j < argc; j++)
+            gc_protect(&argv[j]);
+    }
+    // Read operands from argv on each iteration so a collection cannot
+    // leave an unrooted local pointing into the old semispace.
     for (; i < argc; i++) {
         bool ok;
         if (!compare_number_pair(argv[i - 1], argv[i], op, name, &ok))

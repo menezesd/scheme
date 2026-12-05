@@ -15,6 +15,8 @@
 #include "writer.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
+#include <math.h>
 #include <stdint.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -1555,8 +1557,15 @@ TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix)
     for (unsigned i = 0; i < sizeof(args) / sizeof(*args); i++)
         gc_protect(&args[i]);
     args[2] = store_inexact(0.5);
-    args[3] = normalize_rational(2, 3);
-    args[4] = normalize_rational(3, 4);
+    unsigned num = store_bignum(bn_from_string("1000000000000000000000000000001", 10));
+    gc_protect(&num);
+    unsigned den = store_bignum(bn_from_string("1000000000000000000000000000002", 10));
+    gc_protect(&den);
+    args[3] = normalize_rational_cells(num, den);
+    num = store_bignum(bn_from_string("1000000000000000000000000000002", 10));
+    den = store_bignum(bn_from_string("1000000000000000000000000000003", 10));
+    args[4] = normalize_rational_cells(num, den);
+    gc_unprotect(2);
     gc_unprotect(sizeof(args) / sizeof(*args));
     ASSERT(ctx.card_table != NULL);
     unsigned collections = ctx.minor_gc_count;
@@ -1603,6 +1612,85 @@ TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap)
     vm_state vm;
     vm_init(&vm);
     nursery = ctx.nursery_ptr;
+    ASSERT_EQ(vm_run(&vm, code, env), ctx.atom_true);
+    ASSERT_EQ(ctx.nursery_ptr, nursery);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(mixed_numeric_comparisons_are_exact_and_allocation_free)
+{
+    GC_GUARD;
+    unsigned exacts[5] = {MAKE_FIXNUM(0), MAKE_FIXNUM(-1), 0, 0, 0};
+    for (unsigned i = 0; i < 5; i++)
+        gc_protect(&exacts[i]);
+    exacts[2] = store_bignum(bn_from_string("9007199254740993", 10));
+    exacts[3] = normalize_rational(INT64_MAX, 7);
+    unsigned num = store_bignum(bn_from_string("-1000000000000000000000000000001", 10));
+    gc_protect(&num);
+    unsigned den = store_bignum(bn_from_string("3000000000000000000000000000000", 10));
+    gc_protect(&den);
+    exacts[4] = normalize_rational_cells(num, den);
+    unsigned inexact = 0, converted = 0;
+    gc_protect(&inexact);
+    gc_protect(&converted);
+    const double values[] = {0.0, -0.0, 0.1, -0.5, 1.0, 9007199254740992.0,
+                             DBL_MIN, DBL_TRUE_MIN, DBL_MAX, -DBL_MAX};
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned j = 0; j < sizeof(values) / sizeof(*values); j++) {
+            inexact = store_inexact(values[j]);
+            converted = prim_inexact_to_exact(inexact);
+            ASSERT(converted != TOK_ERROR);
+            for (unsigned op = CMP_EQ; op <= CMP_GE; op++) {
+                for (unsigned reversed = 0; reversed < 2; reversed++) {
+                    unsigned reference[] = {reversed ? converted : exacts[i],
+                                            reversed ? exacts[i] : converted};
+                    unsigned expected = numeric_compare(2, reference, (cmp_op)op);
+                    ASSERT(expected != TOK_ERROR);
+                    unsigned args[] = {reversed ? inexact : exacts[i],
+                                       reversed ? exacts[i] : inexact};
+                    unsigned nursery = ctx.nursery_ptr;
+                    unsigned minor = ctx.minor_gc_count, major = ctx.major_gc_count;
+                    ASSERT_EQ(numeric_compare(2, args, (cmp_op)op), expected);
+                    ASSERT_EQ(ctx.nursery_ptr, nursery);
+                    ASSERT_EQ(ctx.minor_gc_count, minor);
+                    ASSERT_EQ(ctx.major_gc_count, major);
+                }
+            }
+        }
+    }
+    unsigned exact_args[] = {exacts[3], exacts[2]};
+    unsigned exact_nursery = ctx.nursery_ptr;
+    ASSERT_EQ(numeric_compare(2, exact_args, CMP_GT), ctx.atom_true);
+    ASSERT_EQ(ctx.nursery_ptr, exact_nursery);
+    exact_args[0] = exacts[2];
+    exact_args[1] = exacts[3];
+    ASSERT_EQ(numeric_compare(2, exact_args, CMP_LT), ctx.atom_true);
+    ASSERT_EQ(ctx.nursery_ptr, exact_nursery);
+    num = store_bignum(bn_from_string(
+        "1000000000000000000000000000000000000000000000000000000000001", 10));
+    den = store_bignum(bn_from_string("1000000000000000000000000000000", 10));
+    unsigned wide_fraction = normalize_rational_cells(num, den);
+    gc_protect(&wide_fraction);
+    unsigned wide_integer = store_bignum(bn_from_string("1000000000000000000000000000000", 10));
+    gc_protect(&wide_integer);
+    unsigned wide_args[] = {wide_fraction, wide_integer};
+    exact_nursery = ctx.nursery_ptr;
+    ASSERT_EQ(numeric_compare(2, wide_args, CMP_GT), ctx.atom_true);
+    ASSERT_EQ(ctx.nursery_ptr, exact_nursery);
+    inexact = store_inexact(9007199254740992.0);
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned wide = code_add_const(code, exacts[2]);
+    unsigned rounded = code_add_const(code, inexact);
+    const unsigned words[] = {OP_CONST, wide, OP_CONST, rounded, OP_GT, OP_HALT};
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+    unsigned env = empty_environment();
+    vm_state vm;
+    vm_init(&vm);
+    unsigned nursery = ctx.nursery_ptr;
     ASSERT_EQ(vm_run(&vm, code, env), ctx.atom_true);
     ASSERT_EQ(ctx.nursery_ptr, nursery);
     vm_free(&vm);
@@ -2892,6 +2980,61 @@ TEST(peephole_leaves_jump_cycles_intact)
         ASSERT_EQ(code->code[2 * i], OP_JUMP);
         ASSERT_EQ(code->code[2 * i + 1], targets[i]);
     }
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_removes_unreachable_jump_cycles)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned value = code_add_const(code, ctx.atom_true);
+    const unsigned words[] = {
+        OP_JUMP, 6,             // Jump over an unreachable cycle.
+        OP_JUMP, 4,
+        OP_JUMP, 2,
+        OP_CONST, value,
+        OP_HALT,
+        OP_JUMP, 9,             // Unreachable self-loop after HALT.
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 5);
+    ASSERT_EQ(code->code[0], OP_JUMP);
+    ASSERT_EQ(code->code[1], 2);
+    ASSERT_EQ(code->code[2], OP_CONST);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), ctx.atom_true);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
+TEST(peephole_preserves_conditionally_reachable_cycle)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned condition = code_add_const(code, ctx.atom_false);
+    unsigned value = code_add_const(code, ctx.atom_true);
+    const unsigned words[] = {
+        OP_CONST, condition, OP_JUMPIF, 7,
+        OP_CONST, value, OP_HALT,
+        OP_JUMP, 7,
+        OP_JUMP, 9,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+    peephole_optimize(code);
+    ASSERT_EQ(code->code_len, 9);
+    ASSERT_EQ(code->code[3], 7);
+    ASSERT_EQ(code->code[7], OP_JUMP);
+    ASSERT_EQ(code->code[8], 7);
+    vm_state vm;
+    vm_init(&vm);
+    ASSERT_EQ(vm_run(&vm, code, empty_environment()), ctx.atom_true);
+    vm_free(&vm);
     code_free(code);
     PASS();
 }
@@ -8031,6 +8174,7 @@ int main(void)
     RUN_TEST(numeric_comparison_roots_middle_argument_across_gc);
     RUN_TEST(numeric_comparison_keeps_the_slow_suffix_rooted_after_an_integer_prefix);
     RUN_TEST(exact_rational_comparison_keeps_small_cross_products_off_the_heap);
+    RUN_TEST(mixed_numeric_comparisons_are_exact_and_allocation_free);
     RUN_TEST(append_primitive_roots_arguments_across_gc);
 
     // Deep equality
@@ -8096,6 +8240,8 @@ int main(void)
     RUN_TEST(peephole_optimize_does_not_thread_into_operand);
     RUN_TEST(peephole_threads_a_long_acyclic_jump_chain);
     RUN_TEST(peephole_leaves_jump_cycles_intact);
+    RUN_TEST(peephole_removes_unreachable_jump_cycles);
+    RUN_TEST(peephole_preserves_conditionally_reachable_cycle);
     RUN_TEST(peephole_threads_jumps_without_shrinking_the_code);
     RUN_TEST(peephole_threads_live_jumps_across_removed_blocks);
     RUN_TEST(peephole_relocates_an_unthreaded_jump_after_dead_code_removal);

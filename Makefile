@@ -83,7 +83,7 @@ prim_compare.o: prim_compare.c prim_internal.h context.h types.h unicode_char_ta
 prim_list.o: prim_list.c prim_internal.h context.h types.h
 prim_string.o: prim_string.c prim_internal.h utf8.h context.h types.h unicode_norm_tables.h unicode_char_tables.h
 prim_type.o: prim_type.c prim_internal.h context.h types.h
-prim_char.o: prim_char.c prim_internal.h context.h types.h unicode_char_tables.h
+prim_char.o: prim_char.c prim_internal.h context.h types.h unicode_char_tables.h unicode_norm_tables.h
 prim_vector.o: prim_vector.c prim_internal.h context.h types.h
 prim_record.o: prim_record.c prim_internal.h context.h types.h
 prim_math.o: prim_math.c prim_internal.h context.h types.h
@@ -101,6 +101,12 @@ optimize.o: optimize.c bytecode.h compile_internal.h context.h writer.h types.h
 vm.o: vm.c bytecode.h compiled_pattern.h context.h env.h primitives.h macros.h \
       prim_internal.h utf8.h writer.h types.h
 compiled_pattern.o: compiled_pattern.c compiled_pattern.h context.h types.h
+
+# The instrumented builds use separate objects and must also rebuild when
+# generated Unicode tables change.
+prim_compare.debug.o prim_compare.san.o prim_compare.ubsan.o: unicode_char_tables.h
+prim_char.debug.o prim_char.san.o prim_char.ubsan.o: unicode_char_tables.h unicode_norm_tables.h
+prim_string.debug.o prim_string.san.o prim_string.ubsan.o: unicode_norm_tables.h unicode_char_tables.h
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@

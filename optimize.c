@@ -148,15 +148,45 @@ static bool mark_jump_targets(const unsigned *code, unsigned len,
     return remaining == 0;
 }
 
-static unsigned mark_dead_until_target(unsigned len,
-                                       const bool *is_jump_target, bool *remove,
-                                       unsigned start)
+// Mark instructions reachable from entry. Jump targets in unreachable
+// blocks are not roots: otherwise mutually branching dead blocks survive.
+static void mark_unreachable(const unsigned *code, unsigned len, bool *remove,
+                             bool *is_jump_target, unsigned *work)
 {
-    // Every marked target has already been checked for an instruction boundary.
-    unsigned i = start;
-    for (; i < len && !is_jump_target[i]; i++)
-        remove[i] = true;
-    return i;
+    memset(remove, 1, len * sizeof(*remove));
+    memset(is_jump_target, 0, ((size_t)len + 1) * sizeof(*is_jump_target));
+    unsigned count = 0;
+    if (len) {
+        remove[0] = false;
+        work[count++] = 0;
+    }
+    while (count) {
+        unsigned ip = work[--count];
+        unsigned op = code[ip], size = instruction_size(op);
+        if (is_jump_opcode(op)) {
+            unsigned target = code[ip + 1];
+            is_jump_target[target] = true;
+            if (target < len && remove[target]) {
+                remove[target] = false;
+                work[count++] = target;
+            }
+        }
+        if (op != OP_JUMP && op != OP_RETURN && op != OP_RETURN_LOCALS &&
+            op != OP_HALT) {
+            unsigned next = ip + size;
+            if (next < len && remove[next]) {
+                remove[next] = false;
+                work[count++] = next;
+            }
+        }
+    }
+    // Compaction removes words, not instructions.
+    for (unsigned i = 0; i < len;) {
+        unsigned size = instruction_size(code[i]);
+        for (unsigned j = 1; j < size; j++)
+            remove[i + j] = remove[i];
+        i += size;
+    }
 }
 
 // ============================================================================
@@ -376,6 +406,7 @@ void peephole_optimize(code_object *code)
     if (len != code->code_len)
         code->verified = false;
     len = code->code_len;
+    mark_unreachable(c, len, remove, is_jump_target, offset_map);
 
     bool has_jump_chain = false;
     // Mark patterns to remove
@@ -389,26 +420,6 @@ void peephole_optimize(code_object *code)
         unsigned op = c[i];
         unsigned size = instruction_size(op);
         has_jump_chain |= op == OP_JUMP && is_jump_target[i];
-
-        // ================================================================
-        // Dead Code Elimination: remove unreachable code after terminators
-        // ================================================================
-
-        // Return instructions and HALT never fall through.
-        if (op == OP_RETURN || op == OP_RETURN_LOCALS || op == OP_HALT) {
-            // Remove instructions up to the next jump target.
-            i = mark_dead_until_target(len, is_jump_target, remove,
-                                       i + size);
-            continue;
-        }
-
-        // Pattern: unconditional JUMP followed by non-jump-target code -> remove dead code
-        if (op == OP_JUMP && i + 2 < len && !is_jump_target[i + 2]) {
-            // The fallthrough is not a target, so this jump cannot point
-            // to the next instruction.
-            i = mark_dead_until_target(len, is_jump_target, remove, i + 2);
-            continue;
-        }
 
         // ================================================================
         // Existing peephole patterns

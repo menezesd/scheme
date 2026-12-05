@@ -551,7 +551,7 @@ class Gen:
                          ["error", self.r.choice(['"boom"', '"bad thing:"']),
                           self.g_int(env, d)]]),
             (1, lambda: ["guard", ["e", [["string?", "e"], "e"]],
-                         ["string-append", S(), ["raise", S()]]]),
+                         ["begin", S(), ["raise", S()]]]),
             (1, lambda: ["if", self.g_bool(env, d), S(), S()]),
             (1, lambda: self.let_form(env, d, STR)),
             (1, lambda: ["read-line", ["open-input-string", S()]]),
@@ -1128,7 +1128,7 @@ class Gen:
             (1, lambda: self.g_sym(env, b)),
             (1, lambda: self.g_ilist(env, b)),
         ])
-        body = ["+", self.g_int(env, b), ["raise", payload]] if self.chance(0.7) \
+        body = ["begin", self.g_int(env, b), ["raise", payload]] if self.chance(0.7) \
             else ["if", self.g_bool(env, b), ["raise", payload], self.g_int(env, b)]
         return ["guard", [e, [["number?", e], ["+", e, "1"]],
                           [["string?", e], ["string-length", e]],
@@ -1713,6 +1713,8 @@ ERROR_MARK = re.compile(r'<error "((?:\\.|[^"\\])*)">')
 def line_class(line):
     if line is None:
         return "missing"
+    if line == "<error>":
+        return "error"
     errors = ERROR_MARK.findall(line)
     if errors:
         # The whole messages: shrinking that only kept their shape drifted
@@ -1722,16 +1724,20 @@ def line_class(line):
     return "raise" if "<raise" in line else "value"
 
 
-def signature(results):
+def signature(results, mit=False):
     """What shrinking keeps fixed for a stdout divergence: the kind of the
     first line where the engines' outputs part (two different values, a value
     against an error, two wordings of an error...)."""
     a = results["vm"].out.split("\n")
-    b = results["cps"].out.split("\n")
+    b = results["mit" if mit else "cps"].out.split("\n")
     for i in range(max(len(a), len(b))):
         x = a[i] if i < len(a) else None
         y = b[i] if i < len(b) else None
-        if x != y:
+        if mit and x is not None and y is not None:
+            differs = not mit_equivalent(mit_normalize(x), mit_normalize(y))
+        else:
+            differs = x != y
+        if differs:
             return (line_class(x), line_class(y))
     return None
 
@@ -1993,7 +1999,8 @@ def main(argv=None):
                                         args.stderr, expect_clean=True)
                 codes = {n: r.code for n, r in orig.items()}
 
-                def still_fails(candidate, category=why[0], sig=signature(orig)):
+                def still_fails(candidate, category=why[0],
+                                sig=signature(orig, why[0] == "mit")):
                     # Same category of divergence, each engine exiting as it
                     # did originally, and the outputs parting the same way -
                     # otherwise shrinking drifts into programs that are
@@ -2005,7 +2012,8 @@ def main(argv=None):
                     return (w is not None and w[0] == category
                             and "timed out" not in w[1]
                             and all(res[n].code == c for n, c in codes.items())
-                            and (category != "stdout" or signature(res) == sig))
+                            and (category not in ("stdout", "mit") or
+                                 signature(res, category == "mit") == sig))
                 small = shrink(forms, still_fails, jobs=args.jobs,
                                budget_runs=args.shrink_runs)
                 if still_fails(small):

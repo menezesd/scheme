@@ -4,8 +4,10 @@ import contextlib
 import io
 import subprocess
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import fuzz_differential as fuzzer
 import run_mit_differential as runner
 
 
@@ -58,6 +60,15 @@ class DifferentialComparisonTests(unittest.TestCase):
                           side_effect=subprocess.TimeoutExpired('scheme', 1)):
             with self.assertRaisesRegex(RuntimeError, 'timed out'):
                 runner.run_scheme(lambda path: ['scheme', path], '7', timeout=1)
+
+    def test_fuzzer_reducer_tracks_mit_disagreement(self):
+        result = lambda out: SimpleNamespace(out=out)
+        engines = {'vm': result('1.0\n<error>\n'),
+                   'cps': result('1.0\n<error>\n'),
+                   'mit': result('1.\n"caught"\n')}
+        self.assertEqual(fuzzer.signature(engines, mit=True), ('error', 'value'))
+        engines['mit'] = result('1.\n<error>\n')
+        self.assertIsNone(fuzzer.signature(engines, mit=True))
 
 
 if __name__ == '__main__':
