@@ -7406,3 +7406,10 @@
             (let ((r (random 5.))) (and (inexact? r) (>= r 0.) (< r 5.)))
             (exact-integer? (random 5))
             (hash-table-ref/default (alist->hash-table '((a . 1)) equal?) 'a 0)))
+
+(test "MIT environment names, escape continuations and condition?" '(3 42 #t #t #f)
+      (list (eval '(+ 1 2) system-global-environment)
+            (call-with-escape-continuation (lambda (k) (+ 1 (k 42))))
+            (eq? user-initial-environment (interaction-environment))
+            (condition? (guard (e (#t e)) (error "x")))
+            (condition? 5)))

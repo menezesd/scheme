@@ -1004,6 +1004,27 @@
 ;; MIT's report of a condition: the message, then each irritant as write
 ;; shows it. make-error-object takes any irritants object; one that is not a
 ;; list is written as a whole.
+;; MIT names for the top-level environment. Evaluating in them is evaluating
+;; in the interaction environment.
+(define system-global-environment (interaction-environment))
+(define user-initial-environment system-global-environment)
+
+;; MIT: an escape-only continuation. call/cc is a superset.
+(define (call-with-escape-continuation receiver)
+  (call-with-current-continuation receiver))
+
+;; MIT: report a warning and continue.
+(define (warn message . irritants)
+  (let ((port (current-error-port)))
+    (write-string ";Warning: " port)
+    (display message port)
+    (for-each (lambda (irritant) (write-char #\space port) (write irritant port))
+              irritants)
+    (newline port)))
+
+(define (condition? object)
+  (error-object? object))
+
 (define (condition/report-string condition)
   (if (not (error-object? condition))
       (primitive-error "condition/report-string: not a condition"))
