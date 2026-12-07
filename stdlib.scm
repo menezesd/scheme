@@ -1618,8 +1618,18 @@
 ; satisfy it (not a bare #t), stopping at the shortest of any number of
 ; lists; #f if none satisfy (SRFI-1)
 (define (any pred lst . more-lists)
-  (if (null? lst)
-      #f
+  (cond
+   ((null? lst) #f)
+   ; One list: no need to build and take apart argument lists per element.
+   ; The last element's call stays a tail call; an improper tail falls back
+   ; to the general path, which reports it as before.
+   ((and (null? more-lists) (pair? lst))
+    (let loop ((l lst))
+      (let ((next (cdr l)))
+        (cond ((null? next) (pred (car l)))
+              ((pair? next) (or (pred (car l)) (loop next)))
+              (else (or (pred (car l)) (any pred next)))))))
+   (else
       (let loop ((lsts (cons lst more-lists)))
         (if (%search-list-end? lsts)
             #f
@@ -1627,14 +1637,21 @@
               (if (%search-list-final? next)
                   (apply pred (map car lsts))
                   (or (apply pred (map car lsts))
-                      (loop next))))))))
+                      (loop next)))))))))
 
 ; every - return the predicate's value for the last element(s) (not a bare
 ; #t), stopping at the shortest of any number of lists; #t if all satisfy
 ; (or any list is empty from the start) (SRFI-1)
 (define (every pred lst . more-lists)
-  (if (null? lst)
-      #t
+  (cond
+   ((null? lst) #t)
+   ((and (null? more-lists) (pair? lst))
+    (let loop ((l lst))
+      (let ((next (cdr l)))
+        (cond ((null? next) (pred (car l)))
+              ((pair? next) (and (pred (car l)) (loop next)))
+              (else (and (pred (car l)) (every pred next)))))))
+   (else
       (let loop ((lsts (cons lst more-lists)))
         (if (%search-list-end? lsts)
             #t
@@ -1642,7 +1659,7 @@
               (if (%search-list-final? next)
                   (apply pred (map car lsts))
                   (and (apply pred (map car lsts))
-                       (loop next))))))))
+                       (loop next)))))))))
 
 ; Inspect only the current pairs. Successful searches need not validate
 ; the unvisited tail; checking successors identifies the final tail call.
@@ -2201,12 +2218,18 @@
       '()
       (begin
         (%require-circular-lists "filter-map" (cons lst more-lists))
+        (if (null? more-lists)
+            (let loop ((l lst) (acc '()))
+              (if (pair? l)
+                  (let ((result (proc (car l))))
+                    (loop (cdr l) (if result (cons result acc) acc)))
+                  (begin (null-list? l) (reverse acc))))
         (let loop ((lists (cons lst more-lists)) (acc '()))
           (if (%search-list-end? lists)
               (reverse acc)
               (let ((result (apply proc (map car lists))))
                 (loop (map cdr lists)
-                      (if result (cons result acc) acc))))))))
+                      (if result (cons result acc) acc)))))))))
 
 ; pair-for-each - like for-each but proc receives pairs.  As with the other
 ; SRFI-1 multi-list traversals, stop at the shortest list and permit circular
