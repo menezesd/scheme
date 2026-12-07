@@ -1329,11 +1329,18 @@
                 (cdr rest)
                 (or any-inexact? (inexact? next)))))))
 
+; Two exact integers need none of the NaN and exactness bookkeeping.
 (define (max x . rest)
-  (%min/max "max" (lambda (best next) (not (> best next))) x rest))
+  (if (and (pair? rest) (null? (cdr rest))
+           (exact-integer? x) (exact-integer? (car rest)))
+      (if (< x (car rest)) (car rest) x)
+      (%min/max "max" (lambda (best next) (not (> best next))) x rest)))
 
 (define (min x . rest)
-  (%min/max "min" (lambda (best next) (> best next)) x rest))
+  (if (and (pair? rest) (null? (cdr rest))
+           (exact-integer? x) (exact-integer? (car rest)))
+      (if (> x (car rest)) (car rest) x)
+      (%min/max "min" (lambda (best next) (> best next)) x rest)))
 
 ; Inexactness is contagious through gcd/lcm the same way it is through the
 ; other numeric operators, including via the zero short-circuits: gcd2's base
