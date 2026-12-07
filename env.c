@@ -623,7 +623,19 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
     unsigned vals = cdr(frame);
     unsigned vars = car(frame);
 
-    if (!env_binding_list_acyclic(vars)) {
+    // A frame with an index already describes every binding in it, so an
+    // existing name is found directly and a new one needs no walk of the
+    // list to prove it absent. Otherwise defining each of the ~1000 globals
+    // in turn walked the whole frame twice (cycle check, then the scan).
+    env_frame_index *ix = env_index_for(frame);
+    if (ix) {
+        unsigned cell = env_index_probe(ix, vid);
+        if (cell && IS_PAIR(cell)) {
+            cell_set_car(cell, aval);
+            return var;
+        }
+        vars = 0;
+    } else if (!env_binding_list_acyclic(vars)) {
         show_error("define: invalid environment frame");
         return TOK_ERROR;
     }

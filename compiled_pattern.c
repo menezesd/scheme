@@ -37,12 +37,20 @@ void pattern_reset_after_panic(void)
     active_match_state = NULL;
 }
 
+// Registrations since the last sweep, how many survived it, and the
+// full-collection count it ran at: gc_sweep_patterns_if_due rate-limits the
+// heap scan with them, as gc_sweep_code_objects_if_due does for code.
+static size_t patterns_since_sweep;
+static size_t patterns_live_after_sweep;
+static unsigned major_collections_at_last_pattern_sweep;
+
 void pattern_register(compiled_pattern *pat)
 {
     if (!pat || compiled_pattern_is_registered(pat))
         return;
     pat->gc_next = compiled_pattern_registry;
     compiled_pattern_registry = pat;
+    patterns_since_sweep++;
 }
 
 static void pattern_unregister(compiled_pattern *pat)
@@ -384,6 +392,7 @@ void gc_sweep_patterns(void)
     }
 
     // Sweep: remove unreachable patterns from registry
+    size_t live = 0;
     compiled_pattern **prev = &compiled_pattern_registry;
     while (*prev) {
         compiled_pattern *pat = *prev;
@@ -393,9 +402,28 @@ void gc_sweep_patterns(void)
             // Free the pattern
             compiled_pattern_destroy_unregistered(pat);
         } else {
+            live++;
             prev = &pat->gc_next;
         }
     }
+    patterns_since_sweep = 0;
+    patterns_live_after_sweep = live;
+    major_collections_at_last_pattern_sweep = ctx.major_gc_count;
+}
+
+// Sweep only when it can pay for the scan of the whole heap it needs: a full
+// collection has run since the last sweep (only then can cells holding
+// patterns have been freed), or enough patterns have been registered to
+// amortise it. Sweeping after every top-level form made loading a file cost
+// O(forms x heap).
+void gc_sweep_patterns_if_due(void)
+{
+    size_t threshold = patterns_live_after_sweep;
+    if (threshold < 4096)
+        threshold = 4096;
+    if (ctx.major_gc_count != major_collections_at_last_pattern_sweep ||
+        patterns_since_sweep >= threshold)
+        gc_sweep_patterns();
 }
 
 // ============================================================================

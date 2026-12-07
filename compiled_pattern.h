@@ -253,6 +253,7 @@ void minor_gc_update_all_patterns(void);
 void gc_update_active_pattern_state(void);
 void minor_gc_update_active_pattern_state(void);
 void gc_sweep_patterns(void);
+void gc_sweep_patterns_if_due(void);
 void gc_mark_pattern(compiled_pattern *pat);
 
 // Debug

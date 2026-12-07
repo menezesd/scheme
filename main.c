@@ -61,8 +61,8 @@ static unsigned eval_expr(unsigned expr, unsigned env)
         vm_init(&vm);
         result = vm_run(&vm, code, env);
         vm_free(&vm);
-        gc_sweep_code_objects();
-        gc_sweep_patterns();
+        gc_sweep_code_objects_if_due();
+        gc_sweep_patterns_if_due();
     } else {
         result = eval_obj(expr, env);
     }
