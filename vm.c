@@ -1935,13 +1935,17 @@ static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
     return true;
 }
 
-// Box any fixnum values in the top N stack slots (for passing to primitives/closures)
-static bool vm_box_stack_args(vm_state *vm, unsigned argc)
+// Validate that the top N stack slots exist, then optionally box their fixnum
+// values (for passing to primitives/closures). Primitives marked
+// PRIM_FIXNUM_ARGS pass box == false, but the underflow check still applies.
+static bool vm_prepare_stack_args(vm_state *vm, unsigned argc, bool box)
 {
     if (argc > vm->sp) {
         VM_ERROR(vm, "stack underflow");
         return false;
     }
+    if (!box)
+        return true;
     // Collection updates slots in place and does not resize the VM stack.
     unsigned *argv = vm->stack + (vm->sp - argc);
     for (unsigned i = 0; i < argc; i++) {
@@ -2248,10 +2252,13 @@ static void vm_apply_regular_primitive(vm_state *vm, int64_t prim_id,
 
 static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
 {
-    // Ensure all arguments are boxed cell indices before binding.
-    // Protect fn across boxing since store() can trigger GC.
+    // Ensure all arguments are boxed cell indices before binding. A primitive
+    // marked PRIM_FIXNUM_ARGS reads fixnums directly, so its arguments can
+    // stay tagged. Protect fn across boxing since store() can trigger GC.
     gc_protect(&fn);
-    bool boxed_args = vm_box_stack_args(vm, argc);
+    bool skip_boxing =
+        IS_BUILTIN(fn) && primitive_has_flag(CELL_ID(fn), PRIM_FIXNUM_ARGS);
+    bool boxed_args = vm_prepare_stack_args(vm, argc, !skip_boxing);
     gc_unprotect(1);
     if (!boxed_args)
         return;
@@ -3142,8 +3149,10 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned argc_word = vm->code->code[vm->ip++];
             unsigned argc = argc_word & ~PRIM_TAIL_FLAG;
 
-            // Ensure all args are boxed cell indices for primitives
-            if (!vm_box_stack_args(vm, argc))
+            // Ensure all args are boxed cell indices for primitives, except
+            // for the audited ones that read tagged fixnums directly.
+            if (!vm_prepare_stack_args(
+                    vm, argc, !primitive_has_flag(prim_id, PRIM_FIXNUM_ARGS)))
                 break;
 
             // Get pointer to arguments on stack (no list building needed)
@@ -3849,7 +3858,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 }
             }
             unsigned argc = op == OP_APPEND ? 2 : 1;
-            if (!vm_box_stack_args(vm, argc))
+            if (!vm_prepare_stack_args(vm, argc, true))
                 break;
             unsigned result = apply_primitive_argv(
                 op == OP_LENGTH ? PLENGTH : op == OP_APPEND ? PAPPEND : PREVERSE,

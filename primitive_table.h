@@ -36,6 +36,11 @@
 // Bound only while bootstrapping the standard library (main.c), not in
 // default_environment.
 #define PRIM_BOOTSTRAP (1u << 5)
+// Every argument is read through the numeric tower (is_numeric,
+// exact_int64_value, to_double, to_bignum, ...) or through a checked type
+// predicate, so a tagged fixnum in an argument slot is handled like its boxed
+// form. The engines may therefore pass fixnum arguments to it unboxed.
+#define PRIM_FIXNUM_ARGS (1u << 6)
 
 // max_args of a primitive that takes any number of arguments from min_args.
 #define PRIM_ARGS_ANY UINT8_MAX

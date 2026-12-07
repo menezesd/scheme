@@ -4880,6 +4880,37 @@ TEST(vm_regular_primitive_calls_preserve_the_stack_prefix)
     PASS();
 }
 
+TEST(vm_audited_primitives_receive_unboxed_fixnums)
+{
+    // values returns its argument unchanged, so the result shows whether the
+    // engine boxed a tagged fixnum before the primitive saw it.
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned arg = code_add_const(code, MAKE_FIXNUM(17));
+    unsigned values = code_add_const(code, mk_primop(PVALUES));
+    const unsigned words[] = {
+        OP_CONST, arg, OP_PRIM, PVALUES, 1,
+        OP_CONST, arg, OP_CONST, values, OP_CALL, 1,
+        OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT_EQ(vm.sp, 2);
+    ASSERT(IS_FIXNUM(vm.stack[0]));
+    ASSERT_EQ(FIXNUM_VALUE(vm.stack[0]), 17);
+    ASSERT(IS_FIXNUM(vm.stack[1]));
+    ASSERT_EQ(FIXNUM_VALUE(vm.stack[1]), 17);
+    // vm_dispatch boxes only its final return value.
+    ASSERT(deep_equal(result, MAKE_FIXNUM(17)));
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(vm_apply_preserves_operands_if_argument_expansion_overflows)
 {
     code_object *code = code_new();
@@ -8595,6 +8626,7 @@ int main(void)
     RUN_TEST(vm_run_rejects_primitive_stack_underflow);
     RUN_TEST(vm_apply_preserves_operands_if_argument_expansion_overflows);
     RUN_TEST(vm_regular_primitive_calls_preserve_the_stack_prefix);
+    RUN_TEST(vm_audited_primitives_receive_unboxed_fixnums);
     RUN_TEST(vm_callcc_captures_the_stack_without_its_procedure_operand);
     RUN_TEST(vm_stack_underflow_does_not_mutate_environment);
     RUN_TEST(vm_set_and_set_void_preserve_stack_effects);
