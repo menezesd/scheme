@@ -7377,3 +7377,13 @@
 (test "string-hash is FNV-1a over minimal code point bytes" '(2166136261 3826002220 3214735720 3414070213)
       (list (string-hash "") (string-hash "a") (string-hash "foobar")
             (string-hash "λ日本\x1F600;")))
+
+(define-library (test-lib renames)
+  (export f (rename g h))
+  (import (scheme base))
+  (begin (define (f x) (* x 2)) (define (g x) (+ x 1))))
+(import (prefix (test-lib renames) tl:))
+(import (rename (test-lib renames) (f tl-f)))
+(test "define-library export rename and import prefix/rename" '(4 3 4 3 5)
+      (list (tl:f 2) (tl:h 2) (tl-f 2) (h 2)
+            (let () (import (only (test-lib renames) f) (except (test-lib renames) f)) (h 4))))

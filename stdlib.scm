@@ -5971,17 +5971,88 @@
           specs)
         (%r7rs-environment specs))))
 
-(define-syntax import
-  (syntax-rules ()
-    ((import spec ...)
-     (begin))))
+;; Libraries are not namespaced: a library's definitions go straight into the
+;; global environment. What import and export can still express is naming, so
+;; the exports of each define-library are recorded, and an import that renames
+;; or prefixes them defines the new names as aliases of the originals.
+(define *library-exports* '())
 
+(define (%register-library-exports! name specs)
+  (let ((externals (map (lambda (spec) (if (pair? spec) (caddr spec) spec))
+                        specs))
+        (existing (assoc name *library-exports*)))
+    (if existing
+        (set-cdr! existing (append (cdr existing) externals))
+        (set! *library-exports*
+              (cons (cons name externals) *library-exports*)))))
+
+; The (external-name . global-name) pairs an import set brings in, or #f if
+; it names a library that was not defined here (a built-in one, say).
+(define (%import-set-bindings spec)
+  (if (and (pair? spec) (memq (car spec) '(only except prefix rename))
+           (pair? (cdr spec)) (pair? (cddr spec)))
+      (let ((inner (%import-set-bindings (cadr spec)))
+            (args (cddr spec)))
+        (and inner
+             (case (car spec)
+               ((only)
+                (filter (lambda (b) (memq (car b) args)) inner))
+               ((except)
+                (filter (lambda (b) (not (memq (car b) args))) inner))
+               ((prefix)
+                (map (lambda (b)
+                       (cons (string->symbol
+                              (string-append (symbol->string (car args))
+                                             (symbol->string (car b))))
+                             (cdr b)))
+                     inner))
+               (else
+                (map (lambda (b)
+                       (let ((r (assq (car b) args)))
+                         (if (and r (pair? (cdr r)))
+                             (cons (cadr r) (cdr b))
+                             b)))
+                     inner)))))
+      (let ((entry (assoc spec *library-exports*)))
+        (and entry (map (lambda (n) (cons n n)) (cdr entry))))))
+
+(define-syntax import
+  (er-macro-transformer
+   (lambda (form rename compare)
+     (let ((defs '()))
+       (for-each
+        (lambda (spec)
+          (let ((bindings (%import-set-bindings spec)))
+            (if bindings
+                (for-each
+                 (lambda (b)
+                   (if (not (eq? (car b) (cdr b)))
+                       (set! defs
+                             (cons (list (rename 'define) (car b) (cdr b))
+                                   defs))))
+                 bindings))))
+        (cdr form))
+       (cons (rename 'begin) (reverse defs))))))
+
+(define-syntax %library-aliases
+  (syntax-rules (rename)
+    ((_) (begin))
+    ((_ (rename internal external) more ...)
+     (begin (define external internal) (%library-aliases more ...)))
+    ((_ id more ...) (%library-aliases more ...))))
+
+; Exports are handled last, once the library body has defined everything:
+; an (export (rename a b)) defines b as an alias of a.
 (define-syntax define-library
-  (syntax-rules (export import begin include include-ci)
+  (syntax-rules (export import begin include include-ci %export)
     ((define-library name)
      (begin))
+    ((define-library name (%export spec ...) clause ...)
+     (begin (%library-aliases spec ...)
+            (%register-library-exports! 'name '(spec ...))
+            (define-library name clause ...)))
     ((define-library name (export export-spec ...) clause ...)
-     (define-library name clause ...))
+     (define-library name clause ... (%export export-spec ...)))
     ((define-library name (import import-spec ...) clause ...)
      (define-library name clause ...))
     ((define-library name (begin body ...) clause ...)
