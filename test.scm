@@ -7349,3 +7349,28 @@
       ;; failing suite: its recipe took grep's exit status, and the pattern
       ;; matches the PASS lines that are always present.
       (exit 1)))
+
+(test "burst-string matches MIT" '(("a" "b" "" "c") ("a" "b" "c") ("") () ("" "a" "") ("a"))
+      (list (burst-string "a b  c" #\space #f)
+            (burst-string "a b  c" #\space #t)
+            (burst-string "" #\space #f)
+            (burst-string "" #\space #t)
+            (burst-string " a " #\space #f)
+            (burst-string " a " #\space #t)))
+(test "hash-table-contains?" '(#t #f)
+      (let ((h (make-equal-hash-table)))
+        (hash-table-set! h 1 2)
+        (list (hash-table-contains? h 1) (hash-table-contains? h 2))))
+(test "string-pad fast path agrees with grapheme-aware padding"
+      '("   42" "345" "ab.." "abc" "  é" " e\x301;x" "a\r\n" "  日本")
+      (list (string-pad-left "42" 5) (string-pad-left "12345" 3)
+            (string-pad-right "ab" 4 #\.) (string-pad-right "abcdef" 3)
+            (string-pad-left "é" 3) (string-pad-left "e\x301;x" 3)
+            (string-pad-right "a\r\nb" 3) (string-pad-left "日本" 4)))
+(test "any/every single-list fast paths" '(#t #f 4 #f #t 6)
+      (list (any even? '(1 3 4)) (any even? '(1 3))
+            (any (lambda (x) (and (even? x) x)) '(1 4))
+            (every even? '(2 3)) (every even? '()) (every (lambda (x) (* 2 x)) '(1 2 3))))
+(test "gcd and lcm" '(0 4 2 2 2.0 2 1 12 12 0 12.0 60)
+      (list (gcd) (gcd 4) (gcd 4 6) (gcd 4 6 8) (gcd 4.0 6) (gcd -4 6)
+            (lcm) (lcm 4 6) (lcm -4 6) (lcm 0 5) (lcm 4.0 6) (lcm 3 4 5)))

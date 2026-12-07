@@ -80,6 +80,30 @@
                      i)
                     (else (loop (- i 1)))))))))
 
+;; MIT: hash-table-contains? is the current name for hash-table-exists?.
+(define (hash-table-contains? table key)
+  (hash-table-exists? table key))
+
+;; MIT: split string at each delimiter character. With allow-runs? true,
+;; adjacent delimiters count as one, so no empty strings are produced.
+(define (burst-string string delim allow-runs?)
+  (if (not (string? string))
+      (error "burst-string: expected a string" string))
+  (let ((delimiter? (cond ((char? delim) (lambda (c) (char=? c delim)))
+                          ((char-set? delim) (lambda (c) (char-in-set? c delim)))
+                          (else (error "burst-string: expected a character"
+                                       delim))))
+        (n (string-length string)))
+    (let loop ((i 0) (start 0) (parts '()))
+      (define (add)
+        (if (and allow-runs? (= start i))
+            parts
+            (cons (substring string start i) parts)))
+      (cond ((= i n) (reverse (add)))
+            ((delimiter? (string-ref string i))
+             (loop (+ i 1) (+ i 1) (add)))
+            (else (loop (+ i 1) start parts))))))
+
 (define (string-search-all pattern text . args)
   (if (> (length args) 2)
       (error "string-search-all: expected at most start and end"))
@@ -5299,25 +5323,54 @@
              (substring str start end)))
           (else str))))))
 
+; True when every character is its own grapheme cluster: nothing at or
+; above U+0300 (combining marks, joiners, regional indicators, Hangul
+; jamo, emoji modifiers...) and no #\return, which pairs with #\newline.
+(define (%string-trivial-graphemes? str)
+  (let ((n (string-length str)))
+    (let loop ((i 0))
+      (or (= i n)
+          (let ((c (string-ref str i)))
+            (and (char<? c #\x300)
+                 (not (char=? c #\return))
+                 (loop (+ i 1))))))))
+
+; string-pad-left/right on text and fill that need no grapheme analysis.
+; Anything else, and every error, goes through string-padder.
+(define (%pad-string who where str k fill)
+  (if (and (string? str)
+           (char? fill)
+           (exact-nonnegative-integer? k)
+           (char<? fill #\x300)
+           (not (char=? fill #\return))
+           (%string-trivial-graphemes? str))
+      (let ((n (string-length str)))
+        (cond ((< n k)
+               (let ((padding (make-string (- k n) fill)))
+                 (if (eq? where 'trailing)
+                     (string-append str padding)
+                     (string-append padding str))))
+              ((> n k)
+               (if (eq? where 'trailing)
+                   (substring str 0 k)
+                   (substring str (- n k) n)))
+              (else str)))
+      ((string-padder 'where where
+                      'fill-with (string fill))
+       str
+       k)))
+
 (define (string-pad-left str k . maybe-char)
   (if (> (length maybe-char) 1)
       (error "string-pad-left: too many arguments"))
-  ((string-padder 'where 'leading
-                  'fill-with (string (if (null? maybe-char)
-                                         #\space
-                                         (car maybe-char))))
-   str
-   k))
+  (%pad-string "string-pad-left" 'leading str k
+               (if (null? maybe-char) #\space (car maybe-char))))
 
 (define (string-pad-right str k . maybe-char)
   (if (> (length maybe-char) 1)
       (error "string-pad-right: too many arguments"))
-  ((string-padder 'where 'trailing
-                  'fill-with (string (if (null? maybe-char)
-                                         #\space
-                                         (car maybe-char))))
-   str
-   k))
+  (%pad-string "string-pad-right" 'trailing str k
+               (if (null? maybe-char) #\space (car maybe-char))))
 
 (define (trim-procedure to-trim)
   (cond ((procedure? to-trim) to-trim)
