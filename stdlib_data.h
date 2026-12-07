@@ -5678,7 +5678,7 @@ static const char stdlib_scm[] =
     "(define (logistic x)\n"
     "  (if (< x 0)\n"
     "      (let ((e (exp x))) (/ e (+ 1 e)))\n"
-    "      (/ 1 (+ 1 (exp (- x))))))\n"
+    "      (/ 1 (+ 1 (exp (exact->inexact (- x)))))))\n"
     "\n"
     "(define (logit p)\n"
     "  (log (/ p (- 1 p))))\n"

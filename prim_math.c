@@ -1049,9 +1049,55 @@ static unsigned exact_rational_expt_result(bignum *num_power,
     return normalize_rational_cells(result_num, result_den);
 }
 
+// True if v is the exact integer n. Inexact zero and one are other types.
+static bool is_exact_small_integer(unsigned v, int64_t n)
+{
+    int64_t value;
+    return exact_int64_value(v, &value) && value == n;
+}
+
+// MIT, and R7RS by leave, answer these exact arguments exactly: (exp 0) is 1,
+// (sin 0) is 0, (log 1) is 0, and so on. Returns TOK_ERROR for no such case.
+static unsigned exact_special_case(unsigned prim_id, unsigned argc,
+                                   unsigned *argv)
+{
+    if (argc == 1) {
+        switch (prim_id) {
+        case PEXP:
+        case PCOS:
+            if (is_exact_small_integer(argv[0], 0))
+                return MAKE_FIXNUM(1);
+            break;
+        case PSIN:
+        case PTAN:
+        case PASIN:
+        case PATAN:
+            if (is_exact_small_integer(argv[0], 0))
+                return MAKE_FIXNUM(0);
+            break;
+        case PLOG:
+        case PACOS:
+            if (is_exact_small_integer(argv[0], 1))
+                return MAKE_FIXNUM(0);
+            break;
+        default:
+            break;
+        }
+    } else if (argc == 2 && prim_id == PATAN &&
+               is_exact_small_integer(argv[0], 0)) {
+        int64_t x;
+        if (exact_int64_value(argv[1], &x) && x > 0)
+            return MAKE_FIXNUM(0);
+    }
+    return TOK_ERROR;
+}
+
 unsigned apply_math_primitive(unsigned prim_id, unsigned argc,
                               unsigned *argv)
 {
+    unsigned exact_result = exact_special_case(prim_id, argc, argv);
+    if (exact_result != TOK_ERROR)
+        return exact_result;
     if (prim_id == PASIN || prim_id == PACOS) {
         bool is_asin = (prim_id == PASIN);
         const char *name = is_asin ? "asin" : "acos";

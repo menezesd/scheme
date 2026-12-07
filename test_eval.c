@@ -4369,7 +4369,7 @@ TEST(compiled_add1_sub1_support_non_integer_numbers)
     unsigned env = default_environment();
     GC_GUARD;
     gc_protect(&env);
-    unsigned inexact = compiled_eval_string("(let ((x 0)) (+ 1 (exp x)))", env);
+    unsigned inexact = compiled_eval_string("(let ((x 0.)) (+ 1 (exp x)))", env);
     ASSERT(IS_INEXACT(inexact));
     ASSERT(to_double(inexact) == 2.0);
 
@@ -4390,7 +4390,7 @@ TEST(compiled_add1_sub1_support_non_integer_numbers)
     ASSERT(to_double(sub) == 0.0);
 
     unsigned logistic_shape = compiled_eval_string(
-        "(let ((x 0)) (/ 1 (+ 1 (exp (- x)))))", env);
+        "(let ((x 0.)) (/ 1 (+ 1 (exp (- x)))))", env);
     ASSERT(IS_INEXACT(logistic_shape));
     ASSERT(to_double(logistic_shape) == 0.5);
     PASS();

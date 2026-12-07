@@ -7387,3 +7387,7 @@
 (test "define-library export rename and import prefix/rename" '(4 3 4 3 5)
       (list (tl:f 2) (tl:h 2) (tl-f 2) (h 2)
             (let () (import (only (test-lib renames) f) (except (test-lib renames) f)) (h 4))))
+
+(test "exact special cases of transcendental functions are exact" '(1 0 1 0 0 0 0 0 0 1.0 0.0)
+      (list (exp 0) (sin 0) (cos 0) (log 1) (atan 0) (asin 0) (acos 1) (angle 5)
+            (atan 0 1) (exp 0.) (log 1.)))

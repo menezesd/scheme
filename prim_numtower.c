@@ -494,6 +494,10 @@ unsigned apply_numtower_primitive(unsigned prim_id, unsigned argc,
         if (!require_number(argv[0], "angle"))
             return TOK_ERROR;
         unsigned x = argv[0];
+        // The angle of a positive exact real is exactly 0 (as in MIT).
+        int64_t exact_value;
+        if (exact_int64_value(x, &exact_value) && exact_value > 0)
+            return MAKE_FIXNUM(0);
         double real, imag;
         get_complex_parts(x, &real, &imag);
         return store_inexact(atan2(imag, real));

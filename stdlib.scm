@@ -5676,7 +5676,7 @@
 (define (logistic x)
   (if (< x 0)
       (let ((e (exp x))) (/ e (+ 1 e)))
-      (/ 1 (+ 1 (exp (- x))))))
+      (/ 1 (+ 1 (exp (exact->inexact (- x)))))))
 
 (define (logit p)
   (log (/ p (- 1 p))))
