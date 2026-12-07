@@ -1004,6 +1004,27 @@
 ;; MIT's report of a condition: the message, then each irritant as write
 ;; shows it. make-error-object takes any irritants object; one that is not a
 ;; list is written as a whole.
+;; MIT define-structure, for the common form
+;;   (define-structure name field ...)   or   (define-structure (name option ...) field ...)
+;; where a field is a symbol or (symbol default). Options are ignored. It
+;; defines make-NAME, NAME?, NAME-FIELD and set-NAME-FIELD! over a record type.
+(define-syntax define-structure
+  (er-macro-transformer
+   (lambda (form rename compare)
+     (let* ((spec (cadr form))
+            (name (if (pair? spec) (car spec) spec))
+            (fields (map (lambda (f) (if (pair? f) (car f) f)) (cddr form)))
+            (text (symbol->string name))
+            (join (lambda parts (string->symbol (apply string-append parts)))))
+       `(,(rename 'define-record-type) ,name
+          (,(join "make-" text) ,@fields)
+          ,(join text "?")
+          ,@(map (lambda (f)
+                   (let ((ftext (symbol->string f)))
+                     (list f (join text "-" ftext)
+                           (join "set-" text "-" ftext "!"))))
+                 fields))))))
+
 ;; MIT names for the top-level environment. Evaluating in them is evaluating
 ;; in the interaction environment.
 (define system-global-environment (interaction-environment))

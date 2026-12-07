@@ -7413,3 +7413,9 @@
             (eq? user-initial-environment (interaction-environment))
             (condition? (guard (e (#t e)) (error "x")))
             (condition? 5)))
+
+(define-structure ds-point x y)
+(test "define-structure" '(10 2 #t #f)
+      (let ((p (make-ds-point 1 2)))
+        (set-ds-point-x! p 10)
+        (list (ds-point-x p) (ds-point-y p) (ds-point? p) (ds-point? 5))))
