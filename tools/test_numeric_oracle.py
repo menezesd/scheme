@@ -77,6 +77,34 @@ def integer_cases(rng):
     return cases
 
 
+def gcd_cases(rng):
+    """Reduced rationals exercise the bignum gcd (Lehmer steps)."""
+    pairs = []
+    for _ in range(300):
+        common = rng.getrandbits(rng.randrange(1, 900)) + 1
+        a = (rng.getrandbits(rng.randrange(1, 900)) + 1) * common
+        b = (rng.getrandbits(rng.randrange(1, 900)) + 1) * common
+        pairs.append((a, b))
+    fib = [1, 1]
+    while len(fib) < 1500:
+        fib.append(fib[-1] + fib[-2])
+    pairs.extend((fib[i + 1], fib[i]) for i in range(60, 1400, 37))
+    pairs.extend((fib[i] * fib[j], fib[i] * fib[j + 1])
+                 for i, j in ((300, 500), (700, 701), (1000, 1200)))
+    big = (1 << 2000) - 1
+    pairs.extend((((1 << 1500), (1 << 900) * 3), (big, big), (big, big // 3),
+                 (big * 7, big), (3 * (1 << 64), 5 * (1 << 64)),
+                 ((1 << 64) + 1, (1 << 64) - 1), ((1 << 96), (1 << 32) * 6)))
+    cases = []
+    for a, b in pairs:
+        g = math.gcd(a, b)
+        cases.append((f"(gcd {a} {-b})", g))
+        cases.append((f"(lcm {a} {-b})", a * b // g))
+        cases.append((f"(numerator (/ {a} {-b}))", -(a // g)))
+        cases.append((f"(denominator (/ {a} {b}))", b // g))
+    return cases
+
+
 def float_cases(rng):
     ratios = []
     for _ in range(256):
@@ -94,8 +122,39 @@ def float_cases(rng):
         for delta in (-3, -2, -1, 0, 1, 2, 3):
             magnitude = fractions.Fraction((1 << 53) + delta, 1 << 53) * scale
             ratios.extend((magnitude, -magnitude))
+    ratios.extend(exact_rounding_cases())
     return [(f"(exact->inexact {ratio})", ratio_float(ratio))
             for ratio in ratios]
+
+
+def exact_rounding_cases():
+    """Exact ties and neighbours at the boundaries where rounding changes.
+
+    The overflow midpoint DBL_MAX + ulp/2 = 2**1024 - 2**970 is the tie that
+    rounds to even, i.e. to infinity; just below it must stay DBL_MAX. Ties
+    between adjacent doubles elsewhere (normal, subnormal, and the
+    smallest-normal seam) are included, each with tiny offsets either side.
+    """
+    cases = []
+    dbl_max = (1 << 1024) - (1 << 971)
+    midpoint = (1 << 1024) - (1 << 970)
+    # Offsets are proper fractions so non-integer ratios hit the same edge.
+    offsets = [fractions.Fraction(n, d) for n, d in
+               ((0, 1), (1, 1), (1, 2), (1, 3), (1, 1 << 100), (1, 7 << 60))]
+    ties = [midpoint, dbl_max]
+    for exponent in (-1074, -1073, -1023, -1022, -1021, -53, 0, 52, 53, 1022):
+        # Spacing of doubles near 2**exponent (or the subnormal spacing).
+        ulp = fractions.Fraction(2) ** max(exponent - 52, -1074)
+        base = fractions.Fraction(2) ** exponent
+        ties.extend((base + ulp / 2, base + ulp * fractions.Fraction(3, 2),
+                     base - ulp / 4))
+    ties.append(fractions.Fraction(2) ** -1022 - fractions.Fraction(2) ** -1075)
+    for tie in ties:
+        for offset in offsets:
+            for sign in (1, -1):
+                cases.append(sign * (tie + offset))
+                cases.append(sign * (tie - offset))
+    return cases
 
 
 def radix_integer(value, radix):
@@ -205,7 +264,8 @@ def run(mode, cases, path):
 
 def main():
     rng = random.Random(492105)
-    cases = (integer_cases(rng) + float_cases(rng) + complex_radix_cases(rng)
+    cases = (integer_cases(rng) + gcd_cases(rng) + float_cases(rng)
+             + complex_radix_cases(rng)
              + inexact_complex_cases(rng))
     source = "".join(f"(write {expression}) (newline)\n"
                      for expression, _ in cases)

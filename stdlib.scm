@@ -1317,9 +1317,18 @@
 ; otherwise silently drop the inexactness of the whole call. Track it across
 ; the argument list and coerce once at the end.
 (define (%gcd2 a b)
-  (if (= b 0)
-      (abs a)
-      (%gcd2 b (remainder a b))))
+  (cond ((= b 0) (abs a))
+        ((= a 0) (abs b))
+        ((and (< -1073741824 a 1073741824) (< -1073741824 b 1073741824))
+         (let loop ((a a) (b b))
+           (if (= b 0)
+               (abs a)
+               (loop b (remainder a b)))))
+        ; Large operands: reducing b/a runs the native (Lehmer) bignum gcd,
+        ; and the reduced denominator is a / gcd.
+        (else
+         (let ((a (abs a)) (b (abs b)))
+           (quotient a (denominator (/ b a)))))))
 
 (define (%fold-exact-integers who combine initial args)
   (let loop ((result initial) (rest args) (any-inexact? #f))

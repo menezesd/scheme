@@ -1402,6 +1402,94 @@ bignum *bn_bitwise_not(const bignum *a)
 // Other Operations
 // ============================================================================
 
+// Bits [shift, shift + 62) of |b| as an integer.
+static uint64_t bn_window62(const bignum *b, size_t shift)
+{
+    size_t limb = shift / 32;
+    unsigned off = (unsigned)(shift % 32);
+    unsigned __int128 acc = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        size_t idx = limb + i;
+        if (idx < b->len)
+            acc |= (unsigned __int128)b->limbs[idx] << (32 * i);
+    }
+    return (uint64_t)((acc >> off) & ((UINT64_C(1) << 62) - 1));
+}
+
+// One Euclid step on (x, y), x >= y > 0, replacing them with (y, x mod y).
+static bool bn_gcd_mod_step(bignum **xp, bignum **yp)
+{
+    bignum *rem = bn_mod(*xp, *yp);
+    if (!rem)
+        return false;
+    bn_free(*xp);
+    *xp = *yp;
+    *yp = rem;
+    return true;
+}
+
+// One step of Lehmer's algorithm on x >= y > 0 with x longer than two
+// limbs: the leading 62 bits of both numbers decide a run of Euclid
+// quotients (Collins' condition: the quotient must agree at both extremes
+// of the uncertainty), which is then applied to the full numbers as a single
+// linear combination. Falls back to an ordinary division step when no
+// quotient could be decided or anything looks inconsistent.
+static bool bn_gcd_step(bignum **xp, bignum **yp)
+{
+    bignum *x = *xp, *y = *yp;
+    size_t shift = bn_bit_length(x) - 62;
+    int64_t xh = (int64_t)bn_window62(x, shift);
+    int64_t yh = (int64_t)bn_window62(y, shift);
+    int64_t A = 1, B = 0, C = 0, D = 1;
+    while (yh + C != 0 && yh + D != 0) {
+        int64_t q = (xh + A) / (yh + C);
+        if (q != (xh + B) / (yh + D))
+            break;
+        __int128 t1 = (__int128)A - (__int128)q * C;
+        __int128 t2 = (__int128)B - (__int128)q * D;
+        __int128 t3 = (__int128)xh - (__int128)q * yh;
+        A = C;
+        C = (int64_t)t1;
+        B = D;
+        D = (int64_t)t2;
+        xh = yh;
+        yh = (int64_t)t3;
+    }
+    if (B == 0)
+        return bn_gcd_mod_step(xp, yp);
+
+    size_t n = x->len;
+    limb_t *nx = malloc(2 * n * sizeof(limb_t));
+    if (!nx)
+        return false;
+    limb_t *ny = nx + n;
+    __int128 c1 = 0, c2 = 0;
+    for (size_t i = 0; i < n; i++) {
+        __int128 xi = x->limbs[i];
+        __int128 yi = i < y->len ? y->limbs[i] : 0;
+        c1 += A * xi + B * yi;
+        c2 += C * xi + D * yi;
+        nx[i] = (limb_t)(unsigned __int128)c1;
+        ny[i] = (limb_t)(unsigned __int128)c2;
+        c1 >>= 32;
+        c2 >>= 32;
+    }
+    bool consistent = c1 == 0 && c2 == 0;
+    bignum *newx = consistent ? bn_from_limbs(nx, n, 0) : NULL;
+    bignum *newy = consistent ? bn_from_limbs(ny, n, 0) : NULL;
+    free(nx);
+    if (!newx || !newy || bn_cmp_abs(newx, newy) < 0) {
+        bn_free(newx);
+        bn_free(newy);
+        return bn_gcd_mod_step(xp, yp);
+    }
+    bn_free(x);
+    bn_free(y);
+    *xp = newx;
+    *yp = newy;
+    return true;
+}
+
 bignum *bn_gcd(const bignum *a, const bignum *b)
 {
     bignum *x = bn_abs(a);
@@ -1411,17 +1499,32 @@ bignum *bn_gcd(const bignum *a, const bignum *b)
         bn_free(y);
         return NULL;
     }
+    if (bn_cmp_abs(x, y) < 0) {
+        bignum *t = x;
+        x = y;
+        y = t;
+    }
 
     while (!bn_is_zero(y)) {
-        bignum *rem = bn_mod(x, y);
-        if (!rem) {
+        if (x->len <= 2) {
+            uint64_t u = x->len > 1 ? ((uint64_t)x->limbs[1] << 32) | x->limbs[0]
+                                    : (x->len ? x->limbs[0] : 0);
+            uint64_t v = y->len > 1 ? ((uint64_t)y->limbs[1] << 32) | y->limbs[0]
+                                    : (y->len ? y->limbs[0] : 0);
+            while (v) {
+                uint64_t r = u % v;
+                u = v;
+                v = r;
+            }
+            bn_free(x);
+            bn_free(y);
+            return bn_from_uint(u);
+        }
+        if (!bn_gcd_step(&x, &y)) {
             bn_free(x);
             bn_free(y);
             return NULL;
         }
-        bn_free(x);
-        x = y;
-        y = rem;
     }
 
     bn_free(y);
