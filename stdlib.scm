@@ -3357,18 +3357,29 @@
     (let ((compare (if (null? maybe-key)
                        less?
                        (lambda (a b) (less? (key a) (key b))))))
-      (let sort-list ((xs lst))
-        (let split ((slow xs) (fast xs) (front '()))
-          (if (or (null? fast) (null? (cdr fast)))
-              (let ((left (reverse front))
-                    (right slow))
-                (cond ((null? right) left)
-                      ((null? (cdr right)) (%merge-nocheck compare left right))
-                      (else (%merge-nocheck compare
-                                            (sort-list left)
-                                            (sort-list right)))))
-              (split (cdr slow) (cddr fast)
-                     (cons (car slow) front))))))))
+      ; Sort the first n elements of xs, returning (sorted . remaining).
+      ; Counting once and recursing on lengths avoids copying each half out
+      ; (a cons plus a reverse per element per level). The tail comes back
+      ; in the result rather than through a mutable variable so that a
+      ; continuation captured in `compare` can be re-entered safely.
+      (let ()
+        (define (sort-n xs n)
+          (cond ((= n 1)
+                 (cons (list (car xs)) (cdr xs)))
+                ((= n 2)
+                 (let ((a (car xs)) (b (cadr xs)))
+                   (cons (if (compare b a) (list b a) (list a b))
+                         (cddr xs))))
+                (else
+                 (let* ((half (quotient n 2))
+                        (left (sort-n xs half))
+                        (right (sort-n (cdr left) (- n half))))
+                   (cons (%merge-nocheck compare (car left) (car right))
+                         (cdr right))))))
+        (let ((n (length lst)))
+          (if (= n 0)
+              '()
+              (car (sort-n lst n))))))))
 
 (define (stable-sort sequence less? . maybe-key)
   (if (> (length maybe-key) 1)
