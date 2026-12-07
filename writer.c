@@ -505,11 +505,19 @@ static void write_escaped(FILE *fp, const char *s, char delim)
     const unsigned char *start = (const unsigned char *)s;
     const unsigned char *p = start;
     for (; *p; p++) {
-        if (*p >= 0x20 && *p != 0x7f && *p != '\\' &&
+        // U+0080..U+009F (C1 controls) are UTF-8 C2 80..C2 9F.
+        bool c1 = p[0] == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F;
+        if (!c1 && *p >= 0x20 && *p != 0x7f && *p != '\\' &&
             *p != (unsigned char)delim)
             continue;
         if (p != start)
             fwrite(start, 1, (size_t)(p - start), fp);
+        if (c1) {
+            fprintf(fp, "\\x%X;", (unsigned)p[1]);
+            p++;
+            start = p + 1;
+            continue;
+        }
         switch (*p) {
         case '\\':
             fputs("\\\\", fp);
