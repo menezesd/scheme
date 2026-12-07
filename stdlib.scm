@@ -1343,14 +1343,21 @@
                   (or any-inexact? inexact-arg?)))))))
 
 (define (gcd . args)
-  (%fold-exact-integers "gcd: expected integer" %gcd2 0 args))
+  (if (and (pair? args) (pair? (cdr args)) (null? (cddr args))
+           (exact-integer? (car args)) (exact-integer? (cadr args)))
+      (%gcd2 (car args) (cadr args))
+      (%fold-exact-integers "gcd: expected integer" %gcd2 0 args)))
+
+(define (%lcm2 a b)
+  (if (or (= a 0) (= b 0))
+      0
+      (abs (* (quotient a (%gcd2 a b)) b))))
 
 (define (lcm . args)
-  (define (lcm2 a b)
-    (if (or (= a 0) (= b 0))
-        0
-        (abs (* (quotient a (%gcd2 a b)) b))))
-  (%fold-exact-integers "lcm: expected integer" lcm2 1 args))
+  (if (and (pair? args) (pair? (cdr args)) (null? (cddr args))
+           (exact-integer? (car args)) (exact-integer? (cadr args)))
+      (%lcm2 (car args) (cadr args))
+      (%fold-exact-integers "lcm: expected integer" %lcm2 1 args)))
 
 ;;; ============================================================================
 ;;; Higher-order functions
