@@ -4827,8 +4827,8 @@
 ; The optional equivalence and hash arguments (MIT) are accepted and
 ; ignored: the table compares keys with equal?.
 (define (alist->hash-table alist . args)
-  (if (> (length args) 2)
-      (error "alist->hash-table: too many arguments"))
+  (if (or (> (length args) 2) (not (every procedure? args)))
+      (error "alist->hash-table: unsupported optional arguments"))
   (%require-proper-list "alist->hash-table" alist)
   (let ((table (make-hash-table)))
     (for-each
