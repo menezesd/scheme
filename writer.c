@@ -56,11 +56,19 @@ void format_double_repr(char *buf, size_t size, double d)
         return;
     }
     // Shortest precision that round-trips through the reader
-    for (int prec = 1; prec <= 17; prec++) {
-        snprintf(buf, size, "%.*g", prec, d);
+    // Round-tripping is monotonic in the precision, so bisect for the
+    // shortest one: most doubles need 15-17 digits, and trying each in turn
+    // cost up to 17 snprintf/strtod pairs per number.
+    int lo = 1, hi = 17;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        snprintf(buf, size, "%.*g", mid, d);
         if (strtod(buf, NULL) == d)
-            break;
+            hi = mid;
+        else
+            lo = mid + 1;
     }
+    snprintf(buf, size, "%.*g", lo, d);
     // Integers beyond 1e15 can come out of %g in fixed notation with no
     // point or exponent, which would read back as an exact integer.
     size_t len = strlen(buf);
