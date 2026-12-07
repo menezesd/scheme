@@ -231,6 +231,12 @@ static visited_entry *visited_table;
 static size_t visited_cap;
 static int next_label = 0;
 static size_t visited_count;
+// Slots filled by the first few insertions. A write that visits only a
+// handful of cells then clears just those, rather than the whole table:
+// resetting 8192 entries made every write of a small object cost ~100KB of
+// memset. A table that has outgrown the log is cleared wholesale.
+#define VISITED_LOG_LEN 64
+static size_t visited_log[VISITED_LOG_LEN];
 static bool writer_emit_shared_labels = true;
 static bool writer_error = false;
 
@@ -295,7 +301,12 @@ static bool reset_visited(void)
     }
     if (!ensure_visited_capacity())
         return false;
-    memset(visited_table, 0, visited_cap * sizeof(*visited_table));
+    if (visited_count <= VISITED_LOG_LEN) {
+        for (size_t i = 0; i < visited_count; i++)
+            memset(&visited_table[visited_log[i]], 0, sizeof(*visited_table));
+    } else {
+        memset(visited_table, 0, visited_cap * sizeof(*visited_table));
+    }
     next_label = 0;
     visited_count = 0;
     return true;
@@ -334,6 +345,8 @@ static visited_entry *insert_visited(unsigned cell)
             visited_table[probe].label = -1;
             visited_table[probe].printed = false;
             visited_table[probe].active = false;
+            if (visited_count < VISITED_LOG_LEN)
+                visited_log[visited_count] = probe;
             visited_count++;
             return &visited_table[probe];
         }
