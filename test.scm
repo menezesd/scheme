@@ -7391,3 +7391,11 @@
 (test "exact special cases of transcendental functions are exact" '(1 0 1 0 0 0 0 0 0 1.0 0.0)
       (list (exp 0) (sin 0) (cos 0) (log 1) (atan 0) (asin 0) (acos 1) (angle 5)
             (atan 0 1) (exp 0.) (log 1.)))
+
+(test "write prints letters and digits as themselves, marks and symbols escaped"
+      "#\\λ #\\é #\\x301 #\\x1F600 #\\a"
+      (call-with-output-string
+       (lambda (p)
+         (write #\λ p) (write-char #\space p) (write #\é p) (write-char #\space p)
+         (write (integer->char #x301) p) (write-char #\space p)
+         (write (integer->char #x1F600) p) (write-char #\space p) (write #\a p))))

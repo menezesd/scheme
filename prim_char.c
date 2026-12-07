@@ -106,6 +106,20 @@ uint32_t unicode_downcase(uint32_t code)
                                  UNICODE_DOWNCASE_COUNT, code);
 }
 
+// Characters `write` may print as themselves rather than as #\x...: letters
+// and decimal digits that are not combining marks. Everything else (marks,
+// symbols, spaces, unassigned code points) stays escaped, which is always
+// safe to read back.
+bool unicode_is_plain_graphic(uint32_t code)
+{
+    if (unicode_char_has_combining_class(code))
+        return false;
+    return unicode_range_contains(unicode_alphabetic_ranges,
+                                  UNICODE_ALPHABETIC_RANGES_COUNT, code) ||
+           unicode_range_contains(unicode_decimal_ranges,
+                                  UNICODE_DECIMAL_RANGES_COUNT, code);
+}
+
 bool unicode_is_cased(uint32_t code)
 {
     return unicode_range_contains(unicode_cased_ranges,

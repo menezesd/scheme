@@ -548,6 +548,7 @@ static void write_escaped(FILE *fp, const char *s, char delim)
 // Unicode case folding (defined in prim_char.c, declared in prim_internal.h;
 // redeclared here to avoid pulling the whole primitive-internal header)
 uint32_t unicode_simple_foldcase(uint32_t code);
+bool unicode_is_plain_graphic(uint32_t code);
 bool unicode_full_foldcase(uint32_t code, const uint32_t **mapping,
                            size_t *length);
 
@@ -649,10 +650,20 @@ static void write_character_literal(FILE *fp, int c)
         fprintf(fp, "#\\tab");
         break;
     default:
-        if (c > 0x20 && c < 0x7f)
+        if (c > 0x20 && c < 0x7f) {
             fprintf(fp, "#\\%c", c);
-        else
+        } else if (c >= 0x80 && unicode_is_plain_graphic((uint32_t)c)) {
+            char encoded[4];
+            size_t len;
+            if (scheme_utf8_encode_scalar((uint32_t)c, encoded, &len)) {
+                fputs("#\\", fp);
+                fwrite(encoded, 1, len, fp);
+            } else {
+                fprintf(fp, "#\\x%X", (unsigned)c);
+            }
+        } else {
             fprintf(fp, "#\\x%X", (unsigned)c);
+        }
         break;
     }
 }
