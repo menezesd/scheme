@@ -934,8 +934,21 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
     vm_init(&vm);
     unsigned run_env = closure_env;
 
-    if (code->use_locals && !code->has_rest) {
-        if (!vm_push_arg_list(&vm, args, argc)) {
+    if (code->use_locals) {
+        // Fixed arguments go on the stack as they are; a rest parameter's
+        // slot holds the remaining list.
+        bool ok;
+        if (code->has_rest) {
+            unsigned rest = args;
+            ok = vm_reserve_stack(&vm, code->arity + 1);
+            for (unsigned i = 0; ok && i < code->arity; i++, rest = cdr(rest))
+                vm.stack[vm.sp++] = car(rest);
+            if (ok)
+                vm.stack[vm.sp++] = rest;
+        } else {
+            ok = vm_push_arg_list(&vm, args, argc);
+        }
+        if (!ok) {
             show_error("VM error: %s", vm.error_msg);
             vm_free(&vm);
             return TOK_ERROR;
@@ -1415,6 +1428,30 @@ vm_cont_call_status vm_call_continuation(unsigned continuation, unsigned args,
 // ============================================================================
 
 // Forward declaration for vm_handle_apply
+// Replace the arguments beyond the first `fixed` with a single list, leaving
+// fixed + 1 values on the stack (argc is updated). GC safe: everything stays
+// on the traced stack while the list is built.
+static bool vm_pack_rest_args(vm_state *vm, unsigned fixed, unsigned *argc)
+{
+    unsigned extra = *argc - fixed;
+    if (*argc > vm->sp) {
+        VM_ERROR(vm, "stack underflow");
+        return false;
+    }
+    if (extra == 0) {
+        vm_push(vm, 0);
+        if (vm->error)
+            return false;
+    } else {
+        unsigned base = vm->sp - extra;
+        unsigned list = make_list_from_argv(extra, &vm->stack[base]);
+        vm->stack[base] = list;
+        vm->sp = base + 1;
+    }
+    *argc = fixed + 1;
+    return true;
+}
+
 static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail);
 
 // Pinned singleton code object that call-with-values producer frames return
@@ -2256,6 +2293,13 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             return;
         }
 
+        // A stack-local procedure with a rest parameter keeps the extra
+        // arguments as one list in the slot after the fixed ones.
+        if (code->use_locals && code->has_rest) {
+            if (!vm_pack_rest_args(vm, code->arity, &argc))
+                return;
+        }
+
         // For tail calls: if the CURRENT function uses locals, clean them up
         // by shifting args down to overwrite the old locals
         if (tail && vm->fp > 0 && vm->code->use_locals) {
@@ -2270,7 +2314,7 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             vm->sp = vm->bp + argc;
         }
 
-        if (code->use_locals && !code->has_rest) {
+        if (code->use_locals) {
             // Stack locals path: args stay on stack, no env frame needed
             unsigned new_bp = vm->sp - argc;
 
@@ -4166,7 +4210,7 @@ unsigned vm_run(vm_state *vm, code_object *code, unsigned env)
     vm->env = env;
     // Preserve arguments preloaded by vm_call_closure for stack-local
     // closures; ordinary VM runs always start with an empty operand stack.
-    if (!code->use_locals || code->has_rest)
+    if (!code->use_locals)
         vm->sp = 0;
     vm->fp = 0;
     vm->bp = 0;

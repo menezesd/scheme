@@ -3398,11 +3398,15 @@ static bool locals_body_needs_environment(const code_object *code,
 {
     if (code_defines_outside_own_frames(code, body_start))
         return true;
-    for (unsigned p = params; IS_PAIR(p); p = cdr(p)) {
+    unsigned p = params;
+    for (; IS_PAIR(p); p = cdr(p)) {
         if (IS_ATOM(car(p)) &&
             children_reach_symbol(code, children_start, CELL_ID(car(p))))
             return true;
     }
+    // A rest parameter is the improper tail of the formals.
+    if (IS_ATOM(p) && children_reach_symbol(code, children_start, CELL_ID(p)))
+        return true;
     return false;
 }
 
@@ -3561,6 +3565,10 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     lambda_cctx->code->params = code_add_const(lambda_cctx->code, params);
     lambda_cctx->code->arity = arity;
     lambda_cctx->code->has_rest = has_rest;
+    // A self tail call compiled as a jump (or TRMC) re-enters with exactly
+    // arity arguments, which would skip packing the rest list.
+    if (has_rest)
+        lambda_cctx->loop_var_id = -1;
 
     // Stack locals: keep params on VM stack for direct access (LOCAL_GET)
     // instead of in environment frames. Only for fixed-arity functions where
@@ -3568,11 +3576,15 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     // prediction walks above). A body with internal defines needs an
     // environment frame for them; see body_defines_internally. A procedure
     // without parameters qualifies too: its let bindings can use slots.
-    if (!has_rest && arity <= 8 &&
+    // A rest parameter takes one more slot, holding the list of the extra
+    // arguments (vm_apply packs it before the call).
+    unsigned local_slots = arity + (has_rest ? 1 : 0);
+    if (local_slots <= 8 &&
         !body_defines_internally(body, lambda_env)) {
         bool can_use_locals = true;
         unsigned slot = 0;
-        for (unsigned p = params; p && IS_PAIR(p); p = cdr(p), slot++) {
+        unsigned p = params;
+        for (; p && IS_PAIR(p); p = cdr(p), slot++) {
             int64_t pid = CELL_ID(car(p));
             if (captured_by_inner_lambda(body, pid, lambda_env) ||
                 assigned_in_body(body, pid, lambda_env)) {
@@ -3581,8 +3593,16 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
             }
             lambda_cctx->local_ids[slot] = pid;
         }
+        if (can_use_locals && has_rest && IS_ATOM(p)) {
+            int64_t pid = CELL_ID(p);
+            if (captured_by_inner_lambda(body, pid, lambda_env) ||
+                assigned_in_body(body, pid, lambda_env))
+                can_use_locals = false;
+            else
+                lambda_cctx->local_ids[slot] = pid;
+        }
         if (can_use_locals) {
-            lambda_cctx->num_locals = (int)arity;
+            lambda_cctx->num_locals = (int)local_slots;
             lambda_cctx->code->use_locals = true;
             lambda_cctx->locals_env_len = compile_env_length(lambda_env);
             lambda_cctx->let_slots = true;
