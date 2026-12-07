@@ -252,6 +252,9 @@ static bool load_stdlib(unsigned *env)
         fprintf(stderr, "Error: could not load embedded stdlib\n");
         return false;
     }
+    // An unbuffered memory stream makes every character read a libc refill,
+    // each of which walks all open streams; give it a real buffer.
+    setvbuf(f, NULL, _IOFBF, 1 << 16);
     bool loaded = load_from_port(f, env, true, "<stdlib>");
     reader_forget_port(f);
     if (fclose(f) != 0 || !loaded) {
