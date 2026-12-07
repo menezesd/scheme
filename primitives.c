@@ -985,6 +985,33 @@ static unsigned set_pair_cdr(unsigned pair, unsigned value, const char *name)
 }
 
 // Returns the last pair of a (possibly improper) list, rejecting cycles
+// MIT/GNU Scheme's string-hash: FNV-1a over each character's minimal
+// little-endian byte representation (code points, not UTF-8 bytes), kept
+// to 32 bits after every byte.
+static unsigned string_hash_fnv(unsigned str)
+{
+    const char *s = require_string_ptr(str, "string-hash");
+    if (!s)
+        return TOK_ERROR;
+    size_t len = strlen(s);
+    uint32_t hash = 2166136261u;
+    size_t offset = 0;
+    while (offset < len) {
+        uint32_t code;
+        if ((unsigned char)s[offset] < 0x80) {
+            code = (unsigned char)s[offset++];
+        } else if (!scheme_utf8_decode_next(s, len, &offset, &code, NULL)) {
+            show_error("string-hash: invalid string");
+            return TOK_ERROR;
+        }
+        do {
+            hash = (hash ^ (code & 0xFF)) * 16777619u;
+            code >>= 8;
+        } while (code);
+    }
+    return store((int64_t)hash);
+}
+
 static unsigned string_length_value(unsigned str, const char *name)
 {
     char *s = require_string_ptr(str, name);
@@ -3270,6 +3297,8 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
         return hash_table_hash_value(argc, argv, "%hash-table-hash");
     case PHASH:
         return object_hash_value(argc, argv, HASH_EQUAL, "hash");
+    case PSTRINGHASH:
+        return string_hash_fnv(argv[0]);
     case PHASHBYIDENTITY:
         return object_hash_value(argc, argv, HASH_EQ, "hash-by-identity");
     default:
@@ -3635,6 +3664,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PHASHTABLEEQUIV:
     case PHASHTABLEHASH:
     case PHASH:
+    case PSTRINGHASH:
     case PHASHBYIDENTITY:
         return apply_misc_primitive(prim_id, argc, argv);
 

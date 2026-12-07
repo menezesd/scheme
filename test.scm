@@ -7374,3 +7374,6 @@
 (test "gcd and lcm" '(0 4 2 2 2.0 2 1 12 12 0 12.0 60)
       (list (gcd) (gcd 4) (gcd 4 6) (gcd 4 6 8) (gcd 4.0 6) (gcd -4 6)
             (lcm) (lcm 4 6) (lcm -4 6) (lcm 0 5) (lcm 4.0 6) (lcm 3 4 5)))
+(test "string-hash is FNV-1a over minimal code point bytes" '(2166136261 3826002220 3214735720 3414070213)
+      (list (string-hash "") (string-hash "a") (string-hash "foobar")
+            (string-hash "λ日本\x1F600;")))

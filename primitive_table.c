@@ -389,6 +389,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PHASHTABLEEQUIV] = PRIM("hash-table-equivalence-function", 1, 1, 0),
     [PHASHTABLEHASH] = PRIM("%hash-table-hash", 2, 3, 0),
     [PHASH] = PRIM("hash", 1, 2, 0),
+    [PSTRINGHASH] = PRIM("%string-hash", 1, 1, 0),
     [PHASHBYIDENTITY] = PRIM("hash-by-identity", 1, 2, 0),
 
     // Records: internal, wrapped by define-record-type and the MIT record

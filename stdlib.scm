@@ -5034,20 +5034,9 @@
         (error "string-hash: modulus must be a positive integer"))
     ; MIT/GNU Scheme's SRFI-69 hash is FNV-1a over each character's
     ; minimal little-endian byte representation, reduced to 32 bits after
-    ; every byte.  Processing code points rather than UTF-8 bytes is
-    ; important for compatibility with non-ASCII strings.
-    (let loop ((chars (string->list str)) (hash 2166136261))
-      (if (null? chars)
-          (if has-modulus? (modulo hash modulus) hash)
-          (let byte-loop ((code (char->integer (car chars)))
-                          (hash hash))
-            (let ((next (modulo
-                         (* (bitwise-xor hash (modulo code 256))
-                            16777619)
-                         4294967296)))
-              (if (< code 256)
-                  (loop (cdr chars) next)
-                  (byte-loop (quotient code 256) next))))))))
+    ; every byte (done natively by %string-hash).
+    (let ((hash (%string-hash str)))
+      (if has-modulus? (modulo hash modulus) hash))))
 
 (define (string-hash-ci str . maybe-modulus)
   (apply string-hash (string-foldcase str) maybe-modulus))
