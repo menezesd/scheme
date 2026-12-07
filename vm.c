@@ -3253,8 +3253,13 @@ static unsigned vm_dispatch(vm_state *vm)
         }
 
         case OP_CONS: {
-            if (!vm_box_stack_args(vm, 2))
+            // Fixnum operands go in as they are: a pair may hold either
+            // representation, and boxing each one cost a heap cell per
+            // integer stored in a list.
+            if (vm->sp < 2) {
+                VM_ERROR(vm, "stack underflow");
                 break;
+            }
             unsigned base = vm->sp - 2;
             unsigned result = alloc_cons(vm->stack[base], vm->stack[base + 1]);
             vm->stack[base] = result;
@@ -3646,8 +3651,10 @@ static unsigned vm_dispatch(vm_state *vm)
         case OP_LISTN: {
             unsigned count = op == OP_LISTN ? vm->code->code[vm->ip++]
                                             : op - OP_LIST1 + 1;
-            if (!vm_box_stack_args(vm, count))
+            if (count > vm->sp) {
+                VM_ERROR(vm, "stack underflow");
                 break;
+            }
             vm_build_stack_list(vm, count);
             break;
         }
