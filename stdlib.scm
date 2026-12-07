@@ -545,7 +545,17 @@
   (bitwise-not (bit-mask size position)))
 
 ;; MIT Scheme compatibility aliases
-(define random random-integer)
+; MIT: an inexact positive limit gives a real in [0, limit).
+(define (random limit . state)
+  (if (and (real? limit) (inexact? limit) (> limit 0))
+      (* limit (random-real))
+      (random-integer limit)))
+
+(define (hash-table-empty? table)
+  (= (hash-table-size table) 0))
+
+(define (make-string-hash-table . initial-size)
+  (make-equal-hash-table))
 
 ;; R7RS binary I/O
 
@@ -4814,9 +4824,11 @@
             (fail)
             (%hash-table-ref-primitive table key)))))
 
+; The optional equivalence and hash arguments (MIT) are accepted and
+; ignored: the table compares keys with equal?.
 (define (alist->hash-table alist . args)
-  (if (not (null? args))
-      (error "alist->hash-table: unsupported optional arguments"))
+  (if (> (length args) 2)
+      (error "alist->hash-table: too many arguments"))
   (%require-proper-list "alist->hash-table" alist)
   (let ((table (make-hash-table)))
     (for-each

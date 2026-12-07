@@ -7399,3 +7399,10 @@
          (write #\λ p) (write-char #\space p) (write #\é p) (write-char #\space p)
          (write (integer->char #x301) p) (write-char #\space p)
          (write (integer->char #x1F600) p) (write-char #\space p) (write #\a p))))
+
+(test "MIT hash table and random conveniences" '(#t #t #t #t 1)
+      (list (hash-table-empty? (make-equal-hash-table))
+            (hash-table? (make-string-hash-table))
+            (let ((r (random 5.))) (and (inexact? r) (>= r 0.) (< r 5.)))
+            (exact-integer? (random 5))
+            (hash-table-ref/default (alist->hash-table '((a . 1)) equal?) 'a 0)))
