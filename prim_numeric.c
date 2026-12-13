@@ -418,6 +418,25 @@ slow_path:;
     bool exact;
     numeric_level level = classify_args_argv(argc, argv, &exact);
 
+    // MIT: an exact zero times any finite number is an exact zero, even with
+    // a flonum or an inexact complex (while 0 * inf and 0 * nan stay nan).
+    if (!exact && (level == NUM_INEXACT || level == NUM_COMPLEX)) {
+        bool has_exact_zero = false, all_finite = true;
+        for (unsigned i = 0; i < argc; i++) {
+            int64_t xi;
+            if (exact_int64_value(argv[i], &xi) && xi == 0) {
+                has_exact_zero = true;
+                continue;
+            }
+            double r, im;
+            get_complex_parts(argv[i], &r, &im);
+            if (!isfinite(r) || !isfinite(im))
+                all_finite = false;
+        }
+        if (has_exact_zero && all_finite)
+            return store(0);
+    }
+
     switch (level) {
     case NUM_COMPLEX: {
         if (all_complex_args_exact(argc, argv)) {
@@ -680,6 +699,14 @@ slow_path:;
         return TOK_ERROR;
     bool exact;
     numeric_level level = classify_args_argv(argc, argv, &exact);
+
+    // MIT: an exact zero divided by a flonum is an exact zero.
+    {
+        int64_t first;
+        if (!exact && level == NUM_INEXACT && argc >= 2 &&
+            exact_int64_value(argv[0], &first) && first == 0)
+            return store(0);
+    }
 
     switch (level) {
     case NUM_COMPLEX: {
