@@ -129,6 +129,7 @@ unsigned alloc(void);
 unsigned alloc_cons(unsigned car_val, unsigned cdr_val);
 // The caller keeps argv entries rooted across allocation.
 unsigned make_list_from_argv(unsigned argc, const unsigned *argv);
+unsigned list_from_fixnums(const int32_t *keys, unsigned count);
 unsigned list_reverse_copy(unsigned list);
 
 // Shadow stack of GC roots: addresses of C variables holding cell indices,

@@ -3725,6 +3725,9 @@
   (%require-proper-list "list-sort" lst)
   (if (> (length maybe-key) 1)
       (error "list-sort: too many arguments"))
+  (or (and (null? maybe-key)
+           (or (eq? less? <) (eq? less? >))
+           (%sort-fixnums lst (eq? less? >)))
   (let ((key (if (null? maybe-key) (lambda (x) x) (car maybe-key))))
     (if (not (procedure? key))
         (error "list-sort: expected key procedure"))
@@ -3756,7 +3759,7 @@
         (let ((n (length lst)))
           (if (= n 0)
               '()
-              (car (sort-n lst n))))))))
+              (car (sort-n lst n)))))))))
 
 (define (stable-sort sequence less? . maybe-key)
   (if (> (length maybe-key) 1)

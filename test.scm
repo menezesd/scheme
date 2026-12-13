@@ -8858,6 +8858,13 @@
             (call/cc (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e)))
                                    (lambda () (error:bad-range-argument 5 'foo)))))))
 
+
+;;; Native fixnum sort fast path
+(test "sort of fixnums by < and > (list and vector)"
+      '((1 2 3 7) (7 3 2 1) () #(1 2 3) (1.5 2 3) (-5 -5 0 7 7))
+      (list (sort '(7 3 1 2) <) (sort '(7 3 1 2) >) (sort '() <)
+            (sort (vector 3 2 1) <) (sort '(3 1.5 2) <) (sort '(-5 7 0 7 -5) <)))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

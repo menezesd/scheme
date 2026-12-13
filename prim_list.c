@@ -86,6 +86,45 @@ unsigned prim_reverse(unsigned argc, unsigned *argv)
     return list_reverse_copy(argv[0]);
 }
 
+// (%sort-fixnums list descending?): the list sorted by < (or >), when it is a
+// proper list of fixnums; #f otherwise, so the caller falls back to the
+// general merge sort. Equal fixnums are indistinguishable, so stability is
+// moot, and fixnums are immediate, so the collector cannot invalidate them.
+static int fixnum_cmp_asc(const void *a, const void *b)
+{
+    int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int fixnum_cmp_desc(const void *a, const void *b)
+{
+    return fixnum_cmp_asc(b, a);
+}
+
+unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
+{
+    (void)argc;
+    unsigned count = 0;
+    for (unsigned p = argv[0]; p; p = cdr(p)) {
+        if (!IS_PAIR(p) || !IS_FIXNUM(car(p)) || ++count > 100000000u)
+            return CELL_ATOM_FALSE;
+    }
+    if (count == 0)
+        return 0;
+    int32_t *keys = malloc(count * sizeof(int32_t));
+    if (!keys)
+        return CELL_ATOM_FALSE;
+    unsigned i = 0;
+    for (unsigned p = argv[0]; p; p = cdr(p))
+        keys[i++] = FIXNUM_VALUE(car(p));
+    bool descending = argv[1] != CELL_ATOM_FALSE;
+    qsort(keys, count, sizeof(int32_t),
+          descending ? fixnum_cmp_desc : fixnum_cmp_asc);
+    unsigned result = list_from_fixnums(keys, count);
+    free(keys);
+    return result;
+}
+
 // ============================================================================
 // c[ad]{2,4}r
 // ============================================================================
@@ -238,7 +277,7 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
             show_error("%s: improper list", name);
         return TOK_ERROR;
     }
-    return ctx.atom_false;
+    return CELL_ATOM_FALSE;
 }
 
 unsigned prim_member_search(unsigned prim_id, unsigned argc, unsigned *argv)

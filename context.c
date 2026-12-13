@@ -1047,6 +1047,23 @@ unsigned make_list_from_argv(unsigned argc, const unsigned *argv)
     return list;
 }
 
+// A fresh list of the given fixnums, in order.
+unsigned list_from_fixnums(const int32_t *keys, unsigned count)
+{
+    unsigned result = 0;
+    unsigned cell = reserve_nursery_cells(count);
+    if (cell) {
+        for (unsigned i = count; i-- > 0; cell++)
+            result = init_cons(cell, MAKE_FIXNUM(keys[i]), result);
+    } else {
+        GC_GUARD;
+        gc_protect(&result);
+        for (unsigned i = count; i-- > 0;)
+            result = alloc_cons(MAKE_FIXNUM(keys[i]), result);
+    }
+    return result;
+}
+
 unsigned list_reverse_copy(unsigned list)
 {
     unsigned count;
