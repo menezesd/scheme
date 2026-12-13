@@ -98,6 +98,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PLENGTH] = PRIM("length", 1, 1, FOLD | FIXNUM_ARGS),
     [PAPPEND] = PRIM("append", 0, ANY, PURE | FIXNUM_ARGS),
     [PREVERSE] = PRIM("reverse", 1, 1, FIXNUM_ARGS),
+    [PIOTAFIXNUMS] = PRIM("%iota-fixnums", 3, 3, FIXNUM_ARGS),
     [PSORTFIXNUMS] = PRIM("%sort-fixnums", 2, 2, FIXNUM_ARGS),
     [PLASTPAIR] = PRIM("last-pair", 1, 1, NO_ALLOC | FIXNUM_ARGS),
     [PLISTTAIL] = PRIM("list-tail", 2, 2, NO_ALLOC | FIXNUM_ARGS),

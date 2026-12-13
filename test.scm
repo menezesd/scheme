@@ -8865,6 +8865,17 @@
       (list (sort '(7 3 1 2) <) (sort '(7 3 1 2) >) (sort '() <)
             (sort (vector 3 2 1) <) (sort '(3 1.5 2) <) (sort '(-5 7 0 7 -5) <)))
 
+
+(test "iota fast path and fallbacks" '((0 1 2) (10 7 4) () (1.5 2.5) (0 1/2) (1099511627776 1099511627777) (-1 0))
+      (list (iota 3) (iota 3 10 -3) (iota 0) (iota 2 1.5) (iota 2 0 1/2)
+            (iota 2 (expt 2 40)) (iota 2 -1)))
+(test "vector-map and vector-for-each single and multiple vectors" '(#(2 3) #(11 22) (1 2))
+      (let ((seen '()))
+        (vector-for-each (lambda (x) (set! seen (cons x seen))) #(2 1))
+        (list (vector-map (lambda (x) (+ x 1)) #(1 2))
+              (vector-map + #(1 2) #(10 20 30))
+              seen)))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

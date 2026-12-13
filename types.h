@@ -515,6 +515,7 @@ enum primitive_id {
     PAPPEND,
     PREVERSE,
     PSORTFIXNUMS,
+    PIOTAFIXNUMS,
     // String operations
     PSTRLEN,
     PSTRREF,

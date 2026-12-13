@@ -1853,6 +1853,8 @@ static unsigned apply_list_primitive(unsigned prim_id, unsigned argc,
         return prim_reverse(argc, argv);
     case PSORTFIXNUMS:
         return prim_sort_fixnums(argc, argv);
+    case PIOTAFIXNUMS:
+        return prim_iota_fixnums(argc, argv);
     case PLISTCOPY:
         return list_copy(argv[0]);
     case PLASTPAIR:
@@ -3451,6 +3453,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PCONCATENATE:
     case PREVERSE:
     case PSORTFIXNUMS:
+    case PIOTAFIXNUMS:
     case PLISTCOPY:
     case PLASTPAIR:
     case PLISTREF:

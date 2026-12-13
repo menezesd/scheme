@@ -1396,6 +1396,7 @@ unsigned prim_append(unsigned argc, unsigned *argv);
 unsigned prim_concatenate(unsigned lists);
 unsigned prim_reverse(unsigned argc, unsigned *argv);
 unsigned prim_sort_fixnums(unsigned argc, unsigned *argv);
+unsigned prim_iota_fixnums(unsigned argc, unsigned *argv);
 // PCAAR..PCDDDDR
 unsigned prim_cxr(unsigned prim_id, unsigned argc, unsigned *argv);
 // PMEMQ, PMEMV, PMEMBER, PASSQ, PASSV, PASSOC

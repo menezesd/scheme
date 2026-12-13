@@ -2135,10 +2135,11 @@
         (error "iota: expected numeric start"))
     (if (not (number? step))
         (error "iota: expected numeric step"))
-    (let loop ((i (- count 1)) (acc '()))
-      (if (< i 0)
-          acc
-          (loop (- i 1) (cons (+ start (* i step)) acc))))))
+    (or (%iota-fixnums count start step)
+        (let loop ((i (- count 1)) (acc '()))
+          (if (< i 0)
+              acc
+              (loop (- i 1) (cons (+ start (* i step)) acc)))))))
 
 ; range - generate list of integers [start, end)
 (define (range start end)
@@ -5458,11 +5459,24 @@
             (loop (+ i 1)))))))
 
 (define (vector-map proc vec . vecs)
-  (list->vector (%sequence-map vector-length vector-ref proc vec vecs
-                               (lambda (value) #t))))
+  (if (and (null? vecs) (vector? vec))
+      ; Single-vector fast path: no per-element ref/validate indirection.
+      (let ((n (vector-length vec)))
+        (let loop ((i 0) (acc '()))
+          (if (= i n)
+              (list->vector (reverse acc))
+              (loop (+ i 1) (cons (proc (vector-ref vec i)) acc)))))
+      (list->vector (%sequence-map vector-length vector-ref proc vec vecs
+                                   (lambda (value) #t)))))
 
 (define (vector-for-each proc vec . vecs)
-  (%sequence-for-each vector-length vector-ref proc vec vecs))
+  (if (and (null? vecs) (vector? vec))
+      (let ((n (vector-length vec)))
+        (let loop ((i 0))
+          (if (< i n)
+              (begin (proc (vector-ref vec i))
+                     (loop (+ i 1))))))
+      (%sequence-for-each vector-length vector-ref proc vec vecs)))
 
 (define (string-map proc str . strs)
   (list->string

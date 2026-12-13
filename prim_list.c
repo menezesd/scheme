@@ -125,6 +125,34 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
     return result;
 }
 
+// (%iota-fixnums count start step): the list start, start+step, ... when
+// count, start and step are fixnums and every element is a fixnum; #f
+// otherwise, so the caller falls back to the general iota.
+unsigned prim_iota_fixnums(unsigned argc, unsigned *argv)
+{
+    (void)argc;
+    if (!IS_FIXNUM(argv[0]) || !IS_FIXNUM(argv[1]) || !IS_FIXNUM(argv[2]))
+        return CELL_ATOM_FALSE;
+    int64_t count = FIXNUM_VALUE(argv[0]);
+    int64_t start = FIXNUM_VALUE(argv[1]), step = FIXNUM_VALUE(argv[2]);
+    if (count < 0 || count > 50000000)
+        return CELL_ATOM_FALSE;
+    if (count == 0)
+        return 0;
+    int64_t last = start + (count - 1) * step;
+    const int64_t lim = (int64_t)1 << 30;
+    if (start < -lim || start >= lim || last < -lim || last >= lim)
+        return CELL_ATOM_FALSE;
+    int32_t *keys = malloc((size_t)count * sizeof(int32_t));
+    if (!keys)
+        return CELL_ATOM_FALSE;
+    for (int64_t i = 0; i < count; i++)
+        keys[i] = (int32_t)(start + i * step);
+    unsigned result = list_from_fixnums(keys, (unsigned)count);
+    free(keys);
+    return result;
+}
+
 // ============================================================================
 // c[ad]{2,4}r
 // ============================================================================
