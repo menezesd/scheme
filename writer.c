@@ -1207,7 +1207,7 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         fprintf(fp, "[broken-heart]");
         break;
     case BT_EOF:
-        fprintf(fp, "#[eof]");
+        fprintf(fp, "#!eof");
         break;
     case BT_UNASSIGNED:
         // Not a value; printed only if a bug lets it escape (or in bytecode

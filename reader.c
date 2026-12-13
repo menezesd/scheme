@@ -799,6 +799,11 @@ static bool read_reader_directive(unsigned *datum)
         sb_free(&sb);
         return *datum != TOK_ERROR;
     }
+    if (strcmp(sb.data, "eof") == 0) {
+        *datum = CELL_EOF_OBJECT;
+        sb_free(&sb);
+        return true;
+    }
     if (strcmp(sb.data, "default") == 0) {
         *datum = atom_from_string("#!default");
         sb_free(&sb);
