@@ -50,30 +50,76 @@ void format_double_repr(char *buf, size_t size, double d)
         snprintf(buf, size, d < 0 ? "-inf.0" : "+inf.0");
         return;
     }
-    // Inexact integers show a decimal point (R5RS)
-    if (d >= -1e15 && d <= 1e15 && d == (double)(long long)d) {
-        snprintf(buf, size, "%.1f", d);
+    if (d == 0) {
+        snprintf(buf, size, signbit(d) ? "-0.0" : "0.0");
         return;
     }
-    // Shortest precision that round-trips through the reader
-    // Round-tripping is monotonic in the precision, so bisect for the
-    // shortest one: most doubles need 15-17 digits, and trying each in turn
-    // cost up to 17 snprintf/strtod pairs per number.
+    // Shortest digit count that round-trips through the reader. Round-trip
+    // is monotonic in the precision, so bisect rather than trying each.
+    char sci[40];
     int lo = 1, hi = 17;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
-        snprintf(buf, size, "%.*g", mid, d);
-        if (strtod(buf, NULL) == d)
+        snprintf(sci, sizeof(sci), "%.*e", mid - 1, d);
+        if (strtod(sci, NULL) == d)
             hi = mid;
         else
             lo = mid + 1;
     }
-    snprintf(buf, size, "%.*g", lo, d);
-    // Integers beyond 1e15 can come out of %g in fixed notation with no
-    // point or exponent, which would read back as an exact integer.
-    size_t len = strlen(buf);
-    if (!strpbrk(buf, ".e") && len + 2 < size)
-        memcpy(buf + len, ".0", 3);
+    snprintf(sci, sizeof(sci), "%.*e", lo - 1, d);
+    // sci is [-]D[.DDD]e[+-]XX: pull out the digits and the exponent.
+    char digits[24];
+    int n = 0;
+    const char *p = sci;
+    bool neg = *p == '-';
+    if (neg)
+        p++;
+    for (; *p && *p != 'e'; p++)
+        if (*p != '.')
+            digits[n++] = *p;
+    digits[n] = '\0';
+    while (n > 1 && digits[n - 1] == '0')
+        digits[--n] = '\0';
+    int e = atoi(p + 1);
+    // MIT's layout: positional while the result stays within 17 digits of
+    // the point (and below 1e18), scientific otherwise.
+    char out[96];
+    size_t pos = 0;
+    if (neg)
+        out[pos++] = '-';
+    if (e >= 0 && e <= 17) {
+        if (n > e + 1) {
+            memcpy(out + pos, digits, (size_t)e + 1);
+            pos += (size_t)e + 1;
+            out[pos++] = '.';
+            memcpy(out + pos, digits + e + 1, (size_t)(n - e - 1));
+            pos += (size_t)(n - e - 1);
+        } else {
+            memcpy(out + pos, digits, (size_t)n);
+            pos += (size_t)n;
+            for (int i = n; i < e + 1; i++)
+                out[pos++] = '0';
+            out[pos++] = '.';
+            out[pos++] = '0';
+        }
+    } else if (e < 0 && n - e - 1 <= 17) {
+        out[pos++] = '0';
+        out[pos++] = '.';
+        for (int i = 0; i < -e - 1; i++)
+            out[pos++] = '0';
+        memcpy(out + pos, digits, (size_t)n);
+        pos += (size_t)n;
+    } else {
+        out[pos++] = digits[0];
+        if (n > 1) {
+            out[pos++] = '.';
+            memcpy(out + pos, digits + 1, (size_t)n - 1);
+            pos += (size_t)n - 1;
+        }
+        pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "e%d", e);
+    }
+    out[pos] = '\0';
+    snprintf(buf, size, "%s", out);
 }
 
 // ============================================================================

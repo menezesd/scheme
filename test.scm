@@ -8811,6 +8811,18 @@
           (lambda () ((lambda (#!optional x) x) 1 2) #f)))))
 (test "bit-count" '(8 8 0 1) (list (bit-count 255) (bit-count -256) (bit-count 0) (bit-count (expt 2 70))))
 
+
+;;; Float printing follows MIT's positional/scientific thresholds
+(test "float exponent notation matches MIT"
+      '("1e21" "1e-20" "1.5e22" "1e18" "100000000000000000.0" "1234567890000000.0"
+        "0.0000000001" "3.3333333333333337e-10" "1.2345678901234567e19")
+      (map number->string
+           (list 1e21 1e-20 1.5e22 1e18 1e17 123456.789e10 1e-10 (/ 1e-9 3)
+                 12345678901234567890.)))
+(test "string->uninterned-symbol" '(#f "ab" #t)
+      (let ((s (string->uninterned-symbol "ab")))
+        (list (eq? s 'ab) (symbol->string s) (symbol? (generate-uninterned-symbol)))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

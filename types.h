@@ -521,6 +521,7 @@ enum primitive_id {
     PSUBSTR,
     PSTRSLICE,
     PSTR2SYM,
+    PSTR2UNINTSYM,
     PSYM2STR,
     PNUM2STR,
     PSTR2NUM,

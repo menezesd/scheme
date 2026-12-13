@@ -8001,5 +8001,6 @@ static const char stdlib_scm[] =
     "    (if (zero? n)\n"
     "        count\n"
     "        (loop (arithmetic-shift n -1) (+ count (bitwise-and n 1))))))\n"
+    "(define (generate-uninterned-symbol . args) (gensym))\n"
 ;
 static const size_t stdlib_scm_len = sizeof(stdlib_scm) - 1;

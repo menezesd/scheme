@@ -1894,6 +1894,10 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
         return prim_string_slice(argc, argv);
     case PSTR2SYM:
         return make_symbol_from_string(argv[0], "string->symbol");
+    case PSTR2UNINTSYM: {
+        char *name = require_string_ptr(argv[0], "string->uninterned-symbol");
+        return name ? make_uninterned_symbol(name) : TOK_ERROR;
+    }
     case PSYM2STR:
         return make_string_from_symbol(argv[0], "symbol->string");
     case PNUM2STR: {
@@ -3525,6 +3529,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSUBSTR:
     case PSTRSLICE:
     case PSTR2SYM:
+    case PSTR2UNINTSYM:
     case PSYM2STR:
     case PNUM2STR:
     case PSTR2NUM:

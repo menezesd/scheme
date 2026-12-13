@@ -161,6 +161,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PSUBSTR] = PRIM("substring", 1, 3, FIXNUM_ARGS),
     [PSTRSLICE] = PRIM("string-slice", 1, 3, FIXNUM_ARGS),
     [PSTR2SYM] = PRIM("string->symbol", 1, 1, FOLD | FIXNUM_ARGS),
+    [PSTR2UNINTSYM] = PRIM("string->uninterned-symbol", 1, 1, 0),
     [PSYM2STR] = PRIM("symbol->string", 1, 1, FIXNUM_ARGS),
     [PNUM2STR] = PRIM("number->string", 1, 2, FIXNUM_ARGS),
     [PSTR2NUM] = PRIM("string->number", 1, 2, FIXNUM_ARGS),
