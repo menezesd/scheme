@@ -646,6 +646,13 @@ static unsigned make_string_from_char_list(unsigned lst, const char *name)
 
 static unsigned string_from_display_forms(unsigned argc, unsigned *argv)
 {
+    for (unsigned i = 0; i < argc; i++) {
+        if (IS_CHAR(argv[i]) &&
+            !scheme_utf8_scalar_width((uint32_t)CELL_ID(argv[i]))) {
+            show_error("string: character cannot be stored in a string");
+            return TOK_ERROR;
+        }
+    }
     char *buf = NULL;
     size_t buf_len = 0;
     FILE *mem = open_memstream(&buf, &buf_len);
