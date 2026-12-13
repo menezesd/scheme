@@ -644,6 +644,27 @@ static unsigned make_string_from_char_list(unsigned lst, const char *name)
     return make_string_immutable_owned(s);
 }
 
+static unsigned string_from_display_forms(unsigned argc, unsigned *argv)
+{
+    char *buf = NULL;
+    size_t buf_len = 0;
+    FILE *mem = open_memstream(&buf, &buf_len);
+    if (!mem) {
+        show_error("string: out of memory");
+        return TOK_ERROR;
+    }
+    bool ok = true;
+    for (unsigned i = 0; ok && i < argc; i++)
+        ok = display_obj_port_checked(argv[i], mem);
+    if (fclose(mem) != 0)
+        ok = false;
+    if (!ok) {
+        free(buf);
+        return TOK_ERROR;
+    }
+    return make_string_immutable_owned(buf);
+}
+
 static unsigned make_string_from_chars(unsigned count, const unsigned *chars,
                                        bool from_vector)
 {
@@ -1946,8 +1967,15 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     case PSTRDOWN:
     case PSTRTITLE:
         return prim_string_normalize(prim_id, argc, argv);
-    case PSTRING:
+    case PSTRING: {
+        // MIT: (string obj ...) concatenates the display forms of its
+        // arguments, which for characters is the plain string of them.
+        for (unsigned i = 0; i < argc; i++) {
+            if (!IS_CHAR(argv[i]))
+                return string_from_display_forms(argc, argv);
+        }
         return make_string_from_chars(argc, argv, false);
+    }
     case PSTRINGTOUTF8:
         return string_to_utf8_value(argc, argv, "string->utf8");
     case PUTF8TOSTRING:

@@ -8275,3 +8275,4 @@
       (if (< i n)
           (let ((r (predicate (vector-ref vector i)))) (and r (loop (+ i 1) r)))
           last))))
+(define (%exit . args) (apply exit args))

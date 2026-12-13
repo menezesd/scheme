@@ -8277,5 +8277,6 @@ static const char stdlib_scm[] =
     "      (if (< i n)\n"
     "          (let ((r (predicate (vector-ref vector i)))) (and r (loop (+ i 1) r)))\n"
     "          last))))\n"
+    "(define (%exit . args) (apply exit args))\n"
 ;
 static const size_t stdlib_scm_len = sizeof(stdlib_scm) - 1;
