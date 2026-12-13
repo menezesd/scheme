@@ -8793,6 +8793,24 @@
         (list before self-alias-value self-alias-intermediate
               forwarded:self-alias-value)))
 
+
+;;; MIT #!optional / #!rest lambda lists and default-object?
+(define (opt-test a #!optional b c #!rest r)
+  (list a (if (default-object? b) 'nb b) (if (default-object? c) 'nc c) r))
+(test "#!optional parameters default" '(1 nb nc ()) (opt-test 1))
+(test "#!optional parameters supplied" '(1 2 nc ()) (opt-test 1 2))
+(test "#!rest collects the remainder" '(1 2 3 (4 5)) (opt-test 1 2 3 4 5))
+(test "#!optional in lambda and named-lambda"
+      '((1 #t) (1 #f) #t)
+      (let ((h (named-lambda (foo x #!optional y) (list x (default-object? y))))
+            (k (lambda (#!optional x) (default-object? x))))
+        (list (h 1) (h 1 2) (k))))
+(test "too many arguments to an #!optional procedure is an error" #t
+      (call/cc (lambda (k)
+        (with-exception-handler (lambda (e) (k #t))
+          (lambda () ((lambda (#!optional x) x) 1 2) #f)))))
+(test "bit-count" '(8 8 0 1) (list (bit-count 255) (bit-count -256) (bit-count 0) (bit-count (expt 2 70))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

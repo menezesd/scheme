@@ -7982,3 +7982,20 @@
                        (list field ((record-accessor type field) object))
                        port as-code? 0))
                     (record-type-field-names type))))))
+
+; MIT #!optional lambda lists: the reader rewrites them (see reader.c), and
+; unsupplied optionals are bound to the #!default object.
+(define-syntax default-object?
+  (syntax-rules ()
+    ((_ x) (eq? x '#!default))))
+
+(define (%optional-extra-args rest)
+  (if (pair? rest)
+      (error "Too many arguments supplied to procedure:" rest)
+      #f))
+
+(define (bit-count n)
+  (let loop ((n (if (negative? n) (bitwise-not n) n)) (count 0))
+    (if (zero? n)
+        count
+        (loop (arithmetic-shift n -1) (+ count (bitwise-and n 1))))))

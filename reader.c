@@ -799,6 +799,11 @@ static bool read_reader_directive(unsigned *datum)
         sb_free(&sb);
         return *datum != TOK_ERROR;
     }
+    if (strcmp(sb.data, "default") == 0) {
+        *datum = atom_from_string("#!default");
+        sb_free(&sb);
+        return *datum != TOK_ERROR;
+    }
     if (strcmp(sb.data, "fold-case") == 0) {
         reader_fold_case = true;
         sb_free(&sb);
@@ -2362,6 +2367,167 @@ static void source_name_lambda(unsigned form, unsigned name)
     weak_cell_map_put(&source_positions, body, packed);
 }
 
+
+// MIT lambda lists may carry #!optional and #!rest markers. Rather than teach
+// both engines a new parameter kind, the reader rewrites such a form as it
+// completes it:  (lambda (a #!optional b . r) body...)  becomes
+//   (lambda (a . %optargs)
+//     (let* ((b (if (pair? %optargs) (car %optargs) '#!default))
+//            (%optargs (if (pair? %optargs) (cdr %optargs) '()))
+//            (r %optargs))  ; or a check that nothing is left over
+//       body...))
+// default-object? tests for the '#!default value.
+static bool formals_have_optional(unsigned formals)
+{
+    int64_t marker = intern("#!optional"), rest_marker = intern("#!rest");
+    for (unsigned depth = 0; IS_PAIR(formals) && depth < 100000;
+         formals = cdr(formals), depth++) {
+        unsigned item = car(formals);
+        if (IS_ATOM(item) &&
+            (CELL_ID(item) == marker || CELL_ID(item) == rest_marker))
+            return true;
+    }
+    return false;
+}
+
+static unsigned opt_list2(unsigned a, unsigned b)
+{
+    GC_GUARD;
+    gc_protect(&a);
+    gc_protect(&b);
+    unsigned t = alloc_cons(b, 0);
+    gc_protect(&t);
+    return alloc_cons(a, t);
+}
+
+// (if (pair? %optargs) (<op> %optargs) <fallback>)
+static unsigned opt_step(unsigned op, unsigned fallback)
+{
+    GC_GUARD;
+    unsigned optargs = 0;
+    gc_protect(&optargs);
+    gc_protect(&op);
+    optargs = atom_from_string("%optargs");
+    unsigned a = 0, b = 0, c = 0;
+    gc_protect(&fallback);
+    gc_protect(&a);
+    gc_protect(&b);
+    gc_protect(&c);
+    a = opt_list2(atom_from_string("pair?"), optargs);
+    b = opt_list2(op, optargs);
+    c = alloc_cons(fallback, 0);
+    c = alloc_cons(b, c);
+    c = alloc_cons(a, c);
+    return alloc_cons(atom_from_string("if"), c);
+}
+
+// (quote <name>), or (quote ()) when name is NULL.
+static unsigned opt_quote(const char *name)
+{
+    GC_GUARD;
+    unsigned datum = 0, q = 0;
+    gc_protect(&datum);
+    gc_protect(&q);
+    if (name)
+        datum = atom_from_string(name);
+    q = atom_from_string("quote");
+    return opt_list2(q, datum);
+}
+
+static unsigned opt_binding(unsigned var, unsigned init)
+{
+    return opt_list2(var, init);
+}
+
+// Rewrites formals_cell, a pair whose car is the formals and whose cdr is the
+// body. Returns false on a malformed lambda list.
+static bool rewrite_optional_lambda(unsigned formals_cell)
+{
+    GC_GUARD;
+    unsigned formals = car(formals_cell);
+    unsigned body = cdr(formals_cell);
+    int64_t marker = intern("#!optional"), rest_marker = intern("#!rest");
+    unsigned req = 0, req_tail = 0, binds = 0, binds_tail = 0;
+    unsigned rest_var = 0, node = 0, tmp = 0, init = 0, p = 0;
+    gc_protect(&formals_cell);
+    gc_protect(&body);
+    gc_protect(&req);
+    gc_protect(&req_tail);
+    gc_protect(&binds);
+    gc_protect(&binds_tail);
+    gc_protect(&rest_var);
+    gc_protect(&node);
+    gc_protect(&tmp);
+    gc_protect(&init);
+    gc_protect(&p);
+
+    int mode = 0; // 0 required, 1 optional
+    for (p = formals; IS_PAIR(p); p = cdr(p)) {
+        unsigned item = car(p);
+        if (IS_ATOM(item) && CELL_ID(item) == marker) {
+            if (mode != 0)
+                return false;
+            mode = 1;
+            continue;
+        }
+        if (IS_ATOM(item) && CELL_ID(item) == rest_marker) {
+            if (!IS_PAIR(cdr(p)) || cddr(p) || !IS_ATOM(cadr(p)))
+                return false;
+            rest_var = cadr(p);
+            p = 0;
+            break;
+        }
+        if (!IS_ATOM(item))
+            return false;
+        if (mode == 0) {
+            node = alloc_cons(item, 0);
+            if (req_tail) cell_set_cdr(req_tail, node); else req = node;
+            req_tail = node;
+            continue;
+        }
+        // (item (if (pair? %optargs) (car %optargs) '#!default))
+        tmp = opt_quote("#!default");
+        init = opt_step(atom_from_string("car"), tmp);
+        tmp = opt_binding(item, init);
+        node = alloc_cons(tmp, 0);
+        if (binds_tail) cell_set_cdr(binds_tail, node); else binds = node;
+        binds_tail = node;
+        // (%optargs (if (pair? %optargs) (cdr %optargs) '()))
+        tmp = opt_quote(NULL);
+        init = opt_step(atom_from_string("cdr"), tmp);
+        tmp = opt_binding(atom_from_string("%optargs"), init);
+        node = alloc_cons(tmp, 0);
+        cell_set_cdr(binds_tail, node);
+        binds_tail = node;
+    }
+    if (p) { // dotted rest variable
+        if (!IS_ATOM(p))
+            return false;
+        rest_var = p;
+    }
+    if (rest_var) {
+        tmp = opt_binding(rest_var, atom_from_string("%optargs"));
+    } else {
+        init = opt_list2(atom_from_string("%optional-extra-args"), atom_from_string("%optargs"));
+        tmp = opt_binding(atom_from_string("%optcheck"), init);
+    }
+    node = alloc_cons(tmp, 0);
+    if (binds_tail) cell_set_cdr(binds_tail, node); else binds = node;
+
+    tmp = alloc_cons(binds, body);
+    tmp = alloc_cons(atom_from_string("let*"), tmp);
+    tmp = alloc_cons(tmp, 0);
+    if (req_tail) {
+        cell_set_cdr(req_tail, atom_from_string("%optargs"));
+        formals = req;
+    } else {
+        formals = atom_from_string("%optargs");
+    }
+    cell_set_car(formals_cell, formals);
+    cell_set_cdr(formals_cell, tmp);
+    return true;
+}
+
 // Called for each list as it is completed; line is where it opened.
 static unsigned source_note_list(unsigned list, int line)
 {
@@ -2380,6 +2546,31 @@ static unsigned source_note_list(unsigned list, int line)
     }
     int64_t kw = CELL_ID(head);
     unsigned second = cadr(list);
+    if (IS_PAIR(cddr(list))) {
+        static int64_t nl_id = -1;
+        if (nl_id < 0)
+            nl_id = intern("named-lambda");
+        if (kw == ctx.kw_lambda && formals_have_optional(second)) {
+            if (!rewrite_optional_lambda(cdr(list)))
+                show_error("invalid #!optional lambda list");
+        } else if ((kw == nl_id || kw == ctx.kw_define) && IS_PAIR(second) &&
+                   formals_have_optional(cdr(second))) {
+            GC_GUARD;
+            gc_protect(&list);
+            unsigned name = car(second);
+            gc_protect(&name);
+            unsigned fc = alloc_cons(cdr(second), cddr(list));
+            gc_protect(&fc);
+            if (!rewrite_optional_lambda(fc)) {
+                show_error("invalid #!optional lambda list");
+            } else {
+                unsigned ns = alloc_cons(name, car(fc));
+                cell_set_car(cdr(list), ns);
+                cell_set_cdr(cdr(list), cdr(fc));
+                second = ns;
+            }
+        }
+    }
     if (kw == ctx.kw_lambda) {
         source_note(cddr(list), l, -1);
     } else if (kw == named_lambda_id || kw == ctx.kw_define) {
