@@ -8841,6 +8841,23 @@
           (hash-table-prune! (lambda (k v) (= k 1)) h)
           (list a b (hash-table->alist h)))))
 
+
+;;; MIT restarts
+(test "with-simple-restart and invoke-restart" '(escaped (a))
+      (list (let ((reached #f))
+              (with-simple-restart 'my "Do my"
+                (lambda () (invoke-restart (find-restart 'my)) (set! reached #t)))
+              (if reached 'reached 'escaped))
+            (with-simple-restart 'a "A" (lambda () (map restart/name (bound-restarts))))))
+(test "use-value restart" 5
+      (call/cc (lambda (k)
+        (with-restart 'use-value "uv" k #f (lambda () (use-value 5) 10)))))
+(test "access-condition and error:bad-range-argument"
+      '((1 2) "The object 5, passed as an argument to foo, is not in the correct range.")
+      (list (access-condition (call/cc (lambda (k) (with-exception-handler k (lambda () (error "boom" 1 2))))) 'irritants)
+            (call/cc (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e)))
+                                   (lambda () (error:bad-range-argument 5 'foo)))))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

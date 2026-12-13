@@ -8090,3 +8090,69 @@
     (if (null? entries)
         (failure)
         (or (procedure (caar entries) (cdar entries)) (loop (cdr entries))))))
+
+; MIT restarts: a dynamically bound list of named recovery points.
+(define-record-type restart
+  (%make-restart name reporter effector interactor)
+  restart?
+  (name restart/name)
+  (reporter %restart-reporter)
+  (effector restart/effector)
+  (interactor restart/interactor))
+
+(define %bound-restarts (make-parameter '()))
+
+(define (bound-restarts) (%bound-restarts))
+
+(define (with-restart name reporter effector interactor thunk)
+  (parameterize ((%bound-restarts
+                  (cons (%make-restart name reporter effector interactor)
+                        (%bound-restarts))))
+    (thunk)))
+
+(define (with-simple-restart name reporter thunk)
+  (call-with-current-continuation
+   (lambda (k)
+     (with-restart name reporter (lambda () (k (if #f #f))) values thunk))))
+
+(define (find-restart name #!optional restarts)
+  (let loop ((restarts (if (default-object? restarts) (%bound-restarts) restarts)))
+    (cond ((null? restarts) #f)
+          ((eq? (restart/name (car restarts)) name) (car restarts))
+          (else (loop (cdr restarts))))))
+
+(define (invoke-restart restart . arguments)
+  (apply (restart/effector restart) arguments))
+
+(define (invoke-restart-interactively restart)
+  (let ((interactor (restart/interactor restart)))
+    (if interactor
+        (call-with-values interactor (restart/effector restart))
+        ((restart/effector restart)))))
+
+(define (%invoke-named-restart name arguments restarts)
+  (let ((restart (find-restart name (if (default-object? restarts) (%bound-restarts) restarts))))
+    (if restart (apply invoke-restart restart arguments))))
+
+(define (continue #!optional restarts) (%invoke-named-restart 'continue '() restarts))
+(define (retry #!optional restarts) (%invoke-named-restart 'retry '() restarts))
+(define (use-value value #!optional restarts) (%invoke-named-restart 'use-value (list value) restarts))
+(define (store-value value #!optional restarts) (%invoke-named-restart 'store-value (list value) restarts))
+
+(define (condition/restarts condition) (%bound-restarts))
+
+(define (access-condition condition field)
+  (if (not (condition? condition))
+      (error "The object, passed as the first argument to access-condition, is not a condition:" condition))
+  (case field
+    ((message) (error-object-message condition))
+    ((irritants) (error-object-irritants condition))
+    (else (error "access-condition: no such field:" field))))
+
+(define (error:bad-range-argument object operand)
+  (error (string-append "The object " (write-to-string object)
+                        (if (symbol? operand)
+                            (string-append ", passed as an argument to "
+                                           (symbol->string operand))
+                            "")
+                        ", is not in the correct range.")))
