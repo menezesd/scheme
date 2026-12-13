@@ -2303,7 +2303,14 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         // A stack-local procedure with a rest parameter keeps the extra
         // arguments as one list in the slot after the fixed ones.
         if (code->use_locals && code->has_rest) {
-            if (!vm_pack_rest_args(vm, code->arity, &argc))
+            // Building the rest list may collect. The callee has already
+            // been popped from the VM stack, so keep both its code object
+            // and its captured environment alive and forward the latter.
+            gc_protect(&fn);
+            gc_protect(&closure_env);
+            bool packed = vm_pack_rest_args(vm, code->arity, &argc);
+            gc_unprotect(2);
+            if (!packed)
                 return;
         }
 
@@ -3250,7 +3257,8 @@ static unsigned vm_dispatch(vm_state *vm)
             // compiled; only its environment is the run-time one.
             bool procedural =
                 macros_is_procedural_transformer(transformer_form);
-            if (!procedural &&
+            bool imported = macros_import_syntax_form(transformer_form);
+            if (!imported && !procedural &&
                 !syntax_rules_valid(transformer_form,
                                     syntax_default_ellipsis_id(vm->env),
                                     "define-syntax")) {
@@ -3261,7 +3269,9 @@ static unsigned vm_dispatch(vm_state *vm)
             // CRITICAL: Protect transformer_form before any allocations
             gc_protect(&transformer_form);
             unsigned transformer =
-                procedural ? macros_rebind_procedural_transformer(
+                imported ? macros_make_import_syntax_binding(transformer_form,
+                                                              vm->env)
+                : procedural ? macros_rebind_procedural_transformer(
                                  transformer_form, vm->env)
                            : make_syntax_transformer(transformer_form,
                                                      vm->env);

@@ -136,8 +136,7 @@ void handle_cont_cond_test(unsigned val, unsigned data, unsigned env,
         if (!conseq) {
             // No consequent: return test value
             tramp_apply(val, next);
-        } else if (IS_KEYWORD(car(conseq), ctx.kw_arrow) &&
-                   env_find_binding_cell(CELL_ID(car(conseq)), env) == 0) {
+        } else if (macros_identifier_is_core(car(conseq), env, CF_ARROW)) {
             // (test => receiver) syntax - evaluate receiver, then call with val
             // Only if => is not lexically bound (R5RS hygiene)
             GC_GUARD;
@@ -167,8 +166,7 @@ void handle_cont_cond_test(unsigned val, unsigned data, unsigned env,
         } else {
             unsigned clause = car(rest);
             unsigned test = car(clause);
-            if (IS_KEYWORD(test, ctx.kw_else) &&
-                env_find_binding_cell(CELL_ID(test), env) == 0) {
+            if (macros_identifier_is_core(test, env, CF_ELSE)) {
                 unsigned conseq2 = cdr(clause);
                 if (!conseq2) {
                     tramp_apply(ctx.atom_true, next);

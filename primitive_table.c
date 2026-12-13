@@ -312,6 +312,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PERROR] = PRIM("error", 0, ANY, 0),
     [PRAISENOW] = PRIM("raise-now", 1, 1, SPECIAL),
     [PGENSYM] = PRIM("gensym", 0, 0, 0),
+    [PSYNTAXTRANSFORMERP] = PRIM("%syntax-transformer?", 1, 1, NO_ALLOC | FIXNUM_ARGS),
     [PGCFLIP] = PRIM("gc-flip", 0, 0, 0),
     [PGCSTATS] = PRIM("gc-stats", 0, 0, 0),
 
@@ -349,6 +350,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PSCHEMEENV] = PRIM("scheme-report-environment", 1, 1, 0),
     [PNULLENV] = PRIM("null-environment", 1, 1, 0),
     [PR7RSENV] = PRIM("%r7rs-environment", 0, 1, 0),
+    [PR7RSEXPORTS] = PRIM("%r7rs-library-binding-names", 1, 1, 0),
+    [PIMPORTBINDINGREF] = PRIM("%import-binding-reference", 1, 1, 0),
     [PINTERACTIONENV] = PRIM("interaction-environment", 0, 0, SPECIAL),
 
     // String ports
@@ -429,6 +432,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     // Bound only while the standard library loads (main.c)
     [PUNICODEASSIGNED] = PRIM("%unicode-assigned?", 1, 1, BOOTSTRAP),
     [PCHARCOMBINING] = PRIM("%char-combining?", 1, 1, BOOTSTRAP),
+    [PCHARGRAPHEME] = PRIM("%char-grapheme-property", 1, 1, BOOTSTRAP),
     [PUNICODEPUNCTUATION] = PRIM("%unicode-punctuation?", 1, 1, BOOTSTRAP),
     [PUNICODESYMBOL] = PRIM("%unicode-symbol?", 1, 1, BOOTSTRAP),
     // MIT library support (stdlib.scm "MIT library procedures")
@@ -447,6 +451,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PIDENTIFIEREQ] = PRIM("identifier=?", 4, 4, 0),
     [PSTRCOPYRANGE] = PRIM("%string-copy-range!", 5, 5, BOOTSTRAP),
     [PSTRRANGETOVEC] = PRIM("%string-range->vector", 3, 3, BOOTSTRAP),
+    [PSTRSEARCHRANGE] = PRIM("%string-search-range", 5, 5, BOOTSTRAP),
+    [PSTRAFFIX] = PRIM("%string-affix?", 3, 3, BOOTSTRAP),
     [PVECRANGETOSTR] = PRIM("%vector-range->string", 3, 3, BOOTSTRAP),
     [PVECAPPEND] = PRIM("%vector-append", 0, ANY, BOOTSTRAP),
     [PVECCOPYRANGE] = PRIM("%vector-copy-range!", 5, 5, BOOTSTRAP | NO_ALLOC),

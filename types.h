@@ -545,6 +545,7 @@ enum primitive_id {
     // Misc
     PERROR,
     PGENSYM,
+    PSYNTAXTRANSFORMERP,
     PGCFLIP,
     PGCSTATS,
     PCALLCC,
@@ -672,6 +673,8 @@ enum primitive_id {
     PSCHEMEENV,
     PNULLENV,
     PR7RSENV,
+    PR7RSEXPORTS,
+    PIMPORTBINDINGREF,
     PINTERACTIONENV,
     // String ports
     POPENOUTPUTSTRING,
@@ -768,6 +771,7 @@ enum primitive_id {
     PUTF8TOSTRING,
     PRAISENOW, // raise dispatcher (handled specially by vm.c / eval.c)
     PCHARCOMBINING,
+    PCHARGRAPHEME,
     PUNICODEASSIGNED,
     PUNICODEPUNCTUATION,
     PUNICODESYMBOL,
@@ -844,6 +848,8 @@ enum primitive_id {
     PIDENTIFIEREQ,
     PSTRCOPYRANGE,
     PSTRRANGETOVEC,
+    PSTRSEARCHRANGE,
+    PSTRAFFIX,
     PVECRANGETOSTR,
     PVECAPPEND,
     PVECCOPYRANGE,

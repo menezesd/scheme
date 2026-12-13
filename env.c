@@ -595,6 +595,15 @@ unsigned empty_environment(void)
     return env;
 }
 
+// Re-exporting a binding under its own existing name can resolve back to
+// the very cell being defined. Installing that reference would make the
+// cell refer to itself instead of preserving the original value.
+static void update_definition_cell(unsigned cell, unsigned value)
+{
+    if (!IS_BINDING_REF(value) || CELL_CAR(value) != cell)
+        cell_set_car(cell, value);
+}
+
 unsigned defvar(unsigned var, unsigned aval, unsigned env)
 {
     if (!IS_ATOM(var)) {
@@ -631,7 +640,7 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
     if (ix) {
         unsigned cell = env_index_probe(ix, vid);
         if (cell && IS_PAIR(cell)) {
-            cell_set_car(cell, aval);
+            update_definition_cell(cell, aval);
             return var;
         }
         vars = 0;
@@ -647,7 +656,7 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
                 return TOK_ERROR;
             }
             if (CELL_ID(vars) == vid) {
-                cell_set_car(vals, aval);
+                update_definition_cell(vals, aval);
                 return var; // same cell, so the index still points at it
             } else {
                 break;
@@ -659,7 +668,7 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
             return TOK_ERROR;
         }
         if (CELL_ID(car(vars)) == vid) {
-            cell_set_car(vals, aval);
+            update_definition_cell(vals, aval);
             return var; // same cell, so the index still points at it
         }
         vars = cdr(vars);
@@ -1207,6 +1216,60 @@ static bool r7rs_simple_library_spec_valid(unsigned spec)
            r7rs_known_library_name(valid_atom_name(cadr(spec)));
 }
 
+// Export names for a simple built-in library, used by the import transformer.
+// Walk the same source bindings and export table used by environment; include
+// core syntax and syntax-rules markers, which have no ordinary value cell.
+unsigned r7rs_library_binding_names(unsigned source, unsigned spec)
+{
+    GC_GUARD;
+    gc_protect(&source);
+    gc_protect(&spec);
+    if (!r7rs_simple_library_spec_valid(spec)) {
+        show_error("import: invalid built-in library");
+        return TOK_ERROR;
+    }
+    unsigned result = 0, env = 0, vars = 0, vals = 0, var = 0;
+    gc_protect(&result);
+    gc_protect(&env);
+    gc_protect(&vars);
+    gc_protect(&vals);
+    gc_protect(&var);
+    for (env = source; IS_PAIR(env); env = cdr(env)) {
+        unsigned frame = car(env);
+        if (!IS_PAIR(frame)) {
+            show_error("import: invalid source environment");
+            return TOK_ERROR;
+        }
+        vars = car(frame);
+        vals = cdr(frame);
+        while (IS_PAIR(vars) && IS_PAIR(vals)) {
+            var = car(vars);
+            const char *name = valid_atom_name(var);
+            if (name && !atom_is_uninterned(var) &&
+                env_find_binding_cell(CELL_ID(var), source) == vals &&
+                r7rs_library_exports(name, spec))
+                result = alloc_cons(var, result);
+            vars = cdr(vars);
+            vals = cdr(vals);
+        }
+        if (vars != 0 || vals != 0) {
+            show_error("import: invalid source bindings");
+            return TOK_ERROR;
+        }
+    }
+    for (size_t i = 0; r7rs_base_exports[i]; i++) {
+        const char *name = r7rs_base_exports[i];
+        if (!r7rs_library_exports(name, spec))
+            continue;
+        var = atom_from_string(name);
+        if ((atom_core_form(CELL_ID(var)) || strcmp(name, "...") == 0 ||
+             strcmp(name, "_") == 0) &&
+            !env_find_binding_cell(CELL_ID(var), source))
+            result = alloc_cons(var, result);
+    }
+    return result;
+}
+
 static bool r7rs_import_set_valid(unsigned spec)
 {
     if (r7rs_simple_library_spec_valid(spec))
@@ -1216,8 +1279,7 @@ static bool r7rs_import_set_valid(unsigned spec)
     const char *form = valid_atom_name(car(spec));
     unsigned args = cdr(spec);
     if (strcmp(form, "only") == 0 || strcmp(form, "except") == 0)
-        return IS_PAIR(args) && IS_PAIR(cdr(args)) &&
-               r7rs_import_set_valid(car(args)) &&
+        return IS_PAIR(args) && r7rs_import_set_valid(car(args)) &&
                valid_identifier_list(cdr(args));
     if (strcmp(form, "prefix") == 0)
         return IS_PAIR(args) && IS_PAIR(cdr(args)) && cddr(args) == 0 &&
@@ -1225,7 +1287,7 @@ static bool r7rs_import_set_valid(unsigned spec)
                r7rs_import_set_valid(car(args));
     if (strcmp(form, "rename") == 0) {
         if (!IS_PAIR(args) || !r7rs_import_set_valid(car(args)) ||
-            !IS_PAIR(cdr(args)) || !proper_finite_list(cdr(args)))
+            !proper_finite_list(cdr(args)))
             return false;
         for (unsigned renames = cdr(args); IS_PAIR(renames);
              renames = cdr(renames)) {
@@ -1248,9 +1310,13 @@ static bool r7rs_import_name(unsigned source_atom, unsigned spec,
     GC_GUARD;
     unsigned target = 0;
     unsigned inner_target = 0;
+    unsigned args = 0;
     bool selected = false;
+    gc_protect(&source_atom);
+    gc_protect(&spec);
     gc_protect(&target);
     gc_protect(&inner_target);
+    gc_protect(&args);
 
     const char *source_name = valid_atom_name(source_atom);
     if (!source_name)
@@ -1264,7 +1330,7 @@ static bool r7rs_import_name(unsigned source_atom, unsigned spec,
         goto done;
 
     const char *form = valid_atom_name(car(spec));
-    unsigned args = cdr(spec);
+    args = cdr(spec);
     if (strcmp(form, "only") == 0) {
         if (!IS_PAIR(args) || !valid_identifier_list(cdr(args)))
             goto done;
@@ -1343,18 +1409,38 @@ static bool r7rs_import_name(unsigned source_atom, unsigned spec,
 done:
     if (selected && target_out)
         *target_out = target;
-    gc_unprotect(2);
     return selected;
 }
 
 static bool r7rs_import_set_has_name(unsigned source, unsigned spec,
-                                     unsigned wanted)
+                                     unsigned wanted, bool allow_core)
 {
-    for (unsigned env = source; IS_PAIR(env); env = cdr(env)) {
+    GC_GUARD;
+    gc_protect(&source);
+    gc_protect(&spec);
+    gc_protect(&wanted);
+    unsigned env = 0;
+    unsigned vars = 0;
+    gc_protect(&env);
+    gc_protect(&vars);
+    // Core forms and the syntax-rules markers are recognized by the
+    // evaluator or expander rather than stored as ordinary bindings.  They
+    // are still exported by (scheme base).  Only accept unchanged names here:
+    // renamed syntax requires a binding this builder cannot yet install.
+    const char *wanted_name = valid_atom_name(wanted);
+    if (allow_core && wanted_name &&
+        (atom_core_form(CELL_ID(wanted)) ||
+         strcmp(wanted_name, "...") == 0 || strcmp(wanted_name, "_") == 0)) {
+        unsigned target = 0;
+        if (r7rs_import_name(wanted, spec, &target) &&
+            CELL_ID(target) == CELL_ID(wanted))
+            return true;
+    }
+    for (env = source; IS_PAIR(env); env = cdr(env)) {
         unsigned frame = car(env);
         if (!IS_PAIR(frame))
             return false;
-        unsigned vars = car(frame);
+        vars = car(frame);
         while (IS_PAIR(vars)) {
             unsigned target = 0;
             if (r7rs_import_name(car(vars), spec, &target) &&
@@ -1368,32 +1454,58 @@ static bool r7rs_import_set_has_name(unsigned source, unsigned spec,
 
 static bool r7rs_import_references_valid(unsigned source, unsigned spec)
 {
+    GC_GUARD;
+    gc_protect(&source);
+    gc_protect(&spec);
+    unsigned args = 0, inner = 0, items = 0;
+    gc_protect(&args);
+    gc_protect(&inner);
+    gc_protect(&items);
     if (r7rs_simple_library_spec_valid(spec))
         return true;
     if (!IS_PAIR(spec) || !valid_atom_name(car(spec)))
         return false;
 
     const char *form = valid_atom_name(car(spec));
-    unsigned args = cdr(spec);
+    args = cdr(spec);
     if (!IS_PAIR(args))
         return false;
-    unsigned inner = car(args);
+    inner = car(args);
     if (!r7rs_import_references_valid(source, inner))
         return false;
 
     if (strcmp(form, "only") == 0 || strcmp(form, "except") == 0) {
-        for (unsigned ids = cdr(args); IS_PAIR(ids); ids = cdr(ids))
-            if (!r7rs_import_set_has_name(source, inner, car(ids)))
+        for (items = cdr(args); IS_PAIR(items); items = cdr(items))
+            if (!r7rs_import_set_has_name(source, inner, car(items), true))
                 return false;
         return true;
     }
     if (strcmp(form, "prefix") == 0)
         return IS_PAIR(cdr(args)) && cddr(args) == 0;
     if (strcmp(form, "rename") == 0) {
-        for (unsigned renames = cdr(args); IS_PAIR(renames);
-             renames = cdr(renames)) {
-            unsigned pair = car(renames);
-            if (!r7rs_import_set_has_name(source, inner, car(pair)))
+        unsigned pair = 0, other = 0, target = 0;
+        gc_protect(&pair);
+        gc_protect(&other);
+        gc_protect(&target);
+        for (items = cdr(args); IS_PAIR(items); items = cdr(items)) {
+            pair = car(items);
+            if (!r7rs_import_set_has_name(source, inner, car(pair), false))
+                return false;
+            target = cadr(pair);
+            bool target_is_renamed = false;
+            for (other = cdr(args); IS_PAIR(other); other = cdr(other)) {
+                unsigned other_pair = car(other);
+                if (other != items &&
+                    (CELL_ID(car(other_pair)) == CELL_ID(car(pair)) ||
+                     CELL_ID(cadr(other_pair)) == CELL_ID(target)))
+                    return false;
+                if (CELL_ID(car(other_pair)) == CELL_ID(target))
+                    target_is_renamed = true;
+            }
+            // A name already present in the inner set is available only if
+            // that binding is renamed away by this same modifier.
+            if (!target_is_renamed &&
+                r7rs_import_set_has_name(source, inner, target, true))
                 return false;
         }
         return true;
@@ -1434,16 +1546,21 @@ unsigned environment_with_imports(unsigned source, unsigned specs)
         gc_unprotect(2);
         return TOK_ERROR;
     }
-    for (unsigned sets = specs; IS_PAIR(sets); sets = cdr(sets)) {
-        if (!r7rs_import_set_valid(car(sets))) {
-            show_error("environment: invalid import set");
-            gc_unprotect(2);
-            return TOK_ERROR;
-        }
-        if (!r7rs_import_references_valid(source, car(sets))) {
-            show_error("environment: import set references an unknown identifier");
-            gc_unprotect(2);
-            return TOK_ERROR;
+    {
+        GC_GUARD;
+        unsigned sets = specs;
+        gc_protect(&sets);
+        // Name validation can allocate while resolving nested prefixes.
+        // Keep the traversal cursor current if that triggers a collection.
+        for (; IS_PAIR(sets); sets = cdr(sets)) {
+            if (!r7rs_import_set_valid(car(sets))) {
+                show_error("environment: invalid import set");
+                return TOK_ERROR;
+            }
+            if (!r7rs_import_references_valid(source, car(sets))) {
+                show_error("environment: import set references an unknown identifier");
+                return TOK_ERROR;
+            }
         }
     }
     unsigned result = empty_environment();

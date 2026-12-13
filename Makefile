@@ -32,7 +32,7 @@ UBSAN_OBJS = $(SRCS:.c=.ubsan.o)
 UBSAN_CFLAGS = $(DEBUG_CFLAGS) -fsanitize=undefined
 UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
-.PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
+.PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-unicode-grapheme test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
         lint test-fuzz test-lineedit
 
 all: $(TARGET)
@@ -51,6 +51,9 @@ stdlib_data.h: stdlib.scm
 unicode-tables:
 	@mkdir -p .unicode
 	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/UnicodeData.txt -o .unicode/UnicodeData.txt
+	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/auxiliary/GraphemeBreakProperty.txt -o .unicode/GraphemeBreakProperty.txt
+	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/auxiliary/GraphemeBreakTest.txt -o .unicode/GraphemeBreakTest.txt
+	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/emoji/emoji-data.txt -o .unicode/emoji-data.txt
 	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/CompositionExclusions.txt -o .unicode/CompositionExclusions.txt
 	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/DerivedNormalizationProps.txt -o .unicode/DerivedNormalizationProps.txt
 	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/DerivedCoreProperties.txt -o .unicode/DerivedCoreProperties.txt
@@ -60,6 +63,8 @@ unicode-tables:
 	curl -L https://www.unicode.org/Public/$(UNICODE_VERSION)/ucd/NormalizationTest.txt -o .unicode/NormalizationTest.txt
 	python3 tools/gen_unicode_norm.py .unicode/UnicodeData.txt .unicode/CompositionExclusions.txt .unicode/DerivedNormalizationProps.txt unicode_norm_tables.h
 	python3 tools/gen_unicode_char.py .unicode/UnicodeData.txt .unicode/DerivedCoreProperties.txt .unicode/PropList.txt .unicode/CaseFolding.txt .unicode/SpecialCasing.txt unicode_char_tables.h
+	python3 tools/gen_unicode_grapheme.py .unicode/GraphemeBreakProperty.txt .unicode/emoji-data.txt .unicode/DerivedCoreProperties.txt unicode_grapheme_tables.h
+	python3 tools/gen_unicode_grapheme_fixture.py .unicode/GraphemeBreakTest.txt unicode_grapheme_test_data.scm
 	python3 tools/gen_unicode_norm_fixture.py .unicode/NormalizationTest.txt 1000 unicode_norm_test_data.h
 	python3 tools/gen_unicode_case_fixture.py .unicode/UnicodeData.txt .unicode/DerivedCoreProperties.txt .unicode/PropList.txt .unicode/CaseFolding.txt .unicode/SpecialCasing.txt unicode_case_test_data.h
 
@@ -83,7 +88,7 @@ prim_compare.o: prim_compare.c prim_internal.h context.h types.h unicode_char_ta
 prim_list.o: prim_list.c prim_internal.h context.h types.h
 prim_string.o: prim_string.c prim_internal.h utf8.h context.h types.h unicode_norm_tables.h unicode_char_tables.h
 prim_type.o: prim_type.c prim_internal.h context.h types.h
-prim_char.o: prim_char.c prim_internal.h context.h types.h unicode_char_tables.h unicode_norm_tables.h
+prim_char.o: prim_char.c prim_internal.h context.h types.h unicode_char_tables.h unicode_norm_tables.h unicode_grapheme_tables.h
 prim_vector.o: prim_vector.c prim_internal.h context.h types.h
 prim_record.o: prim_record.c prim_internal.h context.h types.h
 prim_math.o: prim_math.c prim_internal.h context.h types.h
@@ -105,7 +110,7 @@ compiled_pattern.o: compiled_pattern.c compiled_pattern.h context.h types.h
 # The instrumented builds use separate objects and must also rebuild when
 # generated Unicode tables change.
 prim_compare.debug.o prim_compare.san.o prim_compare.ubsan.o: unicode_char_tables.h
-prim_char.debug.o prim_char.san.o prim_char.ubsan.o: unicode_char_tables.h unicode_norm_tables.h
+prim_char.debug.o prim_char.san.o prim_char.ubsan.o: unicode_char_tables.h unicode_norm_tables.h unicode_grapheme_tables.h
 prim_string.debug.o prim_string.san.o prim_string.ubsan.o: unicode_norm_tables.h unicode_char_tables.h
 
 %.o: %.c
@@ -200,9 +205,15 @@ test_unicode_norm: test_unicode_norm.c $(INTERP_OBJS) unicode_norm_test_data.h t
 test_unicode_case: test_unicode_case.c $(INTERP_OBJS) unicode_case_test_data.h test_framework.h
 	$(CC) $(CFLAGS) -o $@ test_unicode_case.c $(INTERP_OBJS) $(LDFLAGS)
 
-# Run property tests
+# Run property tests in both execution engines.
 test-prop: $(TARGET)
 	@./$(TARGET) property_tests.scm
+	@./$(TARGET) --interpreter property_tests.scm
+
+# Unicode extended grapheme boundary conformance in both execution engines.
+test-unicode-grapheme: $(TARGET)
+	@./$(TARGET) unicode_grapheme_tests.scm
+	@./$(TARGET) --interpreter unicode_grapheme_tests.scm
 
 # Independent arbitrary-precision and IEEE-754 checks in both engines.
 test-numeric-oracle: $(TARGET)
@@ -365,6 +376,8 @@ lint:
 # --help), or with --mit to compare against MIT Scheme as well.
 test-fuzz: $(TARGET)
 	@python3 tools/fuzz_differential.py --seed 1 --count 300 --stderr
+	@python3 tools/fuzz_differential.py --seed 724 --count 300 --depth 4 --stderr
+	@python3 tools/fuzz_differential.py --seed 42 --count 300 --depth 5 --stderr
 
 # The interactive REPL's line editor, driven through a pseudo-terminal.
 test-lineedit: $(TARGET)
@@ -372,7 +385,7 @@ test-lineedit: $(TARGET)
 
 # Run all tests, including the UBSan-only smoke path that works on macOS
 # systems where ASan can hang before main.
-test-all: lint test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
+test-all: lint test test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
 
 clean:
 	rm -f $(OBJS) $(DEBUG_OBJS) $(SAN_OBJS) $(UBSAN_OBJS) $(TARGET) \

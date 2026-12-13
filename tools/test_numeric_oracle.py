@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check exact arithmetic and numeric conversion against Python's integers.
+"""Check numeric results and finite character-set sizes against Python.
 
 The seed is fixed so failures are reproducible. Both execution engines run
 the same program, and Python supplies the expected values independently.
@@ -77,6 +77,49 @@ def integer_cases(rng):
     return cases
 
 
+def iota_cases():
+    """Compare exact sequences, including bignum starts and steps, with Python."""
+    rng = random.Random(389247)
+    cases = []
+    for _ in range(300):
+        count = rng.randrange(65)
+        start = rng.getrandbits(rng.randrange(1, 600)) * rng.choice((-1, 1))
+        step = rng.getrandbits(rng.randrange(1, 600)) * rng.choice((-1, 0, 1))
+        expected = sum(start + i * step for i in range(count))
+        cases.append((f"(apply + (iota {count} {start} {step}))", expected))
+    return cases
+
+
+def character_set_cases():
+    """Model scalar-range set operations using Python's integer sets."""
+    rng = random.Random(812603)
+    cases = []
+    for _ in range(128):
+        base = rng.choice((0, 256, 0xD7E0, 0xE000, 0x10FFE0))
+
+        def make_set():
+            ranges = []
+            values = set()
+            for _ in range(rng.randrange(7)):
+                first, last = sorted((rng.randrange(33), rng.randrange(33)))
+                first += base
+                last += base
+                ranges.append(f"(cons {first} {last})")
+                values.update(range(first, last))
+            return "(char-set " + " ".join(ranges) + ")", values
+
+        left, a = make_set()
+        right, b = make_set()
+        for name, result in (("char-set-union", a | b),
+                             ("char-set-intersection", a & b),
+                             ("char-set-difference", a - b),
+                             ("char-set-xor", a ^ b)):
+            cases.append((f"(char-set-size ({name} {left} {right}))", len(result)))
+        cases.append((f"(if (char-set<= {left} {right}) 1 0)", int(a <= b)))
+        cases.append((f"(if (char-set=? {left} {right}) 1 0)", int(a == b)))
+    return cases
+
+
 def gcd_cases(rng):
     """Reduced rationals exercise the bignum gcd (Lehmer steps)."""
     pairs = []
@@ -125,6 +168,19 @@ def float_cases(rng):
     ratios.extend(exact_rounding_cases())
     return [(f"(exact->inexact {ratio})", ratio_float(ratio))
             for ratio in ratios]
+
+
+def float_text_cases(rng):
+    """Check reader and writer against independently generated binary64 values."""
+    values = [0.0, -0.0, 5e-324, -5e-324,
+              sys.float_info.min, -sys.float_info.min,
+              sys.float_info.max, -sys.float_info.max,
+              1e15, -1e15, math.nextafter(1e15, math.inf)]
+    while len(values) < 2059:
+        value = struct.unpack(">d", rng.getrandbits(64).to_bytes(8, "big"))[0]
+        if math.isfinite(value):
+            values.append(value)
+    return [(repr(value), value) for value in values]
 
 
 def exact_rounding_cases():
@@ -232,6 +288,25 @@ def inexact_complex_cases(rng):
     return cases
 
 
+def rational_sqrt_cases():
+    """Finite nonsquare ratios follow sqrt of their rounded binary64 value."""
+    rng = random.Random(2194)
+    ratios = [fractions.Fraction(
+        1068917717299572421583860639523295140348214065968831176988175932017, 4)]
+    while len(ratios) < 257:
+        numerator = rng.getrandbits(rng.randrange(1, 300)) or 1
+        denominator = rng.getrandbits(rng.randrange(1, 300)) or 1
+        value = fractions.Fraction(numerator, denominator)
+        # Exact square roots use the exact tower before conversion, which
+        # intentionally differs from first rounding the input to a float.
+        if (math.isqrt(value.numerator) ** 2 == value.numerator and
+                math.isqrt(value.denominator) ** 2 == value.denominator):
+            continue
+        ratios.append(value)
+    return [(f"(inexact (sqrt {value.numerator}/{value.denominator}))",
+             math.sqrt(float(value))) for value in ratios]
+
+
 def read_float(text):
     if text == "+inf.0":
         return math.inf
@@ -264,9 +339,11 @@ def run(mode, cases, path):
 
 def main():
     rng = random.Random(492105)
-    cases = (integer_cases(rng) + gcd_cases(rng) + float_cases(rng)
+    cases = (integer_cases(rng) + iota_cases() + character_set_cases()
+             + gcd_cases(rng) + float_cases(rng)
+             + float_text_cases(rng)
              + complex_radix_cases(rng)
-             + inexact_complex_cases(rng))
+             + inexact_complex_cases(rng) + rational_sqrt_cases())
     source = "".join(f"(write {expression}) (newline)\n"
                      for expression, _ in cases)
     try:

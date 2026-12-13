@@ -5,6 +5,7 @@
 
 #include "prim_internal.h"
 #include "unicode_char_tables.h"
+#include "unicode_grapheme_tables.h"
 #include "unicode_norm_tables.h"
 
 static bool unicode_range_contains(const unicode_range *ranges, size_t count,
@@ -281,6 +282,27 @@ unsigned apply_char_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
                            ? UNICODE_PUNCTUATION_RANGES_COUNT
                            : UNICODE_SYMBOL_RANGES_COUNT;
         return scheme_bool(unicode_range_contains(ranges, count, (uint32_t)c));
+    }
+    case PCHARGRAPHEME: {
+        int c;
+        if (!expect_char_value(argv[0], &c, "%char-grapheme-property"))
+            return TOK_ERROR;
+        uint32_t code = (uint32_t)c;
+        // The generated ranges combine the break class and independent
+        // emoji/Indic flags, so one search supplies all scanner properties.
+        size_t lo = 0, hi = UNICODE_GRAPHEME_RANGE_COUNT;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (unicode_grapheme_ranges[mid].end < code)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        unsigned property =
+            lo < UNICODE_GRAPHEME_RANGE_COUNT &&
+                    unicode_grapheme_ranges[lo].start <= code
+                ? unicode_grapheme_ranges[lo].property : 0;
+        return store(property);
     }
     case PCHARCOMBINING: {
         int c;

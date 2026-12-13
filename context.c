@@ -30,6 +30,7 @@
 #include "env.h"
 #include "primitives.h"
 #include "feature_table.h"
+#include "macros.h"
 #include "reader.h"
 #include "utf8.h"
 #include <ctype.h>
@@ -3111,8 +3112,6 @@ bool cond_clauses_valid(unsigned clauses, const char *name, unsigned env)
 {
     if (!list_length_checked(clauses, NULL, name))
         return false;
-    bool else_unbound = env_find_binding_cell(ctx.kw_else, env) == 0;
-    bool arrow_unbound = env_find_binding_cell(ctx.kw_arrow, env) == 0;
     FORLIST(c, clauses) {
         unsigned clause = car(c);
         unsigned len = 0;
@@ -3123,19 +3122,12 @@ bool cond_clauses_valid(unsigned clauses, const char *name, unsigned env)
         }
         unsigned test = car(clause);
         unsigned conseq = cdr(clause);
-        // A core alias of else or => is looked up as itself (see IS_KEYWORD).
-        if (IS_KEYWORD(test, ctx.kw_else) &&
-            (CELL_ID(test) == ctx.kw_else
-                 ? else_unbound
-                 : env_find_binding_cell(CELL_ID(test), env) == 0) &&
+        if (macros_identifier_is_core(test, env, CF_ELSE) &&
             cdr(c)) {
             show_error("%s: else clause must be last", name);
             return false;
         }
-        if (conseq && IS_KEYWORD(car(conseq), ctx.kw_arrow) &&
-            (CELL_ID(car(conseq)) == ctx.kw_arrow
-                 ? arrow_unbound
-                 : env_find_binding_cell(CELL_ID(car(conseq)), env) == 0) &&
+        if (conseq && macros_identifier_is_core(car(conseq), env, CF_ARROW) &&
             len != 3) {
             show_error("%s: invalid => clause", name);
             return false;

@@ -393,8 +393,7 @@ bool handle_cond(unsigned id, unsigned env, unsigned cont)
     unsigned test = car(clause);
     unsigned rest_clauses = cdr(clauses);
 
-    if (IS_KEYWORD(test, ctx.kw_else) &&
-        env_find_binding_cell(CELL_ID(test), env) == 0) {
+    if (macros_identifier_is_core(test, env, CF_ELSE)) {
         unsigned conseq = cdr(clause);
         if (!conseq) {
             tramp_apply(ctx.atom_true, cont);
@@ -448,8 +447,7 @@ bool handle_cond_expand(unsigned id, unsigned env, unsigned cont)
             cps_signal_current_error(env, cont);
             return true;
         }
-        bool is_else = IS_KEYWORD(requirement, ctx.kw_else) &&
-                       env_find_binding_cell(CELL_ID(requirement), env) == 0;
+        bool is_else = macros_identifier_is_core(requirement, env, CF_ELSE);
         if (is_else || cond_expand_requirement_satisfied(requirement)) {
             if (!body) {
                 tramp_apply(0, cont);
@@ -790,7 +788,9 @@ bool handle_define_syntax(unsigned id, unsigned env, unsigned cont)
     gc_protect(&env);
     gc_protect(&cont);
     unsigned p;
-    if (macros_procedural_transformer_form(transformer_form)) {
+    if (macros_import_syntax_form(transformer_form)) {
+        p = macros_make_import_syntax_binding(transformer_form, env);
+    } else if (macros_procedural_transformer_form(transformer_form)) {
         p = macros_make_procedural_transformer(transformer_form, env,
                                                "define-syntax");
     } else {

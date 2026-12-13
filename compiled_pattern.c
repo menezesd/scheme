@@ -1125,6 +1125,10 @@ static bool literal_matches(const pat_match_state *state, unsigned input,
         return !state->check_literal_bindings || !IS_SYMBOL(input) ||
                macros_same_binding(id, state->literal_closure_env,
                                    state->literal_use_env);
+    if (state->check_literal_bindings && IS_SYMBOL(input) &&
+        macros_same_bound_identifiers(literal, state->literal_closure_env,
+                                     id, state->literal_use_env))
+        return true;
     if (kw_canon(id) != kw_canon(literal) ||
         !(atom_is_core_alias(id) || atom_is_core_alias(literal)))
         return false;

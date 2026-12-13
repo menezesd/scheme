@@ -6,6 +6,7 @@
 #include "writer.h"
 #include "types.h"
 #include "utf8.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -609,6 +610,22 @@ TEST(read_case_directive_can_toggle)
 
     reader_forget_port(f);
     fclose(f);
+    PASS();
+}
+
+TEST(read_optional_marker_as_symbol)
+{
+    unsigned x = read_from_string("#!optional");
+    ASSERT(CELL_TYPE(x) == BT_ATOM);
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(x)], "#!optional");
+    PASS();
+}
+
+TEST(read_rest_marker_as_symbol)
+{
+    unsigned x = read_from_string("#!rest");
+    ASSERT(CELL_TYPE(x) == BT_ATOM);
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(x)], "#!rest");
     PASS();
 }
 
@@ -1688,6 +1705,99 @@ TEST(read_many_and_large_datum_labels)
     PASS();
 }
 
+TEST(read_many_sparse_datum_labels)
+{
+    enum { COUNT = 8192 };
+    size_t capacity = (size_t)COUNT * 64 + 4;
+    char *source = malloc(capacity);
+    ASSERT(source != NULL);
+    size_t used = 0;
+    source[used++] = '(';
+    for (int i = 0; i < COUNT; i++) {
+        int label = INT_MAX - i * 65537;
+        int n = snprintf(source + used, capacity - used, "#%d=(%d) ", label, i);
+        ASSERT(n > 0 && (size_t)n < capacity - used);
+        used += (size_t)n;
+    }
+    for (int i = 0; i < COUNT; i++) {
+        int label = INT_MAX - i * 65537;
+        int n = snprintf(source + used, capacity - used, "#%d# ", label);
+        ASSERT(n > 0 && (size_t)n < capacity - used);
+        used += (size_t)n;
+    }
+    source[used++] = ')';
+    source[used] = '\0';
+
+    unsigned values = read_from_string(source);
+    free(source);
+    ASSERT(IS_PAIR(values));
+    unsigned references = values;
+    for (int i = 0; i < COUNT; i++) {
+        ASSERT(IS_PAIR(references));
+        references = cdr(references);
+    }
+    for (int i = 0; i < COUNT; i++) {
+        ASSERT(IS_PAIR(values) && IS_PAIR(references));
+        ASSERT(car(values) == car(references));
+        ASSERT(IS_PAIR(car(values)) && IS_NUM(car(car(values))) &&
+               CELL_ID(car(car(values))) == i);
+        values = cdr(values);
+        references = cdr(references);
+    }
+    ASSERT(references == 0);
+    ASSERT(read_from_string("#2147483647#") == TOK_ERROR);
+    ASSERT(read_from_string("(#2147483647=(x) #2147483647=(y))") == TOK_ERROR);
+    PASS();
+}
+
+TEST(read_sparse_datum_labels_reset_between_reads)
+{
+    const char *source = "(#262143=(a) #262144=(b) #2147483647=(c) "
+                         "#262144# #2147483647# #262143#)";
+    for (int i = 0; i < 100; i++) {
+        unsigned items = read_from_string(source);
+        ASSERT(IS_PAIR(items));
+        unsigned a = car(items);
+        unsigned b = car(cdr(items));
+        unsigned c = car(cdr(cdr(items)));
+        unsigned rest = cdr(cdr(cdr(items)));
+        ASSERT(car(rest) == b);
+        ASSERT(car(cdr(rest)) == c);
+        ASSERT(car(cdr(cdr(rest))) == a);
+    }
+    ASSERT(read_from_string("(#262144=(a) #262144=(b))") == TOK_ERROR);
+    ASSERT(read_from_string("#262144#") == TOK_ERROR);
+    unsigned item = read_from_string("#262144=(ok)");
+    ASSERT(IS_PAIR(item) && symbol_named(car(item), "ok"));
+    PASS();
+}
+
+TEST(read_chained_sparse_labels_preserve_references)
+{
+    unsigned items = read_from_string(
+        "(#1000000=#2147483647=(x) #1000000# #2147483647#)");
+    ASSERT(IS_PAIR(items));
+    unsigned value = car(items);
+    ASSERT(value == car(cdr(items)) && value == car(cdr(cdr(items))));
+
+    items = read_from_string(
+        "(#1000000=#2147483647=(#1000000# #2147483647#) "
+        "#1000000# #2147483647#)");
+    ASSERT(IS_PAIR(items));
+    value = car(items);
+    ASSERT(IS_PAIR(value));
+    ASSERT(car(value) == value && car(cdr(value)) == value);
+    ASSERT(value == car(cdr(items)) && value == car(cdr(cdr(items))));
+
+    items = read_from_string(
+        "(#1000000=#2147483647=(#2147483647#) #1000000# #2147483647#)");
+    ASSERT(IS_PAIR(items));
+    value = car(items);
+    ASSERT(IS_PAIR(value) && car(value) == value);
+    ASSERT(value == car(cdr(items)) && value == car(cdr(cdr(items))));
+    PASS();
+}
+
 TEST(write_labels_cycles_only)
 {
     GC_GUARD;
@@ -1874,6 +1984,8 @@ int main(void)
     RUN_TEST(read_no_fold_case_directive);
     RUN_TEST(read_case_directive_persists_for_port);
     RUN_TEST(read_case_directive_can_toggle);
+    RUN_TEST(read_optional_marker_as_symbol);
+    RUN_TEST(read_rest_marker_as_symbol);
     RUN_TEST(read_unknown_directive_rejected);
     RUN_TEST(read_datum_comment_skips_one_object);
     RUN_TEST(read_datum_comment_skips_nested_object);
@@ -1968,6 +2080,9 @@ int main(void)
     RUN_TEST(read_escaped_identifier_rejects_nul_scalar);
     RUN_TEST(read_vertical_line_is_a_delimiter);
     RUN_TEST(read_many_and_large_datum_labels);
+    RUN_TEST(read_many_sparse_datum_labels);
+    RUN_TEST(read_sparse_datum_labels_reset_between_reads);
+    RUN_TEST(read_chained_sparse_labels_preserve_references);
     RUN_TEST(write_labels_cycles_only);
     RUN_TEST(display_does_not_escape_symbols);
     RUN_TEST(writer_handles_a_non_utf8_symbol_from_the_c_api);

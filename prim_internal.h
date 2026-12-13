@@ -1405,6 +1405,8 @@ unsigned prim_list_ref(unsigned argc, unsigned *argv);
 // String operations (prim_string.c)
 unsigned prim_string_append(unsigned argc, unsigned *argv);
 unsigned prim_string_concatenate(unsigned strings);
+unsigned prim_string_search_range(unsigned *argv);
+unsigned prim_string_affix(unsigned *argv);
 unsigned prim_substring(unsigned argc, unsigned *argv);
 unsigned prim_string_slice(unsigned argc, unsigned *argv);
 unsigned string_foldcase_non_ascii(const char *s);

@@ -52,10 +52,7 @@
             (> start end)
             (> end tlen))
             (error "string-search-forward: invalid search range")
-            (let loop ((i start))
-              (cond ((> (+ i plen) end) #f)
-                    ((string=? pattern (substring text i (+ i plen))) i)
-                    (else (loop (+ i 1)))))))))
+            (%string-search-range pattern text start end #f)))))
 
 ;; string-search-backward: find last occurrence of pattern in text
 (define (string-search-backward pattern text . args)
@@ -74,11 +71,7 @@
             (> start end)
             (> end tlen))
             (error "string-search-backward: invalid search range")
-            (let loop ((i (- end plen)))
-              (cond ((< i start) #f)
-                    ((string=? pattern (substring text i (+ i plen)))
-                     i)
-                    (else (loop (- i 1)))))))))
+            (%string-search-range pattern text start end #t)))))
 
 ;; MIT: hash-table-contains? is the current name for hash-table-exists?.
 (define (hash-table-contains? table key)
@@ -120,17 +113,11 @@
                 (> start end)
                 (> end tlen))
             (error "string-search-all: invalid search range")
-            (let loop ((i start) (result '()))
-              (if (> (+ i plen) end)
-                  (reverse result)
-                  (loop (+ i 1)
-                        (if (string=? pattern (substring text i (+ i plen)))
-                            (cons i result)
-                            result))))))))
+            (%string-search-range pattern text start end 'all)))))
 
 (define (substring? pattern text)
   (if (= (string-length pattern) 0)
-      #t
+      (begin (string-length text) #t)
       (not (not (string-search-forward pattern text)))))
 
 (define (string-match-forward string1 string2)
@@ -166,10 +153,11 @@
             (> start end)
             (> end (string-length string)))
         (error "string-find-next-char: invalid search range")
-        (let loop ((i start))
-          (cond ((>= i end) #f)
-                ((char=? (string-ref string i) char) i)
-                (else (loop (+ i 1))))))))
+        ; Strings cannot contain NUL, which cannot be used as a string
+        ; search pattern either.
+        (if (char=? char #\null)
+            #f
+            (%string-search-range (make-string 1 char) string start end #f)))))
 
 (define (string-find-next-char-ci string char . args)
   (if (> (length args) 2)
@@ -204,10 +192,9 @@
             (> start end)
             (> end (string-length string)))
         (error "string-find-previous-char: invalid search range")
-        (let loop ((i (- end 1)))
-          (cond ((< i start) #f)
-                ((char=? (string-ref string i) char) i)
-                (else (loop (- i 1))))))))
+        (if (char=? char #\null)
+            #f
+            (%string-search-range (make-string 1 char) string start end #t)))))
 
 (define (string-find-previous-char-ci string char . args)
   (if (> (length args) 2)
@@ -393,9 +380,7 @@
          (needle (substring string2 start2 end2)))
     (if (= start2 end2)
         start1
-        (let ((found (string-search-forward
-                      needle (substring string1 start1 end1))))
-          (if found (+ start1 found) #f)))))
+        (string-search-forward needle string1 start1 end1))))
 
 (define (string-contains-right string1 string2 . args)
   (let* ((ranges (%string-contains-args "string-contains-right" string1 string2 args))
@@ -406,15 +391,13 @@
          (needle (substring string2 start2 end2)))
     (if (= start2 end2)
         end1
-        (let ((found (string-search-backward
-                      needle (substring string1 start1 end1))))
-          (if found (+ start1 found) #f)))))
+        (string-search-backward needle string1 start1 end1))))
 
 (define (string-find-first-index proc string . strings)
-  (let ((all (cons string strings)))
+  (let ((all (cons string strings))
+        (limit (%sequence-limit string-length string strings)))
     (let loop ((i 0))
-      (if (or (null? all)
-              (any (lambda (s) (>= i (string-length s))) all))
+      (if (= i limit)
           #f
           (if (apply proc (map (lambda (s) (string-ref s i)) all))
               i
@@ -555,7 +538,7 @@
   (= (hash-table-size table) 0))
 
 (define (make-string-hash-table . initial-size)
-  (make-equal-hash-table))
+  (apply make-equal-hash-table initial-size))
 
 ;; R7RS binary I/O
 
@@ -644,11 +627,11 @@
         (%bvout-add-chunk! port (bytevector byte))
         (error "write-u8: port is closed")))
   (define (write-text-to-bytevector-port string port)
+    (if (not (bytevector-output-port-open? port))
+        (error "write-u8: port is closed"))
     (let ((end (string-length string)))
       (if (> end 0)
           (begin
-            (if (not (bytevector-output-port-open? port))
-                (error "write-u8: port is closed"))
             ;; Retain the single-byte chunks returned by later write-u8 calls.
             (let ((bytes (string->utf8 string 0 end)))
               (%record-set! port %binary-output-port-type 1
@@ -1004,26 +987,234 @@
 ;; MIT's report of a condition: the message, then each irritant as write
 ;; shows it. make-error-object takes any irritants object; one that is not a
 ;; list is written as a whole.
-;; MIT define-structure, for the common form
-;;   (define-structure name field ...)   or   (define-structure (name option ...) field ...)
-;; where a field is a symbol or (symbol default). Options are ignored. It
-;; defines make-NAME, NAME?, NAME-FIELD and set-NAME-FIELD! over a record type.
+;; Validate keyword constructor arguments before evaluating slot defaults.
+(define (%structure-keyword-arguments fields args)
+  (let loop ((args args) (result '()))
+    (cond ((null? args) result)
+          ((or (not (pair? args)) (not (pair? (cdr args))))
+           (error "define-structure: keyword without a value"))
+          ((not (memq (car args) fields))
+           (error "define-structure: unknown constructor keyword" (car args)))
+          ((assq (car args) result)
+           (error "define-structure: duplicate constructor keyword" (car args)))
+          (else (loop (cddr args) (cons (cons (car args) (cadr args)) result))))))
+
+;; MIT structure constructors may select and reorder slots.
 (define-syntax define-structure
   (er-macro-transformer
    (lambda (form rename compare)
      (let* ((spec (cadr form))
             (name (if (pair? spec) (car spec) spec))
-            (fields (map (lambda (f) (if (pair? f) (car f) f)) (cddr form)))
+            (options (if (pair? spec) (cdr spec) '()))
+            (descriptions (cddr form))
+            (fields (map (lambda (f) (if (pair? f) (car f) f)) descriptions))
+            (default-names (map (lambda (f) (gensym)) fields))
+            (default-bindings (map cons fields default-names))
             (text (symbol->string name))
-            (join (lambda parts (string->symbol (apply string-append parts)))))
-       `(,(rename 'define-record-type) ,name
-          (,(join "make-" text) ,@fields)
-          ,(join text "?")
-          ,@(map (lambda (f)
-                   (let ((ftext (symbol->string f)))
-                     (list f (join text "-" ftext)
-                           (join "set-" text "-" ftext "!"))))
-                 fields))))))
+            (join (lambda parts (string->symbol (apply string-append parts))))
+            (internal (rename 'structure-constructor))
+            (option-value (lambda (value)
+                            (cond ((memq value '(false nil)) #f)
+                                  ((memq value '(true t)) #t)
+                                  (else value))))
+            (option-name
+              (lambda (key default)
+                (let ((matches (filter (lambda (o) (eq? (if (pair? o) (car o) o) key)) options)))
+                  (if (> (length matches) 1)
+                      (error "define-structure: duplicate option" key))
+                  (if (null? matches) default
+                      (let* ((option (car matches))
+                             (args (if (pair? option) (cdr option) '())))
+                        (if (or (not (list? args)) (> (length args) 1)
+                                (and (pair? args) (option-value (car args))
+                                     (not (symbol? (option-value (car args))))))
+                            (error "define-structure: invalid option" option))
+                        (if (null? args) default (option-value (car args))))))))
+            (descriptor-options (filter (lambda (o) (eq? (if (pair? o) (car o) o) 'type-descriptor)) options))
+            (descriptor (if (null? descriptor-options) name
+                            (or (option-name 'type-descriptor #f)
+                                (error "define-structure: type-descriptor requires a name"))))
+            (conc-name (option-name 'conc-name (join text "-")))
+            (accessor-name (lambda (field)
+                             (join (if conc-name (symbol->string conc-name) "")
+                                   (symbol->string field))))
+            (predicate-name (option-name 'predicate (join text "?")))
+            (predicate (or predicate-name (gensym)))
+            (copier-option (filter (lambda (o) (eq? (if (pair? o) (car o) o) 'copier)) options))
+            (copier (if (null? copier-option) #f (option-name 'copier (join "copy-" text))))
+            (copy-arg (gensym))
+            (read-only?
+              (lambda (description)
+                (if (not (pair? description)) #f
+                    (begin
+                      (if (or (not (list? description)) (null? (cdr description)))
+                          (error "define-structure: invalid slot description" description))
+                      (let loop ((opts (cddr description)) (read-only #f))
+                        (cond ((null? opts) read-only)
+                              ((null? (cdr opts))
+                               (error "define-structure: missing slot option value" description))
+                              ((eq? (car opts) 'read-only)
+                               (let ((value (cadr opts)))
+                                 (loop (cddr opts)
+                                       (not (or (eq? value #f) (eq? value 'false)
+                                                (eq? value 'nil))))))
+                              ((eq? (car opts) 'type)
+                               (loop (cddr opts) read-only))
+                              (else (error "define-structure: unknown slot option" (car opts)))))))))
+            (constructors (filter (lambda (o) (eq? (if (pair? o) (car o) o) 'constructor)) options))
+            (keyword-constructors (filter (lambda (o) (eq? (if (pair? o) (car o) o) 'keyword-constructor)) options))
+            (constructors (if (and (null? constructors) (null? keyword-constructors))
+                              (list 'constructor) constructors)))
+       (for-each
+        (lambda (option)
+          (let ((key (if (pair? option) (car option) option)))
+            (if (not (memq key '(constructor keyword-constructor predicate copier
+                                 type-descriptor conc-name)))
+                (error "define-structure: unsupported structure option" key))))
+        options)
+       ;; Multiple constructor options are allowed, but they must not
+       ;; install different procedures under the same name.
+       (let loop ((remaining (append constructors keyword-constructors)) (seen '()))
+         (if (pair? remaining)
+             (let* ((option (car remaining))
+                    (args (if (pair? option) (cdr option) '()))
+                    (cname (if (null? args) (join "make-" text)
+                               (option-value (car args)))))
+               (if (and cname (memq cname seen))
+                   (error "define-structure: duplicate constructor name" cname))
+               (loop (cdr remaining) (if cname (cons cname seen) seen)))))
+       `(,(rename 'begin)
+          (,(rename 'define-record-type) ,descriptor
+            (,internal ,@fields)
+            ,predicate
+            ,@(map (lambda (f description)
+                     (let ((accessor (accessor-name f)))
+                       (if (read-only? description)
+                           (list f accessor)
+                           (list f accessor
+                                 (join "set-" (symbol->string accessor) "!")))))
+                   fields descriptions))
+          ,@(if (null? descriptor-options)
+                (list `(,(rename 'define) ,(join "rtd:" text) ,descriptor))
+                '())
+          ,@(map (lambda (default-name description)
+                   `(,(rename 'define) (,default-name)
+                      ,(if (pair? description) (cadr description) #f)))
+                 default-names descriptions)
+          ,@(if copier
+                (list `(,(rename 'define) (,copier ,copy-arg)
+                         (,(rename 'if) (,predicate ,copy-arg)
+                           (,internal ,@(map (lambda (f)
+                                               `(,(accessor-name f) ,copy-arg))
+                                             fields))
+                           (,(rename 'error) "define-structure: invalid object for copier" ,copy-arg))))
+                '())
+          ,@(map
+             (lambda (option)
+               (let* ((args (if (pair? option) (cdr option) '()))
+                      (cname (if (null? args) (join "make-" text) (option-value (car args))))
+                      (actuals (gensym))
+                      (table (gensym)))
+                 (if (or (not (list? args)) (> (length args) 1)
+                         (not (symbol? cname)))
+                     (error "define-structure: invalid keyword constructor" option))
+                 `(,(rename 'define) (,cname . ,actuals)
+                    (,(rename 'let*)
+                      ((,table (,(rename '%structure-keyword-arguments) ',fields ,actuals))
+                       ,@(map (lambda (field default-name)
+                                (let ((entry (gensym)))
+                                  `(,field (,(rename 'let) ((,entry (,(rename 'assq) ',field ,table)))
+                                             (,(rename 'if) ,entry (,(rename 'cdr) ,entry)
+                                               (,default-name))))))
+                              fields default-names))
+                      (,internal ,@fields)))))
+             keyword-constructors)
+          ,@(map
+             (lambda (option)
+               (let* ((args (if (pair? option) (cdr option) '()))
+                      (cname (if (null? args) (join "make-" text) (option-value (car args))))
+                      (params (if (or (null? args) (null? (cdr args))) fields (cadr args)))
+                      (optional-marker (string->symbol "#!optional"))
+                      (rest-marker (string->symbol "#!rest"))
+                      (rest-name (gensym)))
+                 (if (or (> (length args) 2)
+                         (and (not cname) (pair? (cdr args)))
+                         (and cname (not (symbol? cname))))
+                     (error "define-structure: invalid constructor option" option))
+                 (let split ((remaining params) (required '()) (optional '())
+                             (optional? #f) (seen '()) (rest-field #f))
+                   (cond
+                    ((symbol? remaining)
+                     (split (list rest-marker remaining) required optional
+                            optional? seen rest-field))
+                    ((null? remaining)
+                     (let* ((required (reverse required))
+                            (optional (reverse optional))
+                            (default-for
+                              (lambda (field)
+                                (list (cdr (assq field default-bindings)))))
+                            (omitted (filter (lambda (field) (not (memq field seen))) fields))
+                            (temporaries (map (lambda (field) (cons field (gensym))) omitted))
+                            (values (map (lambda (field)
+                                           (if (memq field seen) field
+                                               (cdr (assq field temporaries)))) fields))
+                            (body (if (null? omitted)
+                                      `(,internal ,@values)
+                                      `(,(rename 'let*)
+                                         ,(map (lambda (field)
+                                                 (list (cdr (assq field temporaries))
+                                                       (default-for field)))
+                                               (reverse omitted))
+                                         (,internal ,@values)))))
+                       (if (not cname)
+                           `(,(rename 'begin))
+                           (if (and (not optional?) (not rest-field))
+                               `(,(rename 'define) (,cname ,@required) ,body)
+                               `(,(rename 'define) (,cname ,@required . ,rest-name)
+                                  (,(rename 'if) ,(if rest-field #f
+                                                      `(,(rename '>) (,(rename 'length) ,rest-name) ,(length optional)))
+                                    (,(rename 'error) "define-structure: too many constructor arguments" ',cname)
+                                    (,(rename 'let*)
+                                    ,(append
+                                      (apply append
+                                            (map (lambda (field)
+                                                   `((,field (,(rename 'if)
+                                                               (,(rename 'pair?) ,rest-name)
+                                                               (,(rename 'car) ,rest-name)
+                                                               ,(default-for field)))
+                                                     (,rest-name (,(rename 'if)
+                                                                  (,(rename 'pair?) ,rest-name)
+                                                                  (,(rename 'cdr) ,rest-name)
+                                                                  ,rest-name))))
+                                                 optional))
+                                      (if rest-field (list (list rest-field rest-name)) '()))
+                                      ,body)))))))
+                    ((not (pair? remaining))
+                     (error "define-structure: invalid constructor formals" params))
+                    ((eq? (car remaining) rest-marker)
+                     (if (or rest-field (not (pair? (cdr remaining)))
+                             (not (null? (cddr remaining)))
+                             (not (symbol? (cadr remaining)))
+                             (not (memq (cadr remaining) fields))
+                             (memq (cadr remaining) seen))
+                         (error "define-structure: invalid rest field" remaining)
+                         (split '() required optional optional?
+                                (cons (cadr remaining) seen) (cadr remaining))))
+                    ((eq? (car remaining) optional-marker)
+                     (if optional?
+                         (error "define-structure: duplicate optional marker" option)
+                         (split (cdr remaining) required optional #t seen rest-field)))
+                    ((or (not (symbol? (car remaining)))
+                         (not (memq (car remaining) fields))
+                         (memq (car remaining) seen))
+                     (error "define-structure: invalid constructor field" (car remaining)))
+                    (else
+                     (let ((field (car remaining)))
+                       (split (cdr remaining)
+                              (if optional? required (cons field required))
+                              (if optional? (cons field optional) optional)
+                              optional? (cons field seen) rest-field)))))))
+             constructors))))))
 
 ;; MIT names for the top-level environment. Evaluating in them is evaluating
 ;; in the interaction environment.
@@ -1786,14 +1977,15 @@
             (let loop ((lst lst) (n 0))
               (if (null-list? lst)
                   n
-                  (loop (cdr lst) (if (pred (car lst)) (+ n 1) n))))
+                  (let ((matches? (pred (car lst))))
+                    (loop (cdr lst) (if matches? (+ n 1) n)))))
             (let loop ((lists (cons lst more-lists)) (n 0))
               (if (%search-list-end? lists)
                   n
-                  (loop (map cdr lists)
-                        (if (apply pred (map car lists))
-                            (+ n 1)
-                            n))))))))
+                  (let ((other-tails (map cdr (cdr lists))))
+                    (let ((matches? (apply pred (map car lists))))
+                      (loop (cons (cdr (car lists)) other-tails)
+                            (if matches? (+ n 1) n))))))))))
 
 ; fold - left-associative fold over one or more lists (SRFI-1).
 (define (fold proc init lst . more-lists)
@@ -1803,35 +1995,38 @@
       (let loop ((lst lst) (acc init))
         (if (null-list? lst)
             acc
-            (loop (cdr lst) (proc (car lst) acc))))
+            (let ((next (proc (car lst) acc)))
+              (loop (cdr lst) next))))
       (let loop ((lists (cons lst more-lists)) (acc init))
         (if (%fold-list-end? lists)
             acc
-            (loop (map cdr lists)
-                  (apply proc (append (map car lists) (list acc))))))))
+            (let ((next (apply proc (append (map car lists) (list acc)))))
+              (loop (map cdr lists) next))))))
 
 ; fold-right - right-associative fold over one or more lists (SRFI-1).
 (define (fold-right proc init lst . more-lists)
   (%require-circular-lists "fold-right" (cons lst more-lists))
   (if (null? more-lists)
-      ; Single list: fold over the reversed list in constant stack depth
-      ; (the recursive form overflowed the VM stack near 400k elements).
-      ; Every cdr is still read before proc is first called.
-      (let loop ((rev (reverse (%require-proper-list "fold-right" lst)))
-                 (acc init))
-        (if (null? rev)
-            acc
-            (loop (cdr rev) (proc (car rev) acc))))
-      ; Collect each tuple before calling proc, then reduce from the right.
-      ; Keeping the tuples on the heap avoids a call frame per element.
+      ; Collect pairs, not their values: callbacks may mutate an earlier
+      ; element before its turn. The heap list also avoids deep recursion.
+      (let collect ((remaining (%require-proper-list "fold-right" lst))
+                    (pairs '()))
+        (if (null? remaining)
+            (let loop ((pairs pairs) (acc init))
+              (if (null? pairs)
+                  acc
+                  (loop (cdr pairs) (proc (caar pairs) acc))))
+            (collect (cdr remaining) (cons remaining pairs))))
+      ; Collect each tuple of pairs before calling proc, then read its
+      ; elements when that tuple is processed from the right.
       (let collect ((lists (cons lst more-lists)) (tuples '()))
         (if (%fold-list-end? lists)
             (let loop ((tuples tuples) (acc init))
               (if (null? tuples)
                   acc
                   (loop (cdr tuples)
-                        (apply proc (append (car tuples) (list acc))))))
-            (collect (map cdr lists) (cons (map car lists) tuples))))))
+                        (apply proc (append (map car (car tuples)) (list acc))))))
+            (collect (map cdr lists) (cons lists tuples))))))
 
 ; reduce - like fold but uses first element as initial value; returns
 ; ridentity for an empty list (SRFI-1 signature: (reduce f ridentity list))
@@ -1845,13 +2040,19 @@
 ; (take list k), matching MIT and every sibling function in this file)
 (define (take lst n)
   (%require-nonnegative-integer "take" n)
-  (let loop ((n n) (lst lst))
+  (let loop ((n n) (lst lst) (reversed '()))
     ; The explicit count bounds circular-list traversal, but a finite list
     ; must still contain every requested element.
     (if (= n 0)
-        '()
+        ; This spine is private to the traversal, so reverse it in place.
+        (let reverse ((rest reversed) (result '()))
+          (if (null? rest)
+              result
+              (let ((next (cdr rest)))
+                (set-cdr! rest result)
+                (reverse next rest))))
         (if (pair? lst)
-            (cons (car lst) (loop (- n 1) (cdr lst)))
+            (loop (- n 1) (cdr lst) (cons (car lst) reversed))
             (error "take: list is shorter than requested count")))))
 
 ; drop - return list without first n elements (SRFI-1/R7RS-large
@@ -1871,9 +2072,12 @@
 (define (partition pred lst)
   (%require-proper-list "partition" lst)
   (let loop ((lst lst) (yes '()) (no '()))
-    (cond ((null? lst) (values (reverse yes) (reverse no)))
-          ((pred (car lst)) (loop (cdr lst) (cons (car lst) yes) no))
-          (else (loop (cdr lst) yes (cons (car lst) no))))))
+    (if (null? lst)
+        (values (reverse yes) (reverse no))
+        (let ((item (car lst)) (next (cdr lst)))
+          (if (pred item)
+              (loop next (cons item yes) no)
+              (loop next yes (cons item no)))))))
 
 ; zip - combine corresponding elements of one or more lists, stopping at the
 ; shortest list (SRFI-1).
@@ -1927,6 +2131,10 @@
       (error "iota: too many arguments"))
   (let ((start (if (pair? args) (car args) 0))
         (step (if (and (pair? args) (pair? (cdr args))) (cadr args) 1)))
+    (if (not (number? start))
+        (error "iota: expected numeric start"))
+    (if (not (number? step))
+        (error "iota: expected numeric step"))
     (let loop ((i (- count 1)) (acc '()))
       (if (< i 0)
           acc
@@ -2269,10 +2477,14 @@
   (let ((tail-gen (if (null? maybe-tail-gen)
                       (lambda (x) '())
                       (car maybe-tail-gen))))
-    (let loop ((seed seed))
+    (let loop ((seed seed) (reversed '()))
       (if (p seed)
-          (tail-gen seed)
-          (cons (f seed) (loop (g seed)))))))
+          (let finish ((items reversed) (tail (tail-gen seed)))
+            (if (null? items)
+                tail
+                (finish (cdr items) (cons (car items) tail))))
+          (let ((value (f seed)))
+            (loop (g seed) (cons value reversed)))))))
 
 ; unfold-right - like unfold but builds list right-to-left
 (define (unfold-right p f g seed . maybe-tail)
@@ -2317,9 +2529,9 @@
         (let loop ((lists (cons lst more-lists)) (acc '()))
           (if (%search-list-end? lists)
               (reverse acc)
-              (let ((result (apply proc (map car lists))))
-                (loop (map cdr lists)
-                      (if result (cons result acc) acc)))))))))
+              (let ((next (map cdr lists)))
+                (let ((result (apply proc (map car lists))))
+                  (loop next (if result (cons result acc) acc))))))))))
 
 ; pair-for-each - like for-each but proc receives pairs.  As with the other
 ; SRFI-1 multi-list traversals, stop at the shortest list and permit circular
@@ -2359,16 +2571,22 @@
               ((pred (car lst)) i)
               (else (loop (cdr lst) (+ i 1)))))
       (let loop ((lists (cons lst more-lists)) (i 0))
-        (cond ((%search-list-end? lists) #f)
-              ((apply pred (map car lists)) i)
-              (else (loop (map cdr lists) (+ i 1)))))))
+        (if (%search-list-end? lists)
+            #f
+            (let ((next (map cdr lists)))
+              (if (apply pred (map car lists))
+                  i
+                  (loop next (+ i 1))))))))
 
 ; take-while - return longest prefix satisfying pred
 (define (take-while pred lst)
-  (let loop ((lst lst))
-    (if (or (null? lst) (not (pred (car lst))))
-        '()
-        (cons (car lst) (loop (cdr lst))))))
+  (let loop ((lst lst) (reversed '()))
+    (if (null? lst)
+        (reverse reversed)
+        (let ((item (car lst)))
+          (if (pred item)
+              (loop (cdr lst) (cons item reversed))
+              (reverse reversed))))))
 
 ; drop-while - drop longest prefix satisfying pred
 (define (drop-while pred lst)
@@ -2382,9 +2600,12 @@
   ; A single search keeps the two results complementary even when pred has
   ; state. Immutable accumulation also preserves earlier continuation returns.
   (let loop ((rest lst) (prefix '()))
-    (if (or (null? rest) (not (pred (car rest))))
+    (if (null? rest)
         (values (reverse prefix) rest)
-        (loop (cdr rest) (cons (car rest) prefix)))))
+        (let ((item (car rest)))
+          (if (pred item)
+              (loop (cdr rest) (cons item prefix))
+              (values (reverse prefix) rest))))))
 
 ; break - split at first element satisfying pred
 (define (break pred lst)
@@ -2705,9 +2926,9 @@
               (let loop ((pair lst) (others lsts))
                 (if (null? pair)
                     lst
-                    (begin
+                    (let ((next-others (map cdr others)))
                       (set-car! pair (apply proc (car pair) (map car others)))
-                      (loop (cdr pair) (map cdr others))))))))))
+                      (loop (cdr pair) next-others)))))))))
 
 ; filter! - destructive filter
 (define (filter! pred lst)
@@ -2746,8 +2967,9 @@
             (set-cdr! yes-tail rest)
             (set-cdr! no-tail rest)
             (values (cdr yes) (cdr no)))
-          (let ((next (cdr rest)))
-            (if (pred (car rest))
+          (let* ((matches? (pred (car rest)))
+                 (next (cdr rest)))
+            (if matches?
                 (begin (set-cdr! yes-tail rest)
                        (loop next rest no-tail))
                 (begin (set-cdr! no-tail rest)
@@ -3042,7 +3264,7 @@
   ; Evaluate and convert every value before changing the dynamic environment.
   (let ((bindings (map (lambda (p val)
                          (cons p (p val %parameter-convert-tag)))
-                       parameters vals)))
+                       (reverse parameters) (reverse vals))))
     (let bind ((remaining bindings))
       (if (null? remaining)
           (thunk)
@@ -3365,11 +3587,33 @@
     ((cut-helper (x1 x2 x3 x4 x5 x6 x7) (arg ...) (<> . rest))
      (cut-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ... x8) rest))
     ((cut-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...) (<> . rest))
-     (error "cut: too many slots"))
+     (cut-extra (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...)
+                extra 0 (<> . rest)))
 
     ;; Expression: evaluate and add to args
     ((cut-helper (param ...) (arg ...) (expr . rest))
      (cut-helper (param ...) (arg ... expr) rest))))
+
+;; Keep the first eight slots as ordinary formals.  Additional slots index
+;; the rest arguments, avoiding a fixed expansion limit without requiring
+;; the macro expander to manufacture arbitrarily many distinct identifiers.
+(define-syntax cut-extra
+  (syntax-rules (<> <...>)
+    ((cut-extra (param ...) (arg ...) extra n ())
+     (lambda (param ... . extra)
+       (if (= (length extra) n)
+           (arg ...)
+           (error "cut: wrong number of arguments"))))
+    ((cut-extra (param ...) (arg ...) extra n (<...>))
+     (lambda (param ... . extra)
+       (if (>= (length extra) n)
+           (apply arg ... (list-tail extra n))
+           (error "cut: too few arguments"))))
+    ((cut-extra (param ...) (arg ...) extra n (<> . rest))
+     (cut-extra (param ...) (arg ... (list-ref extra n))
+                extra (+ n 1) rest))
+    ((cut-extra (param ...) (arg ...) extra n (expr . rest))
+     (cut-extra (param ...) (arg ... expr) extra n rest))))
 
 ;; cute is like cut but evaluates non-slot expressions at definition time
 ;; (not at call time like cut does).
@@ -3413,12 +3657,32 @@
     ((cute-helper (x1 x2 x3 x4 x5 x6 x7) (arg ...) (<> . rest))
      (cute-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ... x8) rest))
     ((cute-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...) (<> . rest))
-     (error "cute: too many slots"))
+     (cute-extra (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...)
+                 extra 0 (<> . rest)))
 
     ;; Expression: wrap in a let to evaluate once, using nested approach
     ((cute-helper (param ...) (arg ...) (expr . rest))
      (let ((tmp expr))
        (cute-helper (param ...) (arg ... tmp) rest)))))
+
+(define-syntax cute-extra
+  (syntax-rules (<> <...>)
+    ((cute-extra (param ...) (arg ...) extra n ())
+     (lambda (param ... . extra)
+       (if (= (length extra) n)
+           (arg ...)
+           (error "cute: wrong number of arguments"))))
+    ((cute-extra (param ...) (arg ...) extra n (<...>))
+     (lambda (param ... . extra)
+       (if (>= (length extra) n)
+           (apply arg ... (list-tail extra n))
+           (error "cute: too few arguments"))))
+    ((cute-extra (param ...) (arg ...) extra n (<> . rest))
+     (cute-extra (param ...) (arg ... (list-ref extra n))
+                 extra (+ n 1) rest))
+    ((cute-extra (param ...) (arg ...) extra n (expr . rest))
+     (let ((tmp expr))
+       (cute-extra (param ...) (arg ... tmp) extra n rest)))))
 
 ;;; ============================================================================
 ;;; Sort Utilities
@@ -3542,11 +3806,12 @@
 
 ;; format - formatted output
 ;; Supports: ~a, ~s, ~d, ~x, ~o, ~b, ~r, ~c, ~%, ~&, ~_
-;; First argument can be:
+;; A format string as the first argument uses SRFI-28's string-returning
+;; interface.  The MIT-compatible destination interface also accepts:
 ;;   #f - return string
 ;;   #t - output to current-output-port, return unspecified
 ;;   port - output to port, return unspecified
-(define (format dest fmt . args)
+(define (%format-with-destination dest fmt . args)
   (define (require-arg args directive)
     (if (null? args)
         (error (string-append "format: not enough arguments for ~" directive))
@@ -3637,6 +3902,11 @@
     ((output-port? dest) (format-to-port dest))
     (else (error "format: invalid destination" dest))))
 
+(define (format first . rest)
+  (if (string? first)
+      (apply %format-with-destination #f first rest)
+      (apply %format-with-destination first rest)))
+
 ;;; ============================================================================
 ;;; String Utilities
 ;;; ============================================================================
@@ -3692,20 +3962,21 @@
 (define (%char-set-range-insert ranges start end)
   (if (= start end)
       ranges
-      (if (null? ranges)
-          (list (cons start end))
-          (let ((range (car ranges)))
-            (cond
-              ((< end (car range))
-               (cons (cons start end) ranges))
-              ((> start (cdr range))
-               (cons range
-                     (%char-set-range-insert (cdr ranges) start end)))
-              (else
-               (%char-set-range-insert
-                (cdr ranges)
-                (min start (car range))
-                (max end (cdr range)))))))))
+      (let loop ((ranges ranges) (start start) (end end) (prefix '()))
+        (cond
+          ((or (null? ranges) (< end (caar ranges)))
+           ; PREFIX is a private spine, so link it back in reverse order.
+           (let finish ((prefix prefix) (tail (cons (cons start end) ranges)))
+             (if (null? prefix)
+                 tail
+                 (let ((next (cdr prefix)))
+                   (set-cdr! prefix tail)
+                   (finish next prefix)))))
+          ((> start (cdar ranges))
+           (loop (cdr ranges) start end (cons (car ranges) prefix)))
+          (else
+           (loop (cdr ranges) (min start (caar ranges))
+                 (max end (cdar ranges)) prefix))))))
 
 ; Build canonical ranges from distinct code points.
 (define (%char-set-note-code seen code codes)
@@ -3785,7 +4056,9 @@
     ((eq? name 'alphanumeric)
      (lambda (ch) (and ch (or (char-alphabetic? ch) (char-numeric? ch)))))
     ((eq? name 'cased)
-     (lambda (ch) (and ch (or (char-upper-case? ch) (char-lower-case? ch)))))
+     (lambda (ch)
+       (and ch (or (char-upper-case? ch) (char-lower-case? ch)
+                   (char-in-set? ch char-set:title-case)))))
     ((eq? name 'lower-case)
      (lambda (ch) (and ch (char-lower-case? ch))))
     ((eq? name 'numeric)
@@ -3844,9 +4117,17 @@
 (define (char-set . elements)
   (for-each
     (lambda (element)
-      (if (and (symbol? element)
-               (not (%char-set-named-predicate element)))
-          (error "char-set: unknown character-set name" element)))
+      (cond ((symbol? element)
+             (if (not (%char-set-named-predicate element))
+                 (error "char-set: unknown character-set name" element)))
+            ((or (char? element) (string? element) (char-set? element)
+                 (and (integer? element) (exact? element)
+                      (>= element 0) (< element %char-code-limit)))
+             #t)
+            ((pair? element)
+             (if (not (%char-set-range-well-formed? element))
+                 (error "char-set: invalid code-point range" element)))
+            (else (error "char-set: invalid element" element))))
     elements)
   (let has-predicate? ((xs elements))
     (if (null? xs)
@@ -3859,13 +4140,20 @@
         (if (or (symbol? (car xs))
                 (and (char-set? (car xs))
                      (eq? (%char-set-kind (car xs)) 'predicate)))
-            (%make-char-set
-             'predicate
-             (lambda (code)
-               (let scan ((ys elements))
-                 (and (pair? ys)
-                      (or (%char-set-element-member? code (car ys))
-                          (scan (cdr ys)))))))
+            (let ((saved-elements
+                   (map (lambda (element)
+                          (cond ((string? element) (string-copy element))
+                                ((pair? element) (cons (car element)
+                                                       (cdr element)))
+                                (else element)))
+                        elements)))
+              (%make-char-set
+               'predicate
+               (lambda (code)
+                 (let scan ((ys saved-elements))
+                   (and (pair? ys)
+                        (or (%char-set-element-member? code (car ys))
+                            (scan (cdr ys))))))))
             (has-predicate? (cdr xs))))))
 
 (define (char-set* elements)
@@ -3903,15 +4191,14 @@
       (error "compute-char-set: expected predicate"))
   (let loop ((code 0) (ranges '()) (start #f))
     (if (= code %char-code-limit)
-        (let ((ranges (if start
-                          (%char-set-range-insert ranges start code)
-                          ranges)))
-          (%make-char-set 'ranges ranges))
+        (%make-char-set 'ranges
+                        (reverse (if start (cons (cons start code) ranges)
+                                     ranges)))
         (let ((char (%char-set-code-point->char code)))
           (if (not char)
               (if start
                   (loop (+ code 1)
-                        (%char-set-range-insert ranges start code)
+                        (cons (cons start code) ranges)
                         #f)
                   (loop (+ code 1) ranges #f))
               (let ((member? (predicate char)))
@@ -3921,7 +4208,7 @@
                         (loop (+ code 1) ranges code))
                     (if start
                         (loop (+ code 1)
-                              (%char-set-range-insert ranges start code)
+                              (cons (cons start code) ranges)
                               #f)
                         (loop (+ code 1) ranges #f)))))))))
 
@@ -3943,7 +4230,7 @@
                           out)))))))
 
 (define (char-set=? . sets)
-  (if (null? sets)
+  (if (or (null? sets) (null? (cdr sets)))
       #t
       (let ((first (car sets)))
         (%require-char-set "char-set=?" first)
@@ -3952,8 +4239,19 @@
               #t
               (let ((other (car rest)))
                 (%require-char-set "char-set=?" other)
-                (and (equal? (char-set->code-points first)
-                             (char-set->code-points other))
+                (and (cond ((eq? first other) #t)
+                           ((and (%char-set-finite? first)
+                                 (%char-set-finite? other))
+                            (equal? (%char-set-payload first)
+                                    (%char-set-payload other)))
+                           ((and (%char-set-finite? first)
+                                 (null? (%char-set-payload first)))
+                            (not (%char-set-next-code other 0)))
+                           ((and (%char-set-finite? other)
+                                 (null? (%char-set-payload other)))
+                            (not (%char-set-next-code first 0)))
+                           (else (equal? (char-set->code-points first)
+                                         (char-set->code-points other))))
                      (loop (cdr rest)))))))))
 
 (define (char-set-invert set)
@@ -3994,6 +4292,69 @@
                        code
                        (+ code 1))))))))
 
+;; Combine sorted, disjoint half-open range lists in linear
+;; time, retaining the canonical range representation.
+(define (%char-set-ranges-union left right)
+  (let loop ((left left) (right right) (start #f) (end #f) (out '()))
+    (if (and (null? left) (null? right))
+        (reverse (if start (cons (cons start end) out) out))
+        (let* ((take-left? (or (null? right)
+                               (and (pair? left) (<= (caar left) (caar right)))))
+               (range (if take-left? (car left) (car right)))
+               (next-left (if take-left? (cdr left) left))
+               (next-right (if take-left? right (cdr right)))
+               (a (car range)) (b (cdr range)))
+          (cond ((not start) (loop next-left next-right a b out))
+                ((<= a end) (loop next-left next-right start (max end b) out))
+                (else (loop next-left next-right a b
+                            (cons (cons start end) out))))))))
+
+(define (%char-set-ranges-intersection left right)
+  (let loop ((left left) (right right) (out '()))
+    (if (or (null? left) (null? right))
+        (reverse out)
+        (let* ((a (car left)) (b (car right))
+               (start (max (car a) (car b)))
+               (end (min (cdr a) (cdr b)))
+               (out (if (< start end) (cons (cons start end) out) out)))
+          (cond ((< (cdr a) (cdr b)) (loop (cdr left) right out))
+                ((> (cdr a) (cdr b)) (loop left (cdr right) out))
+                (else (loop (cdr left) (cdr right) out)))))))
+
+(define (%char-set-ranges-difference left right)
+  (let loop ((left left) (right right) (out '()))
+    (cond ((null? left) (reverse out))
+          ((null? right) (append-reverse out left))
+          ((<= (cdar right) (caar left)) (loop left (cdr right) out))
+          ((>= (caar right) (cdar left))
+           (loop (cdr left) right (cons (car left) out)))
+          (else
+           (let* ((a (car left)) (b (car right))
+                  (out (if (< (car a) (car b))
+                           (cons (cons (car a) (car b)) out)
+                           out)))
+             (if (>= (cdr b) (cdr a))
+                 (loop (cdr left) right out)
+                 (loop (cons (cons (cdr b) (cdr a)) (cdr left))
+                       (cdr right) out)))))))
+
+(define (%char-set-intersect-finite sets)
+  (let loop ((ranges (%char-set-payload (car sets))) (rest (cdr sets)))
+    (if (or (null? rest) (null? ranges))
+        ranges
+        (loop (%char-set-ranges-intersection ranges
+                                             (%char-set-payload (car rest)))
+              (cdr rest)))))
+
+(define (%char-set-subtract-finite ranges sets)
+  (let loop ((ranges ranges) (sets sets))
+    (cond ((or (null? sets) (null? ranges)) ranges)
+          ((%char-set-finite? (car sets))
+           (loop (%char-set-ranges-difference ranges
+                                              (%char-set-payload (car sets)))
+                 (cdr sets)))
+          (else (loop ranges (cdr sets))))))
+
 (define (char-set-union . sets)
   (%require-proper-list "char-set-union" sets)
   (if (null? sets)
@@ -4005,10 +4366,16 @@
         (if (every %char-set-finite? sets)
             (%make-char-set
              'ranges
-             (%char-set-normalize-ranges
-              (fold (lambda (set acc)
-                      (%char-set-collect-ranges (%char-set-payload set) acc))
-                    '() sets)))
+             (cond ((null? (cdr sets)) (%char-set-payload (car sets)))
+                   ((null? (cddr sets))
+                    (%char-set-ranges-union (%char-set-payload (car sets))
+                                            (%char-set-payload (cadr sets))))
+                   (else
+                    (%char-set-normalize-ranges
+                     (fold (lambda (set acc)
+                             (%char-set-collect-ranges (%char-set-payload set)
+                                                       acc))
+                           '() sets)))))
         (%make-char-set 'predicate
                         (lambda (code)
                           (any (lambda (set) (code-point-in-set? code set))
@@ -4022,30 +4389,28 @@
         (for-each (lambda (set) (%require-char-set "char-set-intersection" set))
                   sets)
         (let ((finite (filter %char-set-finite? sets)))
-          (if (null? finite)
-              (%make-char-set 'predicate
-                              (lambda (code)
-                                (every (lambda (set)
-                                         (code-point-in-set? code set))
-                                       sets)))
-              ; Enumerate the smallest finite argument.
-              (let ((smallest
-                     (fold (lambda (set best)
-                             (if (< (%char-set-ranges-size
-                                     (%char-set-payload set))
-                                    (%char-set-ranges-size
-                                     (%char-set-payload best)))
-                                 set
-                                 best))
-                           (car finite)
-                           (cdr finite))))
-                (%char-set-filter-ranges
-                 (%char-set-payload smallest)
-                 (lambda (code)
-                   (every (lambda (set)
-                            (or (eq? set smallest)
-                                (code-point-in-set? code set)))
-                          sets)))))))))
+          (cond ((every %char-set-finite? sets)
+                 (%make-char-set
+                  'ranges
+                  (%char-set-intersect-finite sets)))
+                ((null? finite)
+                 (%make-char-set 'predicate
+                                 (lambda (code)
+                                   (every (lambda (set)
+                                            (code-point-in-set? code set))
+                                          sets))))
+                (else
+                 ; Intersect finite ranges before testing predicate sets.
+                 (let ((candidates (%char-set-intersect-finite finite))
+                       (predicates (filter (lambda (set)
+                                             (not (%char-set-finite? set)))
+                                           sets)))
+                   (%char-set-filter-ranges
+                    candidates
+                    (lambda (code)
+                      (every (lambda (set)
+                               (code-point-in-set? code set))
+                             predicates))))))))))
 
 (define (char-set-difference first . rest)
   (%require-char-set "char-set-difference" first)
@@ -4055,7 +4420,15 @@
                  (every (lambda (set) (not (code-point-in-set? code set)))
                         rest))))
     (if (%char-set-finite? first)
-        (%char-set-filter-ranges (%char-set-payload first) keep?)
+        (let ((ranges (%char-set-subtract-finite (%char-set-payload first) rest))
+              (predicates (filter (lambda (set) (not (%char-set-finite? set)))
+                                  rest)))
+          (if (null? predicates)
+              (%make-char-set 'ranges ranges)
+              (%char-set-filter-ranges
+               ranges (lambda (code)
+                        (every (lambda (set) (not (code-point-in-set? code set)))
+                               predicates)))))
         (%make-char-set 'predicate
                         (lambda (code)
                           (and (code-point-in-set? code first)
@@ -4118,16 +4491,9 @@
 ; categories use the portable ASCII/control definitions from SRFI-14 while
 ; composing with the runtime's Unicode-aware base sets where available.
 (define char-set:title-case
-  (%make-char-set 'predicate
-                  (lambda (code)
-                    (if (memq code
-                             '(453 456 459 498
-                               8072 8073 8074 8075 8076 8077 8078 8079
-                               8088 8089 8090 8091 8092 8093 8094 8095
-                               8104 8105 8106 8107 8108 8109 8110 8111
-                               8124 8140 8188))
-                        #t
-                        #f))))
+  (char-set 453 456 459 498
+            (cons 8072 8080) (cons 8088 8096) (cons 8104 8112)
+            8124 8140 8188))
 (define char-set:punctuation
   (%make-char-set 'predicate
                   (lambda (code)
@@ -4144,10 +4510,7 @@
 (define char-set:printing
   (char-set-union char-set:graphic char-set:whitespace))
 (define char-set:iso-control
-  (%make-char-set 'predicate
-                  (lambda (code)
-                    (or (< code 32)
-                        (and (>= code 127) (< code 160))))))
+  (char-set (cons 0 32) (cons 127 160)))
 
 (define (%char-set-next-code set code)
   (if (eq? (%char-set-kind set) 'ranges)
@@ -4159,18 +4522,18 @@
                   (loop (cdr ranges))
                   (max code (car range))))))
       (let loop ((code code))
-        (if (>= code %char-code-limit)
-            #f
-            (if (code-point-in-set? code set)
-                code
-                (loop (+ code 1)))))))
+        (cond ((>= code %char-code-limit) #f)
+              ((and (>= code #xD800) (< code #xE000)) (loop #xE000))
+              ((code-point-in-set? code set) code)
+              (else (loop (+ code 1)))))))
 
-;; A cursor is the set it walks and the code point it is at; #f past the end.
+;; A cursor keeps the current range tail for finite sets. Predicate-backed
+;; cursors have no range tail; their next member is computed on demand.
 (define %char-set-cursor-type
-  (%make-record-type 'char-set-cursor '(set code) '(sealed)))
+  (%make-record-type 'char-set-cursor '(set code ranges) '(sealed)))
 
-(define (%make-char-set-cursor set code)
-  (%make-record %char-set-cursor-type #f set code))
+(define (%make-char-set-cursor set code ranges)
+  (%make-record %char-set-cursor-type #f set code ranges))
 
 (define (%char-set-cursor-set cursor)
   (%record-ref cursor %char-set-cursor-type 0 'char-set-cursor))
@@ -4178,9 +4541,15 @@
 (define (%char-set-cursor-code cursor)
   (%record-ref cursor %char-set-cursor-type 1 'char-set-cursor))
 
+(define (%char-set-cursor-ranges cursor)
+  (%record-ref cursor %char-set-cursor-type 2 'char-set-cursor))
+
 (define (char-set-cursor set)
   (%require-char-set "char-set-cursor" set)
-  (%make-char-set-cursor set (%char-set-next-code set 0)))
+  (if (%char-set-finite? set)
+      (let ((ranges (%char-set-payload set)))
+        (%make-char-set-cursor set (and (pair? ranges) (caar ranges)) ranges))
+      (%make-char-set-cursor set (%char-set-next-code set 0) #f)))
 
 (define (end-of-char-set? cursor)
   (and (%record-of? cursor %char-set-cursor-type)
@@ -4207,26 +4576,41 @@
       (error "char-set-cursor-next: cursor is at end of character set"))
   (if (not (eq? set (%char-set-cursor-set cursor)))
       (error "char-set-cursor-next: cursor belongs to another character set"))
-  (%make-char-set-cursor
-   set (%char-set-next-code set (+ (%char-set-cursor-code cursor) 1))))
+  (let ((ranges (%char-set-cursor-ranges cursor))
+        (next (+ (%char-set-cursor-code cursor) 1)))
+    (if ranges
+        (if (< next (cdar ranges))
+            (%make-char-set-cursor set next ranges)
+            (let ((remaining (cdr ranges)))
+              (%make-char-set-cursor
+               set (and (pair? remaining) (caar remaining)) remaining)))
+        (%make-char-set-cursor set (%char-set-next-code set next) #f))))
 
 (define (char-set-fold kons knil set)
   (%require-char-set "char-set-fold" set)
-  (let loop ((cursor (char-set-cursor set)) (result knil))
-    (if (end-of-char-set? cursor)
-        result
-        (begin
-          (if (not (procedure? kons))
-              (error "char-set-fold: expected procedure"))
-          (loop (char-set-cursor-next set cursor)
-                (kons (char-set-ref set cursor) result))))))
+  (if (%char-set-finite? set)
+      (%char-set-fold-until
+       set (lambda (char result)
+             (if (not (procedure? kons))
+                 (error "char-set-fold: expected procedure"))
+             (kons char result))
+       knil (lambda (result) #f))
+      (let loop ((cursor (char-set-cursor set)) (result knil))
+        (if (end-of-char-set? cursor)
+            result
+            (begin
+              (if (not (procedure? kons))
+                  (error "char-set-fold: expected procedure"))
+              (loop (char-set-cursor-next set cursor)
+                    (kons (char-set-ref set cursor) result)))))))
 
 (define (char-set-hash set . maybe-bound)
   (%require-char-set "char-set-hash" set)
   (if (> (length maybe-bound) 1)
       (error "char-set-hash: too many arguments"))
-  (let ((bound (if (null? maybe-bound) #f (car maybe-bound))))
-    (if (and bound
+  (let ((has-bound? (pair? maybe-bound))
+        (bound (if (null? maybe-bound) #f (car maybe-bound))))
+    (if (and has-bound?
              (or (not (integer? bound)) (not (exact? bound)) (<= bound 0)))
         (error "char-set-hash: expected positive exact integer bound"))
     (let ((hash (char-set-fold (lambda (char value)
@@ -4235,19 +4619,15 @@
                                          2147483647))
                                0
                                set)))
-      (if bound (modulo hash bound) hash))))
+      (if has-bound? (modulo hash bound) hash))))
 
 (define (8-bit-char-set? set)
   (%require-char-set "8-bit-char-set?" set)
-  (let loop ((ranges (char-set->code-points set)))
-    (if (null? ranges)
-        #t
-        (let ((range (car ranges)))
-          (if (and (integer? range) (>= range 256))
-              #f
-              (if (and (pair? range) (> (cdr range) 256))
-                  #f
-                  (loop (cdr ranges))))))))
+  (if (%char-set-finite? set)
+      (let loop ((ranges (%char-set-payload set)))
+        (or (null? ranges)
+            (and (<= (cdar ranges) 256) (loop (cdr ranges)))))
+      (not (char-set-any (lambda (ch) (>= (char->integer ch) 256)) set))))
 
 ;;; SRFI-14 convenience and update operations.
 (define (->char-set object)
@@ -4315,38 +4695,55 @@
                               1
                               (- (cdr range) (car range))))))))))
 
+;; Traverse finite ranges directly and predicate-backed sets incrementally.
+;; The accumulator is passed through tail calls so captured continuations do
+;; not share mutable traversal state.
+(define (%char-set-fold-until set kons initial stop?)
+  (if (%char-set-finite? set)
+      (let walk-ranges ((ranges (%char-set-payload set)) (acc initial))
+        (if (null? ranges)
+            acc
+            (let codes ((code (caar ranges)) (acc acc))
+              (if (>= code (cdar ranges))
+                  (walk-ranges (cdr ranges) acc)
+                  (let ((next (kons (integer->char code) acc)))
+                    (if (stop? next)
+                        next
+                        (codes (+ code 1) next)))))))
+      (let loop ((code (%char-set-next-code set 0)) (acc initial))
+        (if (not code)
+            acc
+            (let ((next (kons (integer->char code) acc)))
+              (if (stop? next)
+                  next
+                  (loop (%char-set-next-code set (+ code 1)) next)))))))
+
 (define (char-set-count predicate set)
   (%require-char-set "char-set-count" set)
-  (let loop ((chars (char-set->list set)) (n 0))
-    (if (null? chars)
-        n
-        (begin
-          (if (not (procedure? predicate))
-              (error "char-set-count: expected predicate"))
-          (loop (cdr chars)
-                (if (predicate (car chars)) (+ n 1) n))))))
+  (%char-set-fold-until
+   set (lambda (char n)
+         (if (not (procedure? predicate))
+             (error "char-set-count: expected predicate"))
+         (if (predicate char) (+ n 1) n))
+   0 (lambda (n) #f)))
 
 (define (char-set-every predicate set)
   (%require-char-set "char-set-every" set)
-  (let loop ((chars (char-set->list set)))
-    (if (null? chars)
-        #t
-        (begin
-          (if (not (procedure? predicate))
-              (error "char-set-every: expected predicate"))
-          (and (predicate (car chars))
-               (loop (cdr chars)))))))
+  (%char-set-fold-until
+   set (lambda (char ignored)
+         (if (not (procedure? predicate))
+             (error "char-set-every: expected predicate"))
+         (predicate char))
+   #t (lambda (value) (not value))))
 
 (define (char-set-any predicate set)
   (%require-char-set "char-set-any" set)
-  (let loop ((chars (char-set->list set)))
-    (if (null? chars)
-        #f
-        (begin
-          (if (not (procedure? predicate))
-              (error "char-set-any: expected predicate"))
-          (or (predicate (car chars))
-              (loop (cdr chars)))))))
+  (%char-set-fold-until
+   set (lambda (char ignored)
+         (if (not (procedure? predicate))
+             (error "char-set-any: expected predicate"))
+         (predicate char))
+   #f (lambda (value) value)))
 
 (define (char-set-copy set)
   (%require-char-set "char-set-copy" set)
@@ -4354,11 +4751,16 @@
 
 (define (char-set-for-each procedure set)
   (%require-char-set "char-set-for-each" set)
-  (for-each procedure (char-set->list set)))
+  (%char-set-fold-until
+   set (lambda (char ignored) (procedure char) #f)
+   #f (lambda (value) #f)))
 
 (define (char-set-map procedure set)
   (%require-char-set "char-set-map" set)
-  (list->char-set (map procedure (char-set->list set))))
+  (list->char-set
+   (%char-set-fold-until set
+                         (lambda (char out) (cons (procedure char) out))
+                         '() (lambda (value) #f))))
 
 (define (char-set-unfold predicate mapper successor seed . maybe-base)
   (if (or (not (procedure? predicate))
@@ -4370,11 +4772,20 @@
   (let ((base (if (null? maybe-base)
                   (char-set)
                   (%require-char-set "char-set-unfold" (car maybe-base)))))
-    (let loop ((value seed) (set base))
+    (let loop ((value seed) (chars '()))
       (if (predicate value)
-          (char-set-copy set)
-          (loop (successor value)
-                (char-set-adjoin set (mapper value)))))))
+          (if (null? chars)
+              (char-set-copy base)
+              (let ((added (list->char-set chars)))
+                (if (%char-set-finite? base)
+                    (%make-char-set
+                     'ranges (%char-set-ranges-union (%char-set-payload base)
+                                                    (%char-set-payload added)))
+                    (char-set-union base added))))
+          (let ((char (mapper value)))
+            (if (not (char? char))
+                (error "char-set-adjoin: expected character"))
+            (loop (successor value) (cons char chars)))))))
 
 (define (char-set-filter predicate set . maybe-base)
   (%require-char-set "char-set-filter" set)
@@ -4385,19 +4796,14 @@
                   (%require-char-set "char-set-filter" (car maybe-base)))))
     (char-set-union base
                     (list->char-set
-                     (let loop ((chars (char-set->list set)) (out '()))
-                       (if (null? chars)
-                           (reverse out)
-                           (begin
-                             ; MIT permits an invalid predicate when the
-                             ; filtered set is empty, since it is never
-                             ; called.  Validate lazily at the first element.
-                             (if (not (procedure? predicate))
-                                 (error "char-set-filter: expected predicate"))
-                             (loop (cdr chars)
-                                   (if (predicate (car chars))
-                                       (cons (car chars) out)
-                                       out)))))))))
+                     (%char-set-fold-until
+                      set
+                      (lambda (char out)
+                        ; Validate only when an element is actually visited.
+                        (if (not (procedure? predicate))
+                            (error "char-set-filter: expected predicate"))
+                        (if (predicate char) (cons char out) out))
+                      '() (lambda (value) #f))))))
 
 (define (ucs-range->char-set lower upper . args)
   (if (or (not (integer? lower)) (not (exact? lower)) (< lower 0)
@@ -4440,12 +4846,18 @@
                   (error "char-set-adjoin: expected character")))
             chars)
   (if (eq? (%char-set-kind set) 'ranges)
-      (let loop ((chars chars) (ranges (%char-set-payload set)))
-        (if (null? chars)
-            (%make-char-set 'ranges ranges)
-            (let ((code (char->integer (car chars))))
-              (loop (cdr chars)
-                    (%char-set-range-insert ranges code (+ code 1))))))
+      (if (or (null? chars) (null? (cdr chars)))
+          (let ((ranges (%char-set-payload set)))
+            (%make-char-set
+             'ranges
+             (if (null? chars) ranges
+                 (let ((code (char->integer (car chars))))
+                   (%char-set-range-insert ranges code (+ code 1))))))
+          (let ((new-set (list->char-set chars)))
+            (%make-char-set 'ranges
+                            (%char-set-ranges-union
+                             (%char-set-payload set)
+                             (%char-set-payload new-set)))))
       (char-set-union set (apply char-set chars))))
 
 (define (char-set-delete set . chars)
@@ -4457,21 +4869,54 @@
 
 (define char-set-complement char-set-invert)
 
+(define (%char-set-scalar-ranges? ranges)
+  (or (null? ranges)
+      (and (or (<= (cdar ranges) #xD800) (>= (caar ranges) #xE000))
+           (%char-set-scalar-ranges? (cdr ranges)))))
+
+(define (%char-set-ranges-xor left right)
+  (%char-set-ranges-union (%char-set-ranges-difference left right)
+                          (%char-set-ranges-difference right left)))
+
 (define (char-set-xor . sets)
   (if (null? sets)
       char-set:empty
       (begin
         (for-each (lambda (set) (%require-char-set "char-set-xor" set)) sets)
-        (%make-char-set
-         'predicate
-         (lambda (code)
-           (let parity ((sets sets) (odd? #f))
-             (if (null? sets)
-                 odd?
-                 (parity (cdr sets)
-                         (if (code-point-in-set? code (car sets))
-                             (not odd?)
-                             odd?)))))))))
+        (if (every (lambda (set)
+                     (and (%char-set-finite? set)
+                          (%char-set-scalar-ranges? (%char-set-payload set))))
+                   sets)
+            (%make-char-set
+             'ranges
+             (let loop ((sets sets) (ranges '()))
+               (if (null? sets)
+                   ranges
+                   (loop (cdr sets)
+                         (%char-set-ranges-xor ranges
+                                               (%char-set-payload (car sets)))))))
+            (%make-char-set
+             'predicate
+             (lambda (code)
+               (let parity ((sets sets) (odd? #f))
+                 (if (null? sets)
+                     odd?
+                     (parity (cdr sets)
+                             (if (code-point-in-set? code (car sets))
+                                 (not odd?)
+                                 odd?))))))))))
+
+;; Both lists contain sorted, disjoint, coalesced half-open ranges.  A left
+;; range must fit within one right range; gaps cannot cover its remainder.
+(define (%char-set-ranges-subset? left right)
+  (cond ((null? left) #t)
+        ((null? right) #f)
+        ((<= (cdar right) (caar left))
+         (%char-set-ranges-subset? left (cdr right)))
+        ((or (> (caar right) (caar left))
+             (< (cdar right) (cdar left)))
+         #f)
+        (else (%char-set-ranges-subset? (cdr left) right))))
 
 (define (char-set<= . sets)
   (if (< (length sets) 2)
@@ -4481,8 +4926,14 @@
         (let loop ((sets sets))
           (or (null? (cdr sets))
               (and (let ((left (car sets)) (right (cadr sets)))
-                     (char-set-every (lambda (char) (char-in-set? char right))
-                                     left))
+                     (cond ((eq? left right) #t)
+                           ((and (%char-set-finite? left)
+                                 (%char-set-finite? right))
+                            (%char-set-ranges-subset? (%char-set-payload left)
+                                                      (%char-set-payload right)))
+                           (else
+                            (char-set-every
+                             (lambda (char) (char-in-set? char right)) left))))
                    (loop (cdr sets))))))))
 
 (define (char-set= . sets)
@@ -4629,17 +5080,11 @@
 
 ;; string-prefix? - check if s starts with prefix
 (define (string-prefix? prefix s)
-  (let ((plen (string-length prefix))
-        (slen (string-length s)))
-    (and (>= slen plen)
-         (string=? prefix (substring s 0 plen)))))
+  (%string-affix? prefix s #f))
 
 ;; string-suffix? - check if s ends with suffix
 (define (string-suffix? suffix s)
-  (let ((xlen (string-length suffix))
-        (slen (string-length s)))
-    (and (>= slen xlen)
-         (string=? suffix (substring s (- slen xlen) slen)))))
+  (%string-affix? suffix s #t))
 
 (define (string-prefix-ci? prefix s)
   (string-prefix? (string-foldcase prefix) (string-foldcase s)))
@@ -4732,39 +5177,29 @@
 
 ;; A multi-value <formals> is the same grammar as a lambda's parameter list:
 ;; (var ...), a bare identifier (collects all values as a list), or a
-;; dotted (var ... . rest). %define-values-declare!/define-values-set!
-;; recurse on it the same way a variadic lambda would - matching (var . more)
-;; first (a pair, whether the overall shape is proper or dotted) and falling
-;; back to a bare identifier only once that no longer matches.
-(define-syntax %define-values-declare!
+;; dotted (var ... . rest).  Define the producer result first, then bind the
+;; requested names from it.  Internal definitions are prebound as unassigned
+;; by the evaluator; an initializer must not see fabricated #f values.
+(define-syntax %define-values-bind!
   (syntax-rules ()
-    ((%define-values-declare! ()) '())
-    ((%define-values-declare! (var . more))
-     (begin (define var #f) (%define-values-declare! more)))
-    ((%define-values-declare! var) (define var #f))))
-
-(define-syntax define-values-set!
-  (syntax-rules ()
-    ((define-values-set! () vals)
+    ((%define-values-bind! () root vals)
      (if (null? vals)
-         '()
+         (set! root '())
          (error "define-values: too many values")))
-    ((define-values-set! (var . more) vals)
-     (if (pair? vals)
-         (begin
-           (set! var (car vals))
-           (define-values-set! more (cdr vals)))
-         (error "define-values: too few values")))
-    ((define-values-set! var vals)
-     (set! var vals))))
+    ((%define-values-bind! (var . more) root vals)
+     (begin
+       (define var (if (pair? vals) (car vals)
+                       (error "define-values: too few values")))
+       (%define-values-bind! more root (cdr vals))))
+    ((%define-values-bind! var root vals)
+     (begin (define var vals) (set! root '())))))
 
 (define-syntax define-values
   (syntax-rules ()
     ((define-values formals expression)
      (begin
-       (%define-values-declare! formals)
-       (let ((vals (call-with-values (lambda () expression) list)))
-         (define-values-set! formals vals))))))
+       (define vals (call-with-values (lambda () expression) list))
+       (%define-values-bind! formals vals vals)))))
 
 (define-syntax let-values-bind
   (syntax-rules ()
@@ -4816,10 +5251,9 @@
 (define-syntax case-lambda
   (syntax-rules ()
     ((case-lambda clause ...)
-     (lambda args
-       (case-lambda-dispatch
-         args
-         (list (case-lambda-clause clause) ...))))))
+     (let ((clauses (list (case-lambda-clause clause) ...)))
+       (lambda args
+         (case-lambda-dispatch args clauses))))))
 
 (define-syntax case-lambda-clause
   (syntax-rules ()
@@ -4855,24 +5289,27 @@
 (define (hash-table-ref table key . options)
   (if (> (length options) 2)
       (error "hash-table-ref: too many arguments"))
-  (let ((fail (if (pair? options) (car options) #f))
-        (succeed (if (and (pair? options) (pair? (cdr options)))
-                     (cadr options)
-                     #f)))
-    (if (hash-table-exists? table key)
-        (let ((value (%hash-table-ref-primitive table key)))
-          (if succeed (succeed value) value))
-        (if fail
-            (fail)
-            (%hash-table-ref-primitive table key)))))
+  (if (null? options)
+      (%hash-table-ref-primitive table key)
+      (let ((fail (car options))
+            (succeed (if (pair? (cdr options)) (cadr options) #f)))
+        (if (hash-table-exists? table key)
+            (let ((value (%hash-table-ref-primitive table key)))
+              (if succeed (succeed value) value))
+            (if fail
+                (fail)
+                (%hash-table-ref-primitive table key))))))
 
-; The optional equivalence and hash arguments (MIT) are accepted and
-; ignored: the table compares keys with equal?.
+; Select a built-in equality mode; arbitrary hash procedures are not supported.
 (define (alist->hash-table alist . args)
-  (if (or (> (length args) 2) (not (every procedure? args)))
-      (error "alist->hash-table: unsupported optional arguments"))
+  (if (> (length args) 1)
+      (error "alist->hash-table: custom hash functions are unsupported"))
   (%require-proper-list "alist->hash-table" alist)
-  (let ((table (make-hash-table)))
+  (let* ((equiv (if (null? args) equal? (car args)))
+         (table (cond ((eq? equiv eq?) (make-eq-hash-table))
+                      ((eq? equiv eqv?) (make-eqv-hash-table))
+                      ((eq? equiv equal?) (make-equal-hash-table))
+                      (else (error "alist->hash-table: unsupported equivalence function" equiv)))))
     (for-each
      (lambda (entry)
        (if (not (pair? entry))
@@ -4882,11 +5319,11 @@
     table))
 
 (define (hash-table-ref/default table key default)
-  (if (hash-table-exists? table key)
-      (%hash-table-ref-primitive table key)
-      default))
+  (%hash-table-ref-primitive table key default))
 
 (define (hash-table-hash-function table)
+  (if (not (hash-table? table))
+      (error "hash-table-hash-function: expected hash table" table))
   (lambda (key . maybe-bound)
     (if (> (length maybe-bound) 1)
         (error "hash-table-hash-function: expected at most one bound"))
@@ -4987,17 +5424,52 @@
 (define (vector-append . vecs)
   (apply %vector-append vecs))
 
+(define (%sequence-limit length-of first rest)
+  (let loop ((rest rest) (limit (length-of first)))
+    (if (null? rest)
+        limit
+        (let ((length (length-of (car rest))))
+          (loop (cdr rest) (min limit length))))))
+
+(define (%sequence-map length-of ref proc first rest validate)
+  (let ((limit (%sequence-limit length-of first rest)))
+    (let loop ((i 0) (result '()))
+      (if (= i limit)
+          (reverse result)
+          (let ((value (if (null? rest)
+                           (proc (ref first i))
+                           (apply proc (ref first i)
+                                  (map (lambda (s) (ref s i)) rest)))))
+            (validate value)
+            (loop (+ i 1) (cons value result)))))))
+
+(define (%sequence-for-each length-of ref proc first rest)
+  (let ((limit (%sequence-limit length-of first rest)))
+    (let loop ((i 0))
+      (if (< i limit)
+          (begin
+            (if (null? rest)
+                (proc (ref first i))
+                (apply proc (ref first i)
+                       (map (lambda (s) (ref s i)) rest)))
+            (loop (+ i 1)))))))
+
 (define (vector-map proc vec . vecs)
-  (list->vector (apply map proc (vector->list vec) (map vector->list vecs))))
+  (list->vector (%sequence-map vector-length vector-ref proc vec vecs
+                               (lambda (value) #t))))
 
 (define (vector-for-each proc vec . vecs)
-  (apply for-each proc (vector->list vec) (map vector->list vecs)))
+  (%sequence-for-each vector-length vector-ref proc vec vecs))
 
 (define (string-map proc str . strs)
-  (list->string (apply map proc (string->list str) (map string->list strs))))
+  (list->string
+   (%sequence-map string-length string-ref proc str strs
+                  (lambda (value)
+                    (if (not (char? value))
+                        (error "string-map: expected character"))))))
 
 (define (string-for-each proc str . strs)
-  (apply for-each proc (string->list str) (map string->list strs)))
+  (%sequence-for-each string-length string-ref proc str strs))
 
 (define (string* objects)
   (%require-proper-list "string*" objects)
@@ -5027,51 +5499,43 @@
                   if-gt))
 
 (define (string-upper-case? str)
-  (let loop ((chars (string->list str)))
-    (cond ((null? chars) #t)
-          ((char-alphabetic? (car chars))
-           (and (char-upper-case? (car chars))
-                (loop (cdr chars))))
-          (else
-           (loop (cdr chars))))))
+  (string=? str (string-upcase str)))
 
 (define (string-lower-case? str)
-  (let loop ((chars (string->list str)))
-    (cond ((null? chars) #t)
-          ((char-alphabetic? (car chars))
-           (and (char-lower-case? (car chars))
-                (loop (cdr chars))))
-          (else
-           (loop (cdr chars))))))
+  (string=? str (string-downcase str)))
 
 (define (string-count proc str . strs)
-  (let ((count 0))
-    (apply string-for-each
-           (lambda chars
-             (if (apply proc chars)
-                 (set! count (+ count 1))))
-           str
-           strs)
-    count))
+  (let ((limit (%sequence-limit string-length str strs)))
+    (let loop ((i 0) (count 0))
+      (if (= i limit)
+          count
+          (let ((value (if (null? strs)
+                           (proc (string-ref str i))
+                           (apply proc (string-ref str i)
+                                  (map (lambda (s) (string-ref s i)) strs)))))
+            (loop (+ i 1) (if value (+ count 1) count)))))))
 
 (define (string-any proc str . strs)
-  (let loop ((char-lists (cons (string->list str) (map string->list strs))))
-    (if (or (null? char-lists) (any null? char-lists))
-        #f
-        (let ((value (apply proc (map car char-lists))))
-          (if value
-              value
-              (loop (map cdr char-lists)))))))
+  (let ((limit (%sequence-limit string-length str strs)))
+    (let loop ((i 0))
+      (if (= i limit)
+          #f
+          (let ((value (if (null? strs)
+                           (proc (string-ref str i))
+                           (apply proc (string-ref str i)
+                                  (map (lambda (s) (string-ref s i)) strs)))))
+            (if value value (loop (+ i 1))))))))
 
 (define (string-every proc str . strs)
-  (let loop ((char-lists (cons (string->list str) (map string->list strs)))
-             (last #t))
-    (if (or (null? char-lists) (any null? char-lists))
-        last
-        (let ((value (apply proc (map car char-lists))))
-          (if value
-              (loop (map cdr char-lists) value)
-              #f)))))
+  (let ((limit (%sequence-limit string-length str strs)))
+    (let loop ((i 0) (last #t))
+      (if (= i limit)
+          last
+          (let ((value (if (null? strs)
+                           (proc (string-ref str i))
+                           (apply proc (string-ref str i)
+                                  (map (lambda (s) (string-ref s i)) strs)))))
+            (if value (loop (+ i 1) value) #f))))))
 
 (define (string-null? str)
   (= (string-length str) 0))
@@ -5148,7 +5612,9 @@
            (set! chunks (cons piece chunks))
            (set! count (+ count 1))))
         ((string? (car args))
-         (set! chunks (cons (car args) chunks))
+         ; The builder owns the text appended at this point, even if the
+         ; caller subsequently mutates the source string or a shared slice.
+         (set! chunks (cons (string-copy (car args)) chunks))
          (set! count (+ count (string-length (car args)))))
         (else
          (error "string-builder: expected character, string, or command"
@@ -5220,10 +5686,29 @@
             (not (string? prefix))
             (not (string? suffix)))
         (error "string-joiner: infix, prefix, and suffix must be strings"))
-    (lambda (strings)
+    ;; Capture the text between elements at construction; the first prefix
+    ;; and last suffix still refer to the caller's strings.
+    (let ((between (string-append suffix infix prefix)))
+     (lambda (strings)
       (%require-proper-list "string-joiner*" strings)
-      (string-join (map (lambda (s) (string-append prefix s suffix)) strings)
-                   infix))))
+      ;; Validate before writing, retaining string-append's error for an
+      ;; invalid element without creating intermediate strings for valid ones.
+      (for-each (lambda (s)
+                  (if (not (string? s)) (string-append prefix s suffix)))
+                strings)
+      (call-with-output-string
+       (lambda (port)
+         (if (pair? strings)
+             (begin
+               (write-string prefix port)
+               (write-string (car strings) port)
+               (let loop ((xs (cdr strings)))
+                 (if (pair? xs)
+                     (begin
+                       (write-string between port)
+                       (write-string (car xs) port)
+                       (loop (cdr xs)))))
+               (write-string suffix port)))))))))
 
 (define (string-joiner . args)
   (let ((join (%make-string-list-joiner args)))
@@ -5260,19 +5745,30 @@
         (let loop ((i 0) (start 0) (parts '()))
           (cond
             ((>= i len)
-             (reverse (if (and allow-runs? (= start i))
-                          parts
-                          (cons (copier str start i) parts))))
+             ;; Scan first, then apply the copier from the last segment to
+             ;; the first while constructing the result in input order.
+             (let copy-loop ((ranges (if (and allow-runs? (= start i))
+                                         parts
+                                         (cons (cons start i) parts)))
+                             (result '()))
+               (if (null? ranges)
+                   result
+                   (let ((range (car ranges)))
+                     (copy-loop (cdr ranges)
+                                (cons (copier str (car range) (cdr range))
+                                      result))))))
             ((delimiter (string-ref str i))
              (let skip ((j (+ i 1)))
                (if (and allow-runs?
                         (< j len)
                         (delimiter (string-ref str j)))
                    (skip (+ j 1))
-                   (loop j j
+                   ;; With runs enabled, the first non-delimiter at j was
+                   ;; already tested by skip; do not call the predicate twice.
+                   (loop (if (and allow-runs? (< j len)) (+ j 1) j) j
                          (if (and allow-runs? (= start i))
                              parts
-                             (cons (copier str start i) parts))))))
+                             (cons (cons start i) parts))))))
             (else
              (loop (+ i 1) start parts))))))))
 
@@ -5293,50 +5789,92 @@
            (string-append half half piece))))))
 
 ;; A grapheme here follows the common extended-cluster cases needed by the
-;; padding utilities: combining/variation marks, emoji modifiers, ZWJ joins,
-;; and paired regional indicators.  The internal predicate is backed by
-;; Unicode combining classes.  Ordinary string APIs remain code-point based.
+;; padding utilities: CRLF, Hangul syllables, combining and spacing marks,
+;; prepend characters, emoji modifiers, ZWJ joins, and paired regional
+;; indicators. Boundary properties use Unicode 15.1 data, including
+;; extended pictographic and Indic conjunct properties.  Ordinary string APIs remain code-point based.
 (define (%code-point-between? code low high)
   (and (<= low code) (<= code high)))
 
-(define (%string-grapheme-extend? char)
-  (let ((code (char->integer char)))
-    (or (%char-combining? char)
-        (%code-point-between? code #xFE00 #xFE0F)
-        (%code-point-between? code #xE0100 #xE01EF)
-        (%code-point-between? code #x1F3FB #x1F3FF))))
-
 (define (%string-grapheme-regional-indicator? char)
   (%code-point-between? (char->integer char) #x1F1E6 #x1F1FF))
+
+;; Hangul clusters join leading, vowel, and trailing jamo, including
+;; precomposed syllables followed by a trailing jamo.
+(define (%string-grapheme-hangul-class char)
+  (let ((code (char->integer char)))
+    (cond ((or (%code-point-between? code #x1100 #x115F)
+               (%code-point-between? code #xA960 #xA97C)) 'L)
+          ((or (%code-point-between? code #x1160 #x11A7)
+               (%code-point-between? code #xD7B0 #xD7C6)) 'V)
+          ((or (%code-point-between? code #x11A8 #x11FF)
+               (%code-point-between? code #xD7CB #xD7FB)) 'T)
+          ((%code-point-between? code #xAC00 #xD7A3)
+           (if (zero? (modulo (- code #xAC00) 28)) 'LV 'LVT))
+          (else #f))))
+
+(define (%string-grapheme-hangul-join? previous current)
+  (let ((left (%string-grapheme-hangul-class previous))
+        (right (%string-grapheme-hangul-class current)))
+    (or (and (eq? left 'L) (memq right '(L V LV LVT)))
+        (and (memq left '(LV V)) (memq right '(V T)))
+        (and (memq left '(LVT T)) (eq? right 'T)))))
 
 (define (%string-grapheme-boundaries str)
   (let ((length (string-length str)))
     (let loop ((i 0)
                (boundaries (if (> length 0) '(0) '()))
                (previous #f)
-               (regional-run 0))
+               (previous-property 0)
+               (regional-run 0)
+               (emoji-prefix? #f)
+               (emoji-zwj? #f)
+               (indic-state 0))
       (if (= i length)
           (reverse (cons length boundaries))
           (let* ((current (string-ref str i))
+                 (flags (%char-grapheme-property current))
+                 (current-property (bitwise-and flags 7))
+                 (pictographic? (not (zero? (bitwise-and flags 8))))
+                 (indic-consonant? (not (zero? (bitwise-and flags 16))))
+                 (indic-linker? (not (zero? (bitwise-and flags 32))))
+                 (indic-extend? (not (zero? (bitwise-and flags 64))))
                  (regional? (%string-grapheme-regional-indicator? current))
                  (previous-regional?
                   (and previous
                        (%string-grapheme-regional-indicator? previous)))
-                 (joined? (and previous (char=? previous #\x200d)))
+                 (joined? (and emoji-zwj? pictographic?))
+                 (indic-joined? (and (= indic-state 2) indic-consonant?))
                  (current-zwj? (char=? current #\x200d))
                  (paired-regional?
                   (and regional? previous-regional? (odd? regional-run)))
                  (boundary?
                   (and (> i 0)
-                       (not (or (%string-grapheme-extend? current)
-                                joined?
-                                current-zwj?
-                                paired-regional?))))
+                       (not (and (char=? previous #\return)
+                                 (char=? current #\newline)))
+                       (or (= previous-property 1) (= current-property 1)
+                           (char=? previous #\return) (char=? previous #\newline)
+                           (char=? current #\return) (char=? current #\newline)
+                           (not (or (%string-grapheme-hangul-join? previous current)
+                                    (= current-property 2) (= current-property 3)
+                                    (= previous-property 4)
+                                    indic-joined?
+                                    joined?
+                                    current-zwj?
+                                    paired-regional?)))))
                  (next-boundaries (if boundary?
                                      (cons i boundaries)
                                      boundaries))
-                 (next-regional-run (if regional? (+ regional-run 1) 0)))
-            (loop (+ i 1) next-boundaries current next-regional-run))))))
+                 (next-regional-run (if regional? (+ regional-run 1) 0))
+                 (next-emoji-prefix? (or pictographic?
+                                         (and (= current-property 2) emoji-prefix?)))
+                 (next-emoji-zwj? (and current-zwj? emoji-prefix?))
+                 (next-indic-state (cond (indic-consonant? 1)
+                                         (indic-linker? (if (> indic-state 0) 2 0))
+                                         (indic-extend? indic-state)
+                                         (else 0))))
+            (loop (+ i 1) next-boundaries current current-property next-regional-run
+                  next-emoji-prefix? next-emoji-zwj? next-indic-state))))))
 
 (define (%string-grapheme-count str)
   (- (length (%string-grapheme-boundaries str)) 1))
@@ -5370,7 +5908,7 @@
                  (end (if (eq? where 'trailing)
                           (list-ref boundaries len)
                           (string-length str))))
-             (substring str start end)))
+             (string-slice str start end)))
           (else str))))))
 
 ; True when every character is its own grapheme cluster: nothing at or
@@ -5402,8 +5940,8 @@
                      (string-append padding str))))
               ((> n k)
                (if (eq? where 'trailing)
-                   (substring str 0 k)
-                   (substring str (- n k) n)))
+                   (string-slice str 0 k)
+                   (string-slice str (- n k) n)))
               (else str)))
       ((string-padder 'where where
                       'fill-with (string fill))
@@ -5973,13 +6511,11 @@
     (scheme write)))
 
 (define (%valid-r7rs-import-identifiers? identifiers)
-  (and (pair? identifiers)
-       (proper-list? identifiers)
+  (and (proper-list? identifiers)
        (every symbol? identifiers)))
 
 (define (%valid-r7rs-rename-list? renames)
-  (and (pair? renames)
-       (proper-list? renames)
+  (and (proper-list? renames)
        (every (lambda (rename)
                 (and (proper-list? rename)
                      (= (length rename) 2)
@@ -6041,14 +6577,38 @@
               (cons (cons name externals) *library-exports*)))))
 
 ; The (external-name . global-name) pairs an import set brings in, or #f if
-; it names a library that was not defined here (a built-in one, say).
+; it names an unknown library.
 (define (%import-set-bindings spec)
   (if (and (pair? spec) (memq (car spec) '(only except prefix rename))
-           (pair? (cdr spec)) (pair? (cddr spec)))
+           (pair? (cdr spec))
+           (or (not (eq? (car spec) 'prefix)) (pair? (cddr spec))))
       (let ((inner (%import-set-bindings (cadr spec)))
             (args (cddr spec)))
         (and inner
-             (case (car spec)
+             (begin
+               (case (car spec)
+                 ((only except)
+                  (if (not (and (proper-list? args)
+                                (every (lambda (id)
+                                         (and (symbol? id) (assq id inner)))
+                                       args)))
+                      (error "import: unknown or invalid identifier" spec)))
+                 ((prefix)
+                  (if (not (and (proper-list? args) (= (length args) 1)
+                                (symbol? (car args))))
+                      (error "import: invalid prefix" spec)))
+                 ((rename)
+                  (if (not (and (proper-list? args)
+                                (every (lambda (entry)
+                                         (and (proper-list? entry)
+                                              (= (length entry) 2)
+                                              (symbol? (car entry))
+                                              (symbol? (cadr entry))
+                                              (assq (car entry) inner)))
+                                       args)
+                                (not (record-duplicates? (map car args)))))
+                      (error "import: unknown or invalid rename" spec))))
+               (case (car spec)
                ((only)
                 (filter (lambda (b) (memq (car b) args)) inner))
                ((except)
@@ -6061,14 +6621,33 @@
                              (cdr b)))
                      inner))
                (else
-                (map (lambda (b)
-                       (let ((r (assq (car b) args)))
-                         (if (and r (pair? (cdr r)))
-                             (cons (cadr r) (cdr b))
-                             b)))
-                     inner)))))
+                (let ((renamed
+                       (map (lambda (b)
+                              (let ((r (assq (car b) args)))
+                                (if r (cons (cadr r) (cdr b)) b)))
+                            inner)))
+                  (if (record-duplicates? (map car renamed))
+                      (error "import: conflicting renamed identifiers" spec))
+                  renamed))))))
       (let ((entry (assoc spec *library-exports*)))
-        (and entry (map (lambda (n) (cons n n)) (cdr entry))))))
+        (cond (entry (map (lambda (n) (cons n n)) (cdr entry)))
+              ((member spec *supported-r7rs-environments*)
+               (map (lambda (n) (cons n n))
+                    (%r7rs-library-binding-names spec)))
+              (else #f)))))
+
+(define (%builtin-import-set? spec)
+  (cond ((member spec *supported-r7rs-environments*) #t)
+        ((and (pair? spec) (memq (car spec) '(only except prefix rename))
+              (pair? (cdr spec)))
+         (%builtin-import-set? (cadr spec)))
+        (else #f)))
+
+;; Core forms and the cond markers have binding-aware alias handling.
+;; syntax-rules markers and quasiquote markers need separate support.
+(define %importable-core-forms
+  '(quote lambda if define set! begin letrec cond and or cond-expand
+    define-syntax let-syntax letrec-syntax else =>))
 
 (define-syntax import
   (er-macro-transformer
@@ -6077,23 +6656,47 @@
        (for-each
         (lambda (spec)
           (let ((bindings (%import-set-bindings spec)))
+            (if (and (not bindings) (not (supported-r7rs-environment? spec)))
+                (error "import: unknown or malformed library" spec))
             (if bindings
                 (for-each
                  (lambda (b)
                    (if (not (eq? (car b) (cdr b)))
-                       (set! defs
-                             (cons (list (rename 'define) (car b) (cdr b))
-                                   defs))))
+                       (if (and (%builtin-import-set? spec)
+                                (memq (cdr b) %importable-core-forms))
+                           (let ((rest (gensym)))
+                             (set! defs
+                                   (cons `(,(rename 'define-syntax) ,(car b)
+                                            (%import-core-syntax ,(cdr b)
+                                              (,(rename 'syntax-rules) ()
+                                                ((_ . ,rest) (,(rename (cdr b)) . ,rest)))))
+                                         defs)))
+                       (let ((value (eval (cdr b) (interaction-environment))))
+                         (set! defs
+                               (cons (if (%syntax-transformer? value)
+                                         `(,(rename 'define-syntax) ,(car b)
+                                            (%import-syntax ,(cdr b)))
+                                         (list (rename 'define) (car b)
+                                               (list (rename '%import-binding-reference)
+                                                     (list (rename 'quote) (cdr b)))))
+                                     defs))))))
                  bindings))))
         (cdr form))
        (cons (rename 'begin) (reverse defs))))))
 
 (define-syntax %library-aliases
-  (syntax-rules (rename)
-    ((_) (begin))
-    ((_ (rename internal external) more ...)
-     (begin (define external internal) (%library-aliases more ...)))
-    ((_ id more ...) (%library-aliases more ...))))
+  (er-macro-transformer
+   (lambda (form rename compare)
+     (cons (rename 'begin)
+           (map (lambda (spec)
+                  (let ((internal (cadr spec)) (external (caddr spec)))
+                    `(,(rename 'define) ,external
+                      (,(rename '%import-binding-reference)
+                       (,(rename 'quote) ,internal)))))
+                (filter (lambda (spec)
+                          (and (pair? spec) (eq? (car spec) 'rename)
+                               (not (eq? (cadr spec) (caddr spec)))))
+                        (cdr form)))))))
 
 ; Exports are handled last, once the library body has defined everything:
 ; an (export (rename a b)) defines b as an alias of a.
@@ -6108,7 +6711,7 @@
     ((define-library name (export export-spec ...) clause ...)
      (define-library name clause ... (%export export-spec ...)))
     ((define-library name (import import-spec ...) clause ...)
-     (define-library name clause ...))
+     (begin (import import-spec ...) (define-library name clause ...)))
     ((define-library name (begin body ...) clause ...)
      (begin body ... (define-library name clause ...)))
     ((define-library name (include filename ...) clause ...)
@@ -6162,14 +6765,14 @@
     (%string-range->vector str start end)))
 
 (define (symbol=? first second . rest)
-  (and (symbol? first)
-       (symbol? second)
-       (eq? first second)
-       (let loop ((xs rest))
-         (or (null? xs)
-             (and (symbol? (car xs))
-                  (eq? first (car xs))
-                  (loop (cdr xs)))))))
+  (if (not (symbol? first))
+      (error "symbol=?: expected symbol" first))
+  (let loop ((next second) (remaining rest))
+    (if (not (symbol? next))
+        (error "symbol=?: expected symbol" next))
+    (and (eq? first next)
+         (or (null? remaining)
+             (loop (car remaining) (cdr remaining))))))
 
 (define (vector->string vec . rest)
   (if (> (length rest) 2)
@@ -6189,23 +6792,27 @@
 ;; Sequential binding with short-circuit on #f
 (define-syntax and-let*
   (syntax-rules ()
-    ;; No bindings, just body
-    ((and-let* () body ...)
-     (begin body ...))
-    ;; No bindings, no body -> #t
     ((and-let* ())
      #t)
-    ;; Binding without variable (just test)
+    ((and-let* () body body* ...)
+     (let () body body* ...))
+    ;; With no body, the final clause supplies the result itself.
+    ((and-let* ((var expr))) (let ((var expr)) var))
+    ((and-let* ((expr))) expr)
+    ((and-let* (var)) var)
     ((and-let* ((expr) more ...) body ...)
      (if expr
          (and-let* (more ...) body ...)
          #f))
-    ;; Binding with variable
     ((and-let* ((var expr) more ...) body ...)
      (let ((var expr))
        (if var
            (and-let* (more ...) body ...)
-           #f)))))
+           #f)))
+    ((and-let* (var more ...) body ...)
+     (if var
+         (and-let* (more ...) body ...)
+         #f))))
 
 ;;; ============================================================================
 ;;; MIT library procedures
@@ -6223,11 +6830,13 @@
       (let loop ((lst lst) (acc initial))
         (if (null-list? lst)
             acc
-            (loop (cdr lst) (proc acc (car lst)))))
+            (let ((next (proc acc (car lst))))
+              (loop (cdr lst) next))))
       (let loop ((lists (cons lst more-lists)) (acc initial))
         (if (%fold-list-end? lists)
             acc
-            (loop (map cdr lists) (apply proc acc (map car lists)))))))
+            (let ((next (apply proc acc (map car lists))))
+              (loop (map cdr lists) next))))))
 
 ; reduce-left - left-associative reduce: (((a b) c) d); initial only for ().
 (define (reduce-left proc initial lst)
@@ -6519,13 +7128,17 @@
              (n (and (pair? limit)
                      (%require-nonnegative-integer "stream->list" (car limit))))
              (acc '()))
-    (cond ((and n (= n 0)) (reverse! acc))
+    (cond ((and n (= n 0))
+           (if (not (or (null? stream) (stream-pair? stream)))
+               (error "stream->list: expected stream"))
+           (reverse acc))
           ((stream-pair? stream)
            (if (and n (= n 1))
-               (reverse! (cons (car stream) acc))
-               (loop (force (cdr stream)) (and n (- n 1))
-                     (cons (car stream) acc))))
-          ((null? stream) (reverse! acc))
+               (reverse (cons (car stream) acc))
+               (let ((head (car stream)))
+                 (loop (force (cdr stream)) (and n (- n 1))
+                       (cons head acc)))))
+          ((null? stream) (reverse acc))
           (else (error "stream->list: expected stream")))))
 
 ; stream-head - a list of the first index elements. As in MIT, the tail
@@ -6538,7 +7151,7 @@
           (if (not (stream-pair? stream))
               (error "stream-head: stream is shorter than requested count"))
           (loop (force (cdr stream)) (- index 1) (cons (car stream) acc)))
-        (reverse! acc))))
+        (reverse acc))))
 
 (define (stream-tail stream index)
   (%require-nonnegative-integer "stream-tail" index)
@@ -6652,21 +7265,26 @@
 (define (stream-accumulate procedure initial stream)
   (let loop ((stream stream) (rev '()))
     (cond ((stream-pair? stream)
-           (loop (force (cdr stream)) (cons (car stream) rev)))
-          ((null? stream) (fold procedure initial rev))
+           (loop (force (cdr stream)) (cons stream rev)))
+          ((null? stream)
+           (fold (lambda (pair acc) (procedure (car pair) acc)) initial rev))
           (else (error "stream-accumulate: expected stream")))))
 
 ; stream-truncate - lazy prefix of the elements before the first satisfying
 ; predicate
 (define (stream-truncate stream predicate)
   (let loop ((stream stream))
-    (if (and (stream-pair? stream)
-             (not (predicate (car stream))))
-        (cons-stream (car stream) (loop (force (cdr stream))))
-        '())))
+    (cond ((stream-pair? stream)
+           (if (predicate (car stream))
+               '()
+               (cons-stream (car stream) (loop (force (cdr stream))))))
+          ((null? stream) '())
+          (else (error "stream-truncate: expected stream")))))
 
 ; stream-write - MIT's {a b c} notation
 (define (stream-write stream . port)
+  (if (> (length port) 1)
+      (error "stream-write: expected at most one output port"))
   (let ((port (if (pair? port) (car port) (current-output-port))))
     (if (not (output-port? port))
         (error "stream-write: expected output port"))

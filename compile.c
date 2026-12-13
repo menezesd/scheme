@@ -2458,6 +2458,22 @@ static compile_result compile_define_syntax(unsigned expr, compile_ctx *cctx)
         return emit_syntax_error(cctx, "define-syntax: invalid syntax");
     unsigned name = cadr(expr);
     unsigned transformer_form = caddr(expr);
+    if (identifier_valid(name) && macros_import_syntax_form(transformer_form)) {
+        GC_GUARD;
+        gc_protect(&name);
+        gc_protect(&transformer_form);
+        unsigned binding = macros_make_import_syntax_binding(transformer_form,
+                                                              cctx->env);
+        if (binding == TOK_ERROR)
+            return emit_syntax_error(cctx, "import: invalid syntax binding");
+        gc_protect(&binding);
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, transformer_form));
+        emit2(cctx, OP_DEFSYNTAX, CELL_ID(name));
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, name));
+        if (defvar(name, binding, cctx->env) == TOK_ERROR)
+            return emit_syntax_error(cctx, "import: invalid syntax binding");
+        return dynamic_result();
+    }
     if (identifier_valid(name) &&
         macros_procedural_transformer_form(transformer_form))
         return compile_procedural_define_syntax(name, transformer_form, cctx);
@@ -3120,16 +3136,14 @@ static bool trmc_scan_tail(unsigned expr, compile_ctx *cctx,
                         return false;
                     unsigned test = car(clause);
                     unsigned conseq = cdr(clause);
-                    bool is_else =
-                        IS_KEYWORD(test, ctx.kw_else) &&
-                        env_find_binding_cell(CELL_ID(test), cctx->env) == 0;
+                    bool is_else = macros_identifier_is_core(test, cctx->env,
+                                                              CF_ELSE);
                     if (!is_else && !trmc_capture_free(test, cctx, 0))
                         st->capture_free = false;
                     if (!IS_PAIR(conseq))
                         continue; // (test): the test value is the result
-                    if (IS_KEYWORD(car(conseq), ctx.kw_arrow) &&
-                        env_find_binding_cell(CELL_ID(car(conseq)),
-                                              cctx->env) == 0) {
+                    if (macros_identifier_is_core(car(conseq), cctx->env,
+                                                  CF_ARROW)) {
                         // (test => receiver) applies the receiver, and a call
                         // can capture whatever the receiver expression is.
                         st->capture_free = false;
@@ -4619,9 +4633,8 @@ static compile_result compile_cond_expand(unsigned expr, compile_ctx *cctx)
         unsigned body = cdr(clause);
         if (!list_length_checked(body, NULL, "cond-expand"))
             return emit_syntax_error(cctx, "cond-expand: invalid syntax");
-        bool is_else =
-            IS_KEYWORD(requirement, ctx.kw_else) &&
-            env_find_binding_cell(CELL_ID(requirement), cctx->env) == 0;
+        bool is_else = macros_identifier_is_core(requirement, cctx->env,
+                                                  CF_ELSE);
         if (is_else || cond_expand_requirement_satisfied(requirement))
             return compile_begin(body, cctx);
     }
@@ -4672,8 +4685,7 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
         gc_protect(&conseq);
 
         // Check for else clause
-        if (IS_KEYWORD(test, ctx.kw_else) &&
-            env_find_binding_cell(CELL_ID(test), cctx->env) == 0) {
+        if (macros_identifier_is_core(test, cctx->env, CF_ELSE)) {
             cctx->tail_position = tail;
             if (conseq) {
                 compile_begin(conseq, cctx);
@@ -4699,9 +4711,8 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
             }
 
             cctx->tail_position = tail;
-            bool is_arrow =
-                conseq && IS_KEYWORD(car(conseq), ctx.kw_arrow) &&
-                env_find_binding_cell(CELL_ID(car(conseq)), cctx->env) == 0;
+            bool is_arrow = conseq &&
+                macros_identifier_is_core(car(conseq), cctx->env, CF_ARROW);
             if (is_arrow) {
                 emit2(cctx, OP_CONST,
                       code_add_const(cctx->code, test_result.value));
@@ -4726,9 +4737,9 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
         gc_protect(&false_env);
 
         // Check if we need the test value (=> syntax or no consequent)
-        bool is_arrow = conseq && IS_KEYWORD(car(conseq), ctx.kw_arrow) &&
-                        env_find_binding_cell(CELL_ID(car(conseq)),
-                                              cctx->env) == 0;
+        bool is_arrow = conseq &&
+                        macros_identifier_is_core(car(conseq), cctx->env,
+                                                  CF_ARROW);
         bool need_test_value = is_arrow || !conseq;
 
         if (need_test_value) {

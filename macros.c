@@ -875,8 +875,7 @@ static unsigned expand_core_cond(unsigned expr, unsigned syn_env,
             continue;
         }
         unsigned test = car(clause);
-        if (IS_KEYWORD(test, ctx.kw_else) &&
-            env_find_binding_cell(CELL_ID(test), syn_env) == 0) {
+        if (macros_identifier_is_core(test, syn_env, CF_ELSE)) {
             if (!core_alias_bound)
                 test = core_alias_cell(CF_ELSE);
         } else {
@@ -888,8 +887,8 @@ static unsigned expand_core_cond(unsigned expr, unsigned syn_env,
         unsigned exprs = cdr(car(c));
         unsigned arrow = 0;
         gc_protect(&arrow);
-        if (IS_PAIR(exprs) && IS_KEYWORD(car(exprs), ctx.kw_arrow) &&
-            env_find_binding_cell(CELL_ID(car(exprs)), syn_env) == 0) {
+        if (IS_PAIR(exprs) &&
+            macros_identifier_is_core(car(exprs), syn_env, CF_ARROW)) {
             arrow = core_alias_bound ? car(exprs) : core_alias_cell(CF_ARROW);
             exprs = cdr(exprs);
         }
@@ -1013,15 +1012,17 @@ static unsigned expand_form_inner(unsigned expr, unsigned syn_env,
             show_error("define-syntax: expected name");
             return TOK_ERROR;
         }
+        bool imported = macros_import_syntax_form(transformer_form);
         bool procedural = macros_procedural_transformer_form(transformer_form);
-        if (!procedural &&
+        if (!imported && !procedural &&
             !syntax_rules_valid(transformer_form,
                                syntax_default_ellipsis_id(syn_env),
                                "define-syntax")) {
             return TOK_ERROR;
         }
 
-        unsigned p = procedural ? macros_make_procedural_transformer(
+        unsigned p = imported ? macros_make_import_syntax_binding(transformer_form, syn_env)
+                     : procedural ? macros_make_procedural_transformer(
                                       transformer_form, syn_env,
                                       "define-syntax")
                                 : make_syntax_transformer(transformer_form,
@@ -1609,21 +1610,32 @@ static bool frame_is_toplevel_defines(unsigned env)
 // id's binding cell for hygiene comparisons. A binding in a top-level
 // placeholder frame is not one: at run time the name is the global the
 // define creates, so look past the frame. Neither lookup allocates.
+static unsigned hygiene_import_target(unsigned cell)
+{
+    unsigned original = cell;
+    for (unsigned depth = 0; IS_PAIR(cell) && IS_BINDING_REF(car(cell)); depth++) {
+        if (depth >= 128 || !IS_PAIR(CELL_CAR(car(cell))))
+            return original;
+        cell = CELL_CAR(car(cell));
+    }
+    return cell;
+}
+
 static unsigned hygiene_binding_cell(int64_t id, unsigned env)
 {
     unsigned cell = env_find_binding_cell(id, env);
     if (!cell ||
         lookup_silent(macros_toplevel_defines_marker_id(), env) == TOK_ERROR)
-        return cell; // no placeholder frame to look past
+        return hygiene_import_target(cell); // no placeholder frame to look past
     for (unsigned e = env; IS_PAIR(e) && cell; e = cdr(e)) {
         unsigned below = env_find_binding_cell(id, cdr(e));
         if (below == cell)
             continue; // not bound in this frame
         if (!frame_is_toplevel_defines(e))
-            return cell;
+            return hygiene_import_target(cell);
         cell = below;
     }
-    return cell;
+    return hygiene_import_target(cell);
 }
 
 // Bound at all, for the use-site-only rename in apply_syntax, with the same
@@ -1637,9 +1649,46 @@ static bool bound_for_hygiene(int64_t id, unsigned env)
     return hygiene_binding_cell(id, env) != 0;
 }
 
+// Imported core forms have a private value cell whose tail is the permanent
+// core alias. Ordinary environment value cells have a list or () as tail.
+static int hygiene_core_identity(int64_t id, unsigned cell)
+{
+    if (!cell)
+        return atom_core_form(id);
+    if (IS_PAIR(cell) && IS_SYNTAX(car(cell)) && IS_ATOM(cdr(cell)) &&
+        atom_is_core_alias(CELL_ID(cdr(cell))))
+        return atom_core_form(CELL_ID(cdr(cell)));
+    return CF_NONE;
+}
+
+bool macros_identifier_is_core(unsigned atom, unsigned env, int core_form)
+{
+    if (!IS_ATOM(atom))
+        return false;
+    unsigned cell = env_find_binding_cell(CELL_ID(atom), env);
+    return hygiene_core_identity(CELL_ID(atom), hygiene_import_target(cell)) ==
+           core_form;
+}
+
 bool macros_same_binding(int64_t id, unsigned env_a, unsigned env_b)
 {
-    return hygiene_binding_cell(id, env_a) == hygiene_binding_cell(id, env_b);
+    unsigned cell_a = hygiene_binding_cell(id, env_a);
+    unsigned cell_b = hygiene_binding_cell(id, env_b);
+    if (cell_a == cell_b)
+        return true;
+    int core_a = hygiene_core_identity(id, cell_a);
+    return core_a != CF_NONE && core_a == hygiene_core_identity(id, cell_b);
+}
+
+bool macros_same_bound_identifiers(int64_t id_a, unsigned env_a,
+                                   int64_t id_b, unsigned env_b)
+{
+    unsigned cell_a = hygiene_binding_cell(id_a, env_a);
+    unsigned cell_b = hygiene_binding_cell(id_b, env_b);
+    if (cell_a && cell_a == cell_b)
+        return true;
+    int core_a = hygiene_core_identity(id_a, cell_a);
+    return core_a != CF_NONE && core_a == hygiene_core_identity(id_b, cell_b);
 }
 
 bool macros_binding_is_core(int64_t id, unsigned env)
@@ -4682,6 +4731,66 @@ bool macros_procedural_transformer_form(unsigned transformer_form)
     return procedural_form_kind(transformer_form) >= 0;
 }
 
+bool macros_import_syntax_form(unsigned form)
+{
+    static int64_t marker = 0, core_marker = 0;
+    if (!marker) {
+        marker = intern("%import-syntax");
+        core_marker = intern("%import-core-syntax");
+    }
+    return IS_PAIR(form) && IS_ATOM(car(form)) &&
+           (CELL_ID(car(form)) == marker || CELL_ID(car(form)) == core_marker);
+}
+
+unsigned macros_make_import_syntax_binding(unsigned form, unsigned env)
+{
+    GC_GUARD;
+    gc_protect(&form);
+    gc_protect(&env);
+    bool core = IS_ATOM(car(form)) &&
+                CELL_ID(car(form)) == intern("%import-core-syntax");
+    if (!IS_PAIR(cdr(form)) || !identifier_valid(cadr(form)) ||
+        (core ? (!IS_PAIR(cddr(form)) || cdr(cddr(form)) != 0)
+              : cddr(form) != 0)) {
+        show_error("import: invalid syntax binding");
+        return TOK_ERROR;
+    }
+    unsigned name = cadr(form);
+    gc_protect(&name);
+    if (core) {
+        int core_form = atom_core_form(CELL_ID(name));
+        unsigned rules = caddr(form);
+        gc_protect(&rules);
+        if (core_form == CF_NONE ||
+            !syntax_rules_valid(rules, syntax_default_ellipsis_id(env),
+                                "import")) {
+            show_error("import: invalid core syntax binding");
+            return TOK_ERROR;
+        }
+        unsigned transformer = make_syntax_transformer(rules, env);
+        if (transformer == TOK_ERROR)
+            return TOK_ERROR;
+        gc_protect(&transformer);
+        unsigned cell = alloc_cons(transformer, core_alias_cell(core_form));
+        gc_protect(&cell);
+        return make_binding_ref_cell(name, cell);
+    }
+    unsigned cell = env_find_binding_cell(CELL_ID(name), env);
+    gc_protect(&cell);
+    for (unsigned depth = 0; IS_PAIR(cell) && IS_BINDING_REF(car(cell)); depth++) {
+        if (depth >= 128 || !IS_PAIR(CELL_CAR(car(cell)))) {
+            show_error("import: invalid syntax binding reference");
+            return TOK_ERROR;
+        }
+        cell = CELL_CAR(car(cell));
+    }
+    if (!IS_PAIR(cell) || (!IS_SYNTAX(car(cell)) && !IS_MACRO(car(cell)))) {
+        show_error("import: source is not a syntax binding");
+        return TOK_ERROR;
+    }
+    return make_binding_ref_cell(name, cell);
+}
+
 bool macros_is_procedural_transformer(unsigned transformer)
 {
     return IS_SYNTAX(transformer) && IS_PAIR(car(transformer)) &&
@@ -4984,6 +5093,8 @@ static bool same_identifier_binding(int64_t id_a, unsigned env_a,
 {
     unsigned cell_a = hygiene_binding_cell(id_a, env_a);
     unsigned cell_b = hygiene_binding_cell(id_b, env_b);
+    if (macros_same_bound_identifiers(id_a, env_a, id_b, env_b))
+        return true;
     if (cell_a || cell_b)
         return cell_a == cell_b;
     return kw_canon(identifier_origin(id_a)) ==

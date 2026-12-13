@@ -34,6 +34,63 @@ PRELUDE = """\
 # reported as the symbol error in every implementation rather than dropping
 # one of them into a REPL.
 PROBES = [
+    "(list (char-set=? (char-set) (char-set 'alphabetic)) (char-set=? (char-set 'numeric) (char-set)))",
+    "(list (char-set=?) (char-set=? 'unused) (char-set= 'unused) (char-set<= 'unused))",
+    "(char-set=? (char-set #\\a) (char-set #\\b) 'unused)",
+    '(string-find-first-index char=? "" 4)',
+    '(string-find-first-index #f "" "abc")',
+    '(let ((s (string-copy "abc"))) (string-find-first-index (lambda (ch) (if (char=? ch #\\a) (string-set! s 1 #\\z)) (char=? ch #\\z)) s))',
+    '(list (8-bit-char-set? (char-set)) (8-bit-char-set? (char-set (cons 0 256))) (8-bit-char-set? (char-set (cons 256 257))))',
+    "(map (lambda (c) (char-in-set? c (char-set 'cased))) (list #\\a #\\A #\\ǅ #\\ª #\\中 #\\1))",
+    "(let ((s (string-copy \"1\"))) (let ((set (char-set 'alphabetic s))) (string-set! s 0 #\\2) (list (char-in-set? #\\1 set) (char-in-set? #\\2 set))))",
+    "(let ((r (cons 48 49))) (let ((set (char-set 'alphabetic r))) (set-car! r 49) (set-cdr! r 50) (list (char-in-set? #\\0 set) (char-in-set? #\\1 set))))",
+    "(char-set 'alphabetic #f)",
+    "(char-set 'alphabetic -1)",
+    "(char-set 'alphabetic (cons 2 1))",
+    "(char-set 'alphabetic (vector 1))",
+    '(char-set-hash (char-set #\\a) #f)',
+    '(char-set-hash (char-set) #f)',
+    "(list (char-set-every char->integer (char-set #\\a #\\b)) (char-set-every (lambda (ch) 'yes) (char-set)) (char-set-every (lambda (ch) #f) (char-set #\\a)))",
+    "(let ((k #f) (step 0) (seen '())) (let ((r (take-while (lambda (x) (if (= x 3) (call/cc (lambda (c) (set! k c) #t)) #t)) '(1 2 3 4 5)))) (set! seen (cons r seen)) (if (= step 0) (begin (set! step 1) (k #f)) (reverse seen))))",
+    '(map (lambda (s) (list (string-upper-case? s) (string-lower-case? s))) \'("漢" "ª" "ǅ" "ß" "K" "112"))',
+    "(let ((s (stream 1 2 3))) (let ((middle (stream-cdr s))) (stream-accumulate (lambda (x acc) (if (= x 3) (set-car! middle 8)) (cons x acc)) '() s)))",
+    "(let ((s #f)) (set! s (cons-stream 1 (begin (set-car! s 9) (stream 2)))) (stream->list s))",
+    "(let ((s #f)) (set! s (cons-stream 1 (begin (set-car! s 9) (stream 2)))) (stream-head s 2))",
+    "(let ((k #f) (step 0) (seen '())) (let ((r (stream->list (cons-stream 1 (cons-stream 2 (cons-stream 3 (begin (call/cc (lambda (c) (set! k c) #f)) (stream 4 5)))))))) (set! seen (cons r seen)) (if (= step 0) (begin (set! step 1) (k #f)) (reverse seen))))",
+    "(let ((k #f) (step 0) (seen '())) (let ((r (stream-head (cons-stream 1 (cons-stream 2 (cons-stream 3 (begin (call/cc (lambda (c) (set! k c) #f)) (stream 4 5))))) 5))) (set! seen (cons r seen)) (if (= step 0) (begin (set! step 1) (k #f)) (reverse seen))))",
+    "(iota 0 'bad 1)",
+    "(iota 0 1 'bad)",
+    "(iota 0 1+2i 3+4i)",
+    "(let ((xs (list 1 2 3))) (fold-left (lambda (n x y) (set-cdr! xs '()) (+ n x)) 0 xs '(a b c)))",
+    "(let ((xs (list 1 2 3))) (fold-right (lambda (x y acc) (if (= x 3) (set-car! xs 9)) (cons (list x y) acc)) '() xs '(a b c)))",
+    "(let ((xs (list 1 2 3))) (take-while (lambda (x) (if (= x 1) (set-car! xs 9)) #t) xs))",
+    "(let ((xs (list 1 2 3))) (call-with-values (lambda () (span (lambda (x) (if (= x 1) (set-car! xs 9)) #t) xs)) list))",
+    "(let ((xs (list 1 2 3))) (count (lambda (x y) (set-cdr! xs '()) #t) xs '(a b c)))",
+    "(let ((xs (list 1 2 3))) (fold (lambda (x y n) (set-cdr! xs '()) (+ n x)) 0 xs '(a b c)))",
+    "(let ((xs (list 1 2 3))) (call-with-values (lambda () (partition (lambda (x) (if (= x 1) (set-car! xs 9)) #f) xs)) list))",
+    '(let ((k #f) (step 0) (seen \'())) (let ((result (string-count (lambda (c) (if (char=? c #\\b) (call/cc (lambda (cont) (set! k cont) #t)) #t)) "abc"))) (set! seen (cons result seen)) (if (= step 0) (begin (set! step 1) (k #f)) (reverse seen))))',
+    '(let ((s (string-copy "abc"))) (string-count (lambda (a b) (if (char=? a #\\a) (string-set! s 1 #\\z)) (char=? a b)) s "az"))',
+    '(let ((seen \'())) (let ((p (make-parameter 0 (lambda (x) (set! seen (cons x seen)) x)))) (set! seen \'()) (let ((inside (parameterize ((p 1) (p 2)) (p)))) (list inside (reverse seen) (p)))))',
+    '(let ((p (make-parameter 0)) (resume #f) (seen \'()) (step 0)) (let ((result (parameterize ((p 1) (p 2)) (let ((tag (call/cc (lambda (k) (set! resume k) \'first)))) (list tag (p)))))) (set! seen (cons (list result (p)) seen)) (if (= step 0) (begin (set! step 1) (resume \'again)) (reverse seen))))',
+    '(let ((s (string-copy "abc"))) (string-any (lambda (c) (if (char=? c #\\a) (string-set! s 1 #\\z)) (and (char=? c #\\z) c)) s))',
+    '(let ((s (string-copy "abc"))) (string-every (lambda (c) (if (char=? c #\\a) (string-set! s 1 #\\z)) (not (char=? c #\\z))) s))',
+    '(let ((v (vector 1 2 3))) (vector-map (lambda (x) (if (= x 1) (vector-set! v 1 9)) x) v))',
+    '(let ((s (string-copy "abc"))) (string-map (lambda (c) (if (char=? c #\\a) (string-set! s 1 #\\z)) c) s))',
+    '(let ((v (vector 1 2 3)) (seen \'())) (vector-for-each (lambda (x) (set! seen (cons x seen)) (if (= x 1) (vector-set! v 1 9))) v) (reverse seen))',
+    '(let ((s (string-copy "abc")) (seen \'())) (string-for-each (lambda (c) (set! seen (cons c seen)) (if (char=? c #\\a) (string-set! s 1 #\\z))) s) (reverse seen))',
+    '(let ((n 0)) (%probe (lambda () (string-map (lambda (c) (set! n (+ n 1)) #f) "abc"))) n)',
+    '(let ((p (open-output-bytevector))) (close-output-port p) (display "" p))',
+    '(let () (define-values (x) (values x)) x)',
+    '(let () (define-values (x y) (values 1 x)) (list x y))',
+    '(let () (define-values (a) (values 1)) (define-values (b c . r) (values 2 3 4 5)) (list a b c r))',
+    "(symbol=? 1 'a)",
+    "(symbol=? 'a 1)",
+    "(symbol=? 'a 'a 1)",
+    "(symbol=? 'a 'b 1)",
+    '(stream-truncate 4 (lambda (x) #f))',
+    '(stream-write (stream 1) (open-output-string) (open-output-string))',
+    '(let* ((i (string-copy "-")) (p (string-copy "[")) (s (string-copy "]")) (j (string-joiner* \'infix i \'prefix p \'suffix s))) (string-set! i 0 #\\!) (string-set! p 0 #\\x) (string-set! s 0 #\\y) (j \'("a" "b")))',
+    '(let ((b (string-builder)) (s (string-copy "abc"))) (b s) (string-set! s 0 #\\x) (list (b) (b \'mutable)))',
     # Initial ports retain their identity and participate in parameterize.
     "(list (eq? (current-input-port) (current-input-port)) (eq? (current-output-port) (current-output-port)) (eq? (current-error-port) (current-error-port)))",
     '(parameterize ((current-output-port (open-output-string))) (display "hello") (get-output-string (current-output-port)))',
@@ -434,6 +491,16 @@ def list_boundary_probes():
         "(let ((c (circular-list 1 2 3))) (list-set! c 7 9) (take c 3))",
         "(let ((c (circular-list 1 2 3))) (take! c 5))",
         "(let ((calls 0)) (let ((result (call-with-values (lambda () (partition! (lambda (x) (set! calls (+ calls 1)) (odd? calls)) (list 1 2 3))) list))) (list result calls)))",
+        "(let ((xs (list 1 2 3))) (call-with-values (lambda () (partition! (lambda (x) (if (= x 1) (set-cdr! xs '())) (odd? x)) xs)) list))",
+        "(let ((xs (list 1 2 3))) (call-with-values (lambda () (partition! (lambda (x) (if (= x 1) (set-cdr! xs '())) (even? x)) xs)) list))",
+        "(let ((xs (list 1 2 3))) (call-with-values (lambda () (partition (lambda (x) (if (= x 1) (set-cdr! xs '())) (odd? x)) xs)) list))",
+        "(let ((xs (list 1 2 3))) (call-with-values (lambda () (partition (lambda (x) (if (= x 1) (set-cdr! xs (list 8 9))) (even? x)) xs)) list))",
+        "(let ((xs (list 1 2 3 4))) (call-with-values (lambda () (partition (lambda (x) (if (= x 1) (set-cdr! (cdr xs) '())) (odd? x)) xs)) list))",
+        "(let ((xs (list 1 2 3)) (ys (list 4 5 6))) (map! (lambda (x y) (if (= x 1) (set-cdr! ys '())) (+ x y)) xs ys))",
+        "(let ((xs (list 1 2 3)) (ys (list 4 5 6))) (filter-map (lambda (x y) (if (= x 1) (set-cdr! xs '())) (+ x y)) xs ys))",
+        "(let ((xs (list 1 2 3)) (ys (list 4 5 6))) (list-index (lambda (x y) (if (= x 1) (set-cdr! ys '())) (= (+ x y) 9)) xs ys))",
+        "(let ((xs (list 1 2 3)) (ys (list 4 5 6))) (count (lambda (x y) (if (= x 1) (set-cdr! ys '())) (= (+ x y) 9)) xs ys))",
+        "(let ((xs (list 1 2 3)) (ys (list 4 5 6))) (count (lambda (x y) (if (= x 1) (set-cdr! xs '())) (= (+ x y) 9)) xs ys))",
     ])
     return probes
 
@@ -749,6 +816,62 @@ def mit_library_probes():
     ])
     return probes
 
+
+# CRLF and Hangul jamo form single graphemes in the padding helpers.
+PROBES.extend([
+    r'''((string-padder) "\ńx" 2)''',
+    r'''(list ((string-padder) "a\r\nb" 3) ((string-padder) "a\r\nb" 2) ((string-padder) "가x" 2) ((string-padder) "각x" 2))''',
+])
+
+# Spacing marks with combining class zero are still part of a grapheme.
+PROBES.extend([
+    "((string-padder) \"কাx\" 2)",
+])
+
+# Delimiter predicates observe each input character once, even after runs.
+PROBES.extend([
+    "(let ((seen '())) (let ((parts ((string-splitter 'delimiter (lambda (c) (set! seen (cons c seen)) (char=? c #\\,))) \"a,,b,c\"))) (list parts (reverse seen))))",
+])
+
+# The splitter scans before invoking its copier, in reverse segment order.
+PROBES.extend([
+    "(let ((seen '())) (let ((parts ((string-splitter 'delimiter (lambda (c) (set! seen (cons (list 'p c) seen)) (char=? c #\\,)) 'copier (lambda (s a b) (set! seen (cons (list 'c a b) seen)) (substring s a b))) \"a,,b,c\"))) (list parts (reverse seen))))",
+])
+
+# The default trimmer shares storage; an explicit copy stays independent.
+PROBES.extend([
+    "(let* ((s (string-copy \" abc \")) (v ((string-trimmer) s)) (c ((string-trimmer 'copy? #t) s))) (string-set! v 0 #\\X) (list s v c))",
+])
+
+# Clipping a mutable string produces a shared view.
+PROBES.extend([
+    "(let* ((s (string-copy \"abc\")) (v ((string-padder) s 2))) (string-set! v 0 #\\X) (list s v))",
+])
+
+# Full string slices and default string utilities preserve the source object;
+# explicit copies remain distinct.
+PROBES.extend([
+    "(let ((s (string-copy \"abc\"))) (list (eq? (string-slice s) s) (eq? (string-slice s 0 3) s) (eq? (substring s 0 3) s) (eq? ((string-trimmer) s) s) (eq? (car ((string-splitter 'delimiter #\\,) s)) s)))",
+])
+
+# Hash-table equivalence must agree with eqv? for both equal and distinct
+# numeric representations, including signed zero and compound numbers.
+PROBES.extend([
+    "(let ((check (lambda (a b) (let ((h (make-eqv-hash-table))) (hash-table-set! h a #t) (list (eqv? a b) (hash-table-exists? h b)))))) (list (check 1 1.0) (check -0.0 0.0) (check 1/2 (/ 1 2)) (check 1+2i (make-rectangular 1 2))))",
+])
+
+# Structure options exercise the same forms through both Vesper engines and
+# MIT, including defaults in the definition environment rather than the
+# constructor's argument scope.
+PROBES.extend([
+    "(let ((x 100)) (define-structure (ds-scope (keyword-constructor ds-key) (constructor ds-pos (x #!optional y))) (x 2) (y (+ x 3))) (list (ds-scope-y (ds-key 'x 5)) (ds-scope-y (ds-pos 4))))",
+    "(let () (define-structure (ds-names (conc-name f/) (copier clone-ds)) x (y 3 read-only #t)) (let* ((a (make-ds-names 1 3)) (b (clone-ds a))) (set-f/x! b 7) (list (f/x a) (f/x b) (f/y b) (eq? a b))))",
+    "(let () (define-structure (ds-rest (constructor ds-rest-make (x #!optional y #!rest tail))) (x 1) (y 9) tail) (list (ds-rest-y (ds-rest-make 1)) (ds-rest-tail (ds-rest-make 1 2 3 4))))",
+    "(let () (define-structure (ds-descriptor (type-descriptor <ds-descriptor>)) x) (list (record-type? <ds-descriptor>) (ds-descriptor-x (make-ds-descriptor 5))))",
+    "(let () (define-structure (ds-false (constructor false) (keyword-constructor ds-false-make) (predicate nil) (copier nil) (conc-name nil)) unique-slot) (unique-slot (ds-false-make 'unique-slot 8)))",
+    "(eval '(define-structure (ds-conflict (constructor ds-build (x)) (constructor ds-build (y))) x y) (interaction-environment))",
+    "(let () (define-structure (ds-duplicates keyword-constructor) x) (make-ds-duplicates 'x 1 'x 2))",
+])
 
 PROBES.extend(mit_library_probes())
 

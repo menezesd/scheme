@@ -4911,6 +4911,27 @@ TEST(vm_audited_primitives_receive_unboxed_fixnums)
     PASS();
 }
 
+TEST(vm_first_class_list_keeps_fixnums_unboxed)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    unsigned arg = code_add_const(code, MAKE_FIXNUM(17));
+    unsigned list = code_add_const(code, mk_primop(PLIST));
+    const unsigned words[] = {
+        OP_CONST, arg, OP_CONST, list, OP_CALL, 1, OP_HALT,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, code, empty_environment());
+    ASSERT(IS_FIXNUM(car(result)));
+    ASSERT_EQ(FIXNUM_VALUE(car(result)), 17);
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(vm_apply_preserves_operands_if_argument_expansion_overflows)
 {
     code_object *code = code_new();
@@ -5512,6 +5533,33 @@ static unsigned push_test_frame(unsigned var, unsigned val, unsigned env)
     return alloc_cons(frame, env);
 }
 
+TEST(defvar_alias_to_own_cell_preserves_value)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned name = atom_from_string("self-alias-unit");
+    gc_protect(&name);
+    ASSERT(defvar(name, MAKE_FIXNUM(42), env) != TOK_ERROR);
+    unsigned cell = env_find_binding_cell(CELL_ID(name), env);
+    ASSERT(cell != 0);
+    ASSERT(defvar_alias(name, name, cell, env) != TOK_ERROR);
+    ASSERT(deep_equal(lookup(CELL_ID(name), env), MAKE_FIXNUM(42)));
+
+    // Exercise the indexed-frame update path as well as the linear one.
+    for (unsigned i = 0; i < 128; i++) {
+        char label[48];
+        snprintf(label, sizeof(label), "self-alias-filler-%u", i);
+        unsigned filler = atom_from_string(label);
+        ASSERT(defvar(filler, MAKE_FIXNUM(i), env) != TOK_ERROR);
+    }
+    cell = env_find_binding_cell(CELL_ID(name), env);
+    ASSERT(cell != 0);
+    ASSERT(defvar_alias(name, name, cell, env) != TOK_ERROR);
+    ASSERT(deep_equal(lookup(CELL_ID(name), env), MAKE_FIXNUM(42)));
+    PASS();
+}
+
 TEST(vm_lookup_cache_sees_define_in_frame_it_passed)
 {
     GC_GUARD;
@@ -5792,6 +5840,56 @@ static unsigned make_test_bytecode_closure(code_object *code, unsigned env)
     gc_unprotect(1);
     CELL_TYPE(closure) = BT_VMCLOSURE;
     return closure;
+}
+
+TEST(vm_rest_call_keeps_captured_environment_during_gc)
+{
+    GC_GUARD;
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    unsigned name = atom_from_string("rest-gc-captured");
+    gc_protect(&name);
+    defvar(name, store(42), env);
+
+    code_object *callee = code_new();
+    ASSERT(callee != NULL);
+    callee->use_locals = true;
+    callee->has_rest = true;
+    callee->arity = 0;
+    const unsigned body[] = {OP_LOOKUP, (unsigned)CELL_ID(name),
+                             TEST_IC_UNCACHED, TEST_IC_UNCACHED,
+                             OP_RETURN_LOCALS, 0};
+    for (unsigned i = 0; i < sizeof(body) / sizeof(*body); i++)
+        code_emit(callee, body[i]);
+    unsigned closure = make_test_bytecode_closure(callee, env);
+    gc_protect(&closure);
+    code_object *caller = code_new();
+    ASSERT(caller != NULL);
+    unsigned arg = code_add_const(caller, MAKE_FIXNUM(7));
+    unsigned proc = code_add_const(caller, closure);
+    const unsigned call[] = {OP_CONST, arg, OP_CONST, proc,
+                             OP_CALL, 1, OP_HALT};
+    for (unsigned i = 0; i < sizeof(call) / sizeof(*call); i++)
+        code_emit(caller, call[i]);
+
+    const char *previous = getenv("VESPER_GC_STRESS");
+    char *saved = previous ? strdup(previous) : NULL;
+    ASSERT(!previous || saved);
+    ASSERT_EQ(setenv("VESPER_GC_STRESS", "1", 1), 0);
+    init_gc_stress();
+    vm_state vm;
+    vm_init(&vm);
+    unsigned result = vm_run(&vm, caller, env);
+    vm_free(&vm);
+    int restored = saved ? setenv("VESPER_GC_STRESS", saved, 1)
+                         : unsetenv("VESPER_GC_STRESS");
+    free(saved);
+    init_gc_stress();
+    ASSERT_EQ(restored, 0);
+    ASSERT(deep_equal(result, MAKE_FIXNUM(42)));
+    code_free(caller);
+    code_free(callee);
+    PASS();
 }
 
 TEST(vm_frame_overflow_does_not_enter_the_callee)
@@ -8627,6 +8725,7 @@ int main(void)
     RUN_TEST(vm_apply_preserves_operands_if_argument_expansion_overflows);
     RUN_TEST(vm_regular_primitive_calls_preserve_the_stack_prefix);
     RUN_TEST(vm_audited_primitives_receive_unboxed_fixnums);
+    RUN_TEST(vm_first_class_list_keeps_fixnums_unboxed);
     RUN_TEST(vm_callcc_captures_the_stack_without_its_procedure_operand);
     RUN_TEST(vm_stack_underflow_does_not_mutate_environment);
     RUN_TEST(vm_set_and_set_void_preserve_stack_effects);
@@ -8645,6 +8744,7 @@ int main(void)
     RUN_TEST(vm_lookup_rejects_malformed_frame_variables);
     RUN_TEST(vm_lookup_ignores_stale_cached_depth);
     RUN_TEST(vm_lookup_ignores_stale_cached_offset);
+    RUN_TEST(defvar_alias_to_own_cell_preserves_value);
     RUN_TEST(vm_lookup_cache_sees_define_in_frame_it_passed);
     RUN_TEST(vm_lookup_cache_searches_activations_with_conditional_defines);
     RUN_TEST(vm_lookup_cache_global_seen_from_every_activation);
@@ -8654,6 +8754,7 @@ int main(void)
     RUN_TEST(vm_lookup_cache_follows_binding_references);
     RUN_TEST(vm_lookup_cache_entry_belongs_to_one_instruction);
     RUN_TEST(vm_call_closure_rejects_invalid_bytecode);
+    RUN_TEST(vm_rest_call_keeps_captured_environment_during_gc);
     RUN_TEST(vm_frame_overflow_does_not_enter_the_callee);
     RUN_TEST(vm_call_closure_loads_arguments_beyond_the_initial_stack);
     RUN_TEST(vm_call_closure_rejects_invalid_parameter_metadata);

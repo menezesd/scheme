@@ -33,7 +33,8 @@ make ubsan    # Build with UBSan only
 make test     # Run the Scheme test suite (test.scm) on the bytecode VM
 make test-interpreter # Run the same suite on the CPS interpreter
 make test-c   # Run the C unit tests
-make test-prop # Run the property tests (property_tests.scm)
+make test-prop # Run property_tests.scm in both execution engines
+make test-unicode-grapheme # Check Unicode 15.1 grapheme boundaries in both engines
 make test-numeric-oracle # Check exact arithmetic, float rounding, and complex radices in both engines
 make test-port-readiness # Check nonblocking UTF-8 reads on a blocking pipe in both engines
 make test-r5rs # Run the R5RS conformance tests in both engines
@@ -231,7 +232,11 @@ String length, indexing, slicing, and mapping operate on Unicode scalar values
 encoded as UTF-8. Normalization (`string-normalize-nfc`, `string-normalize-nfd`,
 `string-normalize-nfkc`, `string-normalize-nfkd`) and case folding are
 table-driven from Unicode 15.1. Ordering predicates such as `string<?` compare
-encoded/codepoint order; they are not locale-sensitive collation.
+encoded/codepoint order; they are not locale-sensitive collation. `string-slice`
+shares storage with its source, while `substring` makes a copy. When padding
+clips a string, the result is also a slice. The `string-padder` width is measured
+in Unicode 15.1 extended grapheme clusters, which may contain multiple scalar
+values.
 
 ### Higher-Order Functions
 
@@ -312,6 +317,35 @@ procedural interface is available: `record?`, `record-type-descriptor`,
 (conditions), promises, character sets and bytevector ports - are records
 too, printed like MIT's: `#[condition 7 simple-error]`,
 `#[promise 8 (evaluated) 5]`, `#[char-set 9]`, `#[binary-input-port 10]`.
+
+### MIT-style structures and libraries
+
+`define-structure` builds on the record implementation. It supports positional
+constructors, `#!optional` and `#!rest` constructor parameters, keyword
+constructors, read-only fields, and the `predicate`, `copier`, `conc-name`, and
+`type-descriptor` options. For example:
+
+```scheme
+(define-structure (point (keyword-constructor make-point))
+  (x 0) (y 0 read-only #t))
+(point-x (make-point 'y 2 'x 1)) ; => 1
+```
+
+Slot defaults are evaluated when needed in the structure definition's lexical
+environment. Unsupported structure options, including alternative list or
+vector representations and custom printers, raise an error.
+
+`define-library` definitions currently share the global environment; they do
+not provide separate namespaces. Imports of user-defined libraries support
+`only`, `except`, `prefix`, and `rename`, including macro aliases. Renamed
+value imports and exports follow the original binding when it changes. The
+`environment` procedure supports import modifiers for ordinary bindings from
+built-in R7RS libraries. Direct `import` also supports prefixed and renamed
+built-in procedures, derived macros, and several operator-position core forms.
+Renaming syntax markers such as `syntax-rules`, `...`, and `_` remains unsupported;
+an import that would rename one of them fails. Aliased derived
+macros and supported core forms preserve binding identity in `syntax-rules`
+literals.
 
 ### Partial Application (SRFI-26)
 

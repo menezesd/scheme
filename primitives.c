@@ -1919,6 +1919,10 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
         return make_char_list_from_string_range(argc, argv, "string->list");
     case PSTRRANGETOVEC:
         return make_char_vector_from_string_range(argv);
+    case PSTRSEARCHRANGE:
+        return prim_string_search_range(argv);
+    case PSTRAFFIX:
+        return prim_string_affix(argv);
     case PVECRANGETOSTR:
         return make_string_from_vector_range(argv);
     case PLIST2STR:
@@ -3147,6 +3151,27 @@ static unsigned apply_environment_primitive(unsigned prim_id, unsigned argc,
         return scheme_environment(argv[0], "scheme-report-environment");
     case PNULLENV:
         return null_environment(argv[0], "null-environment");
+    case PIMPORTBINDINGREF: {
+        if (!IS_SYMBOL(argv[0])) {
+            show_error("import: invalid binding name");
+            return TOK_ERROR;
+        }
+        unsigned target = env_find_binding_cell(CELL_ID(argv[0]), ctx.global_environment);
+        if (!target) {
+            show_error("import: unbound source binding");
+            return TOK_ERROR;
+        }
+        // References may themselves be exported under another name. Point at
+        // the original value cell, so lookup needs only one indirection.
+        for (unsigned depth = 0; IS_BINDING_REF(car(target)); depth++) {
+            if (depth >= 128 || !IS_PAIR(CELL_CAR(car(target)))) {
+                show_error("import: invalid binding reference");
+                return TOK_ERROR;
+            }
+            target = CELL_CAR(car(target));
+        }
+        return make_binding_ref_cell(argv[0], target);
+    }
     case PR7RSENV:
         if (!ctx.r7rs_environment) {
             show_error("%%r7rs-environment: standard environment unavailable");
@@ -3155,6 +3180,12 @@ static unsigned apply_environment_primitive(unsigned prim_id, unsigned argc,
         if (argc == 0)
             return clone_environment(ctx.r7rs_environment);
         return environment_with_imports(ctx.r7rs_environment, argv[0]);
+    case PR7RSEXPORTS:
+        if (!ctx.r7rs_environment) {
+            show_error("%%r7rs-library-binding-names: standard environment unavailable");
+            return TOK_ERROR;
+        }
+        return r7rs_library_binding_names(ctx.r7rs_environment, argv[0]);
     default:
         show_error("environment primitive: unsupported id %u", prim_id);
         return TOK_ERROR;
@@ -3183,6 +3214,8 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
         return report_error_primitive(argc, argv);
     case PGENSYM:
         return make_public_gensym();
+    case PSYNTAXTRANSFORMERP:
+        return scheme_bool(IS_SYNTAX(argv[0]) || IS_MACRO(argv[0]));
     case PGCSTATS:
         return make_gc_stats_list();
     case PVALUES:
@@ -3500,6 +3533,8 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTRCOPYRANGE:
     case PSTR2LIST:
     case PSTRRANGETOVEC:
+    case PSTRSEARCHRANGE:
+    case PSTRAFFIX:
     case PVECRANGETOSTR:
     case PLIST2STR:
     case PSTRFILL:
@@ -3548,6 +3583,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PCHARUPPER:
     case PCHARLOWER:
     case PCHARCOMBINING:
+    case PCHARGRAPHEME:
     case PUNICODEASSIGNED:
     case PUNICODEPUNCTUATION:
     case PUNICODESYMBOL:
@@ -3620,6 +3656,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PEMERGENCYEXIT:
     case PERROR:
     case PGENSYM:
+    case PSYNTAXTRANSFORMERP:
     case PGCSTATS:
     case PVALUES:
     case PCOMMANDLINE:
@@ -3716,6 +3753,8 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSCHEMEENV:
     case PNULLENV:
     case PR7RSENV:
+    case PR7RSEXPORTS:
+    case PIMPORTBINDINGREF:
         return apply_environment_primitive(prim_id, argc, argv);
 
     // Special cases handled elsewhere

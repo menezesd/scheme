@@ -162,9 +162,9 @@ static void advance_position_for_char(int c, int *line, int *col)
 #define INITIAL_DATUM_LABELS 64
 
 typedef struct {
-    int label;
     unsigned value;
     bool defined;
+    bool referenced;
 } datum_label_entry;
 
 static datum_label_entry *datum_labels = NULL;
@@ -175,7 +175,7 @@ static int reader_obj_depth = 0;
 // Label number -> datum_labels index for labels below this bound, so a
 // datum with many labels (write-shared output) does not read in quadratic
 // time. A slot is live only if its generation matches the current read's.
-// Larger label numbers are rare and use a linear scan.
+// Larger label numbers use a separate sparse index.
 #define DATUM_LABEL_DIRECT_MAX (1 << 18)
 typedef struct {
     unsigned gen;
@@ -184,6 +184,54 @@ typedef struct {
 static datum_label_slot *datum_label_slots = NULL;
 static size_t datum_label_slots_cap = 0;
 static unsigned datum_label_gen = 1;
+
+typedef struct {
+    unsigned gen;
+    int label;
+    int idx;
+} sparse_label_slot;
+static sparse_label_slot *sparse_label_slots = NULL;
+static size_t sparse_label_cap = 0;
+static size_t sparse_label_count = 0;
+
+static size_t sparse_label_hash(int label)
+{
+    uint32_t h = (uint32_t)label;
+    h ^= h >> 16;
+    h *= UINT32_C(0x7feb352d);
+    h ^= h >> 15;
+    h *= UINT32_C(0x846ca68b);
+    h ^= h >> 16;
+    return (size_t)h;
+}
+
+static bool grow_sparse_label_index(void)
+{
+    size_t new_cap = 64;
+    if (sparse_label_cap &&
+        !checked_grow_capacity_size(sparse_label_cap, sizeof(*sparse_label_slots),
+                                    &new_cap))
+        return false;
+    if (new_cap > UINT_MAX)
+        return false;
+    sparse_label_slot *slots = checked_calloc_array((unsigned)new_cap,
+                                                     sizeof(*slots));
+    if (!slots)
+        return false;
+    for (size_t i = 0; i < sparse_label_cap; i++) {
+        sparse_label_slot old = sparse_label_slots[i];
+        if (old.gen != datum_label_gen)
+            continue;
+        size_t at = sparse_label_hash(old.label) & (new_cap - 1);
+        while (slots[at].gen == datum_label_gen)
+            at = (at + 1) & (new_cap - 1);
+        slots[at] = old;
+    }
+    free(sparse_label_slots);
+    sparse_label_slots = slots;
+    sparse_label_cap = new_cap;
+    return true;
+}
 
 // The value most recently produced by a #n= or #n# token in this read. A
 // datum read right after it that is the same cell is a label's value (a
@@ -195,11 +243,15 @@ static void reset_datum_labels(void)
 {
     // Keep the allocated buffers for reuse, just reset count
     datum_label_count = 0;
+    sparse_label_count = 0;
     last_label_value = 0;
     if (++datum_label_gen == 0) {
         if (datum_label_slots)
             memset(datum_label_slots, 0,
                    datum_label_slots_cap * sizeof(*datum_label_slots));
+        if (sparse_label_slots)
+            memset(sparse_label_slots, 0,
+                   sparse_label_cap * sizeof(*sparse_label_slots));
         datum_label_gen = 1;
     }
 }
@@ -212,17 +264,33 @@ static int find_datum_label(int label)
         const datum_label_slot *slot = &datum_label_slots[label];
         return slot->gen == datum_label_gen ? slot->idx : -1;
     }
-    for (int i = 0; i < datum_label_count; i++) {
-        if (datum_labels[i].label == label)
-            return i;
+    if (!sparse_label_cap)
+        return -1;
+    size_t at = sparse_label_hash(label) & (sparse_label_cap - 1);
+    while (sparse_label_slots[at].gen == datum_label_gen) {
+        if (sparse_label_slots[at].label == label)
+            return sparse_label_slots[at].idx;
+        at = (at + 1) & (sparse_label_cap - 1);
     }
     return -1;
 }
 
 static bool index_datum_label(int label, int idx)
 {
-    if (label >= DATUM_LABEL_DIRECT_MAX)
+    if (label >= DATUM_LABEL_DIRECT_MAX) {
+        if ((!sparse_label_cap ||
+             sparse_label_count >= sparse_label_cap - sparse_label_cap / 4) &&
+            !grow_sparse_label_index()) {
+            show_error("out of memory for datum labels");
+            return false;
+        }
+        size_t at = sparse_label_hash(label) & (sparse_label_cap - 1);
+        while (sparse_label_slots[at].gen == datum_label_gen)
+            at = (at + 1) & (sparse_label_cap - 1);
+        sparse_label_slots[at] = (sparse_label_slot){datum_label_gen, label, idx};
+        sparse_label_count++;
         return true;
+    }
     if ((size_t)label >= datum_label_slots_cap) {
         size_t new_cap = datum_label_slots_cap ? datum_label_slots_cap : 64;
         while (new_cap <= (size_t)label)
@@ -266,9 +334,9 @@ static int add_datum_label(int label)
     if (!index_datum_label(label, idx))
         return -1;
     datum_label_count++;
-    datum_labels[idx].label = label;
     datum_labels[idx].value = 0;
     datum_labels[idx].defined = false;
+    datum_labels[idx].referenced = false;
     return idx;
 }
 
@@ -702,7 +770,7 @@ static void sb_append_token_char(string_buffer *sb, int c)
     }
 }
 
-static bool read_reader_directive(void)
+static bool read_reader_directive(unsigned *datum)
 {
     string_buffer sb;
     sb_init(&sb);
@@ -723,6 +791,14 @@ static bool read_reader_directive(void)
     }
     reader_ungetc(c);
 
+    // MIT Scheme uses these markers in lambda lists. Unlike case
+    // directives, they are datums and must reach the macro expander.
+    if (strcmp(sb.data, "optional") == 0 || strcmp(sb.data, "rest") == 0) {
+        *datum = atom_from_string(strcmp(sb.data, "rest") == 0
+                                      ? "#!rest" : "#!optional");
+        sb_free(&sb);
+        return *datum != TOK_ERROR;
+    }
     if (strcmp(sb.data, "fold-case") == 0) {
         reader_fold_case = true;
         sb_free(&sb);
@@ -1930,8 +2006,11 @@ unsigned read_token(void)
                     return TOK_ERROR;
                 continue;
             } else if (c == '!') {
-                if (!read_reader_directive())
+                unsigned datum = TOK_EOF;
+                if (!read_reader_directive(&datum))
                     return TOK_ERROR;
+                if (datum != TOK_EOF)
+                    return datum;
                 continue;
             } else if (c == '\\') {
                 return read_character_literal();
@@ -2013,7 +2092,8 @@ unsigned read_token(void)
                     // and patch forward references to our placeholder.
                     if (cell_is_datum_label_value(datum)) {
                         datum_labels[idx].value = datum;
-                        if (!patch_datum_references(datum, placeholder, datum))
+                        if (datum_labels[idx].referenced &&
+                            !patch_datum_references(datum, placeholder, datum))
                             return TOK_ERROR;
                         return datum_label_result(datum);
                     }
@@ -2026,6 +2106,7 @@ unsigned read_token(void)
                         show_error("undefined datum label #%d#", label);
                         return TOK_ERROR;
                     }
+                    datum_labels[idx].referenced = true;
                     return datum_label_result(datum_labels[idx].value);
                 } else {
                     show_error("expected = or # after #%d", label);

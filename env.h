@@ -161,6 +161,7 @@ unsigned clone_environment(unsigned env);
 // Build an isolated environment containing only the exports selected by the
 // R7RS import-set list. The source environment is not mutated.
 unsigned environment_with_imports(unsigned source, unsigned specs);
+unsigned r7rs_library_binding_names(unsigned source, unsigned spec);
 // Copy only the syntactic keyword bindings of source (R5RS null-environment).
 unsigned syntax_environment(unsigned source);
 

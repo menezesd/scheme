@@ -73,6 +73,9 @@ int64_t macros_toplevel_defines_marker_id(void);
 // True if id denotes the same binding in both environments, for matching a
 // syntax-rules literal; a top-level placeholder counts as the global.
 bool macros_same_binding(int64_t id, unsigned env_a, unsigned env_b);
+bool macros_same_bound_identifiers(int64_t id_a, unsigned env_a,
+                                   int64_t id_b, unsigned env_b);
+bool macros_identifier_is_core(unsigned atom, unsigned env, int core_form);
 
 // True if id has no binding in env (a top-level placeholder counting as the
 // global it stands for): for a core keyword, that it is the core form there.
@@ -98,6 +101,9 @@ unsigned macros_freeze_core_keywords(unsigned transformer_form,
 // evaluated at syntax time in the top level of closure_env's chain, and the
 // result is a BT_SYNTAX object that apply_syntax applies like any macro.
 bool macros_procedural_transformer_form(unsigned transformer_form);
+bool macros_import_syntax_form(unsigned transformer_form);
+unsigned macros_make_import_syntax_binding(unsigned transformer_form,
+                                           unsigned env);
 // TOK_ERROR, with the error shown, when proc does not evaluate to a
 // procedure or its evaluation fails.
 unsigned macros_make_procedural_transformer(unsigned transformer_form,

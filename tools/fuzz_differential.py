@@ -24,8 +24,9 @@ strings, chars, symbols, closures, let/let*/letrec/named let/do, internal and
 top-level define, set!, call/cc escapes and re-entry (also into a
 dynamic-wind), dynamic-wind, values, guard/raise/raise-continuable, error
 objects and the engines' own error messages, parameterize, promises, string
-ports, hash tables, records, top-level and local syntax-rules macros
-(including hygiene probes), quasiquote (nested, vectors, splicing, dotted),
+ports, hash tables, finite character-set algebra, records, top-level and
+local syntax-rules macros (including hygiene probes), quasiquote (nested,
+vectors, splicing, dotted),
 tail calls in every tail context over 10^5 iterations, and deep non-tail
 recursion.
 
@@ -269,6 +270,7 @@ class Gen:
             (1, lambda: ["vector-length", self.g_vec(env, d)]),
             (1, lambda: ["string-length", self.g_str(env, d)]),
             (1, lambda: ["char->integer", self.g_char(env, d)]),
+            (1, self.character_set_size),
             (1, lambda: [self.r.choice(["numerator", "denominator"]),
                          self.g_rat(env, d)]),
             (2, lambda: [self.r.choice(["floor", "ceiling", "round", "truncate"]),
@@ -331,6 +333,18 @@ class Gen:
         if isinstance(node, list) and node and node[0] == "string->number":
             node[2] = node[1][2]
         return node
+
+    def character_set_size(self):
+        def finite_set():
+            ranges = []
+            for _ in range(self.r.randint(0, 4)):
+                a, b = sorted((self.r.randrange(129), self.r.randrange(129)))
+                ranges.append(["cons", str(a), str(b)])
+            return ["char-set", *ranges]
+
+        operation = self.r.choice(["char-set-union", "char-set-intersection",
+                                   "char-set-difference", "char-set-xor"])
+        return ["char-set-size", [operation, finite_set(), finite_set()]]
 
     def feature_int_options(self, env, d, b):
         I = lambda: self.g_int(env, d)

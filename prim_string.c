@@ -129,10 +129,11 @@ static bool utf8_decode_next_codepoint_string(const char *s, size_t byte_len,
     return true;
 }
 
-// The [start, end) character range of (NAME string [start [end]]) as a fresh
-// byte copy, with *start_out and *end_out set to the character indices.
+// Validate (NAME string [start [end]]) and copy its character range. When
+// whole_out is supplied, report a full range without allocating a copy.
 static char *string_range_copy(unsigned argc, unsigned *argv, const char *name,
-                               size_t *start_out, size_t *end_out)
+                               size_t *start_out, size_t *end_out,
+                               bool *whole_out)
 {
     char *s = require_string_ptr(argv[0], name);
     if (!s)
@@ -151,6 +152,12 @@ static char *string_range_copy(unsigned argc, unsigned *argv, const char *name,
         return NULL;
     if (end < start || end > (int64_t)char_len) {
         show_error("%s: invalid indices", name);
+        return NULL;
+    }
+    // A full slice is the original string, including when it is itself a
+    // view. substring always requests a copy and passes no whole_out.
+    if (whole_out && start == 0 && (size_t)end == char_len) {
+        *whole_out = true;
         return NULL;
     }
     size_t start_byte;
@@ -175,7 +182,7 @@ static char *string_range_copy(unsigned argc, unsigned *argv, const char *name,
 unsigned prim_substring(unsigned argc, unsigned *argv)
 {
     size_t start, end;
-    char *result = string_range_copy(argc, argv, "substring", &start, &end);
+    char *result = string_range_copy(argc, argv, "substring", &start, &end, NULL);
     if (!result)
         return TOK_ERROR;
     return make_string_immutable_owned(result);
@@ -185,7 +192,11 @@ unsigned prim_string_slice(unsigned argc, unsigned *argv)
 {
     GC_GUARD;
     size_t start, end;
-    char *copy = string_range_copy(argc, argv, "string-slice", &start, &end);
+    bool whole = false;
+    char *copy = string_range_copy(argc, argv, "string-slice", &start, &end,
+                                   &whole);
+    if (whole)
+        return argv[0];
     if (!copy)
         return TOK_ERROR;
     string_view_data *view = checked_malloc_size(sizeof(*view));
@@ -220,6 +231,184 @@ unsigned prim_string_slice(unsigned argc, unsigned *argv)
     CELL_PTR(result) = view;
     gc_note_external(result);
     return result;
+}
+
+typedef struct {
+    const char *pattern;
+    size_t length;
+    const char *scan;
+    const char *limit;
+    const char *candidate_end;
+    size_t *prefix;
+    size_t matched;
+} string_search_cursor;
+
+// KMP bounds the work for long repetitive patterns.  The short-pattern path
+// keeps the fast memchr scan, which is useful for ordinary small searches.
+static const char *string_search_next(string_search_cursor *cursor)
+{
+    if (!cursor->prefix) {
+        while (cursor->scan < cursor->candidate_end) {
+            const char *found = memchr(cursor->scan,
+                                       (unsigned char)cursor->pattern[0],
+                                       (size_t)(cursor->candidate_end -
+                                                cursor->scan));
+            if (!found)
+                return NULL;
+            cursor->scan = found + 1;
+            if (memcmp(found, cursor->pattern, cursor->length) == 0)
+                return found;
+        }
+        return NULL;
+    }
+    while (cursor->scan < cursor->limit) {
+        unsigned char ch = (unsigned char)*cursor->scan++;
+        while (cursor->matched &&
+               (unsigned char)cursor->pattern[cursor->matched] != ch)
+            cursor->matched = cursor->prefix[cursor->matched - 1];
+        if ((unsigned char)cursor->pattern[cursor->matched] == ch)
+            cursor->matched++;
+        if (cursor->matched == cursor->length) {
+            const char *found = cursor->scan - cursor->length;
+            cursor->matched = cursor->prefix[cursor->matched - 1];
+            return found;
+        }
+    }
+    return NULL;
+}
+
+// UTF-8 is self-synchronizing: a valid string cannot begin inside a character,
+// so bytewise affix comparisons agree with characterwise comparisons.
+unsigned prim_string_affix(unsigned *argv)
+{
+    const char *affix = require_string_ptr(argv[0], "%string-affix?");
+    const char *text = require_string_ptr(argv[1], "%string-affix?");
+    if (!affix || !text)
+        return TOK_ERROR;
+    size_t affix_len = scheme_utf8_byte_length(affix);
+    bool match;
+    if (IS_FALSE(argv[2])) {
+        match = strncmp(affix, text, affix_len) == 0;
+    } else {
+        size_t text_len = scheme_utf8_byte_length(text);
+        match = affix_len <= text_len &&
+                memcmp(affix, text + text_len - affix_len, affix_len) == 0;
+    }
+    return match ? ctx.atom_true : ctx.atom_false;
+}
+
+// Search a validated character range without allocating a substring at each
+// candidate. Valid UTF-8 patterns cannot start inside a continuation byte,
+// so a byte match also starts at a character boundary.
+unsigned prim_string_search_range(unsigned *argv)
+{
+    GC_GUARD;
+    unsigned pattern_cell = argv[0], text_cell = argv[1];
+    gc_protect(&pattern_cell);
+    gc_protect(&text_cell);
+    const char *pattern = require_string_ptr(pattern_cell, "%string-search-range");
+    const char *text = require_string_ptr(text_cell, "%string-search-range");
+    if (!pattern || !text)
+        return TOK_ERROR;
+    int64_t start, end;
+    bool all = IS_SYMBOL(argv[4]) && CELL_ID(argv[4]) == intern("all");
+    bool stop_at_first = IS_FALSE(argv[4]);
+    if (!expect_nonneg_int64(argv[2], &start, "%string-search-range") ||
+        !expect_nonneg_int64(argv[3], &end, "%string-search-range") ||
+        (!IS_BOOLEAN(argv[4]) && !all)) {
+        show_error("%%string-search-range: invalid arguments");
+        return TOK_ERROR;
+    }
+    size_t chars, pattern_chars, first, last;
+    const char *error = NULL;
+    if (!scheme_utf8_count_chars(pattern, &pattern_chars, &error) ||
+        !scheme_utf8_count_chars(text, &chars, &error)) {
+        show_error("%%string-search-range: %s", error);
+        return TOK_ERROR;
+    }
+    if (!pattern_chars || start > end || (uint64_t)end > chars) {
+        show_error("%%string-search-range: invalid range or empty pattern");
+        return TOK_ERROR;
+    }
+    if (!scheme_utf8_byte_offset_for_index(text, (size_t)start, true, &first,
+                                           &error) ||
+        !scheme_utf8_byte_offset_for_index(text, (size_t)end, true, &last,
+                                           &error)) {
+        show_error("%%string-search-range: %s", error);
+        return TOK_ERROR;
+    }
+    size_t pattern_bytes = strlen(pattern);
+    const char *scan = text + first;
+    const char *limit = text + last;
+    const char *match = NULL;
+    const char *count_from = scan;
+    size_t match_index = (size_t)start;
+    unsigned results = 0, index_cell = 0;
+    gc_protect(&results);
+    gc_protect(&index_cell);
+    if (pattern_bytes > (size_t)(limit - scan))
+        return all ? 0 : ctx.atom_false;
+    size_t prefix_stack[256];
+    size_t *prefix = NULL, *prefix_heap = NULL;
+    if (pattern_bytes >= 64) {
+        prefix = pattern_bytes <= 256 ? prefix_stack :
+                 (prefix_heap = checked_malloc_flex(0, pattern_bytes,
+                                                    sizeof(size_t)));
+        if (prefix) {
+            prefix[0] = 0;
+            for (size_t i = 1, matched = 0; i < pattern_bytes; i++) {
+                while (matched && pattern[matched] != pattern[i])
+                    matched = prefix[matched - 1];
+                if (pattern[matched] == pattern[i])
+                    matched++;
+                prefix[i] = matched;
+            }
+        }
+    }
+    string_search_cursor cursor = {pattern, pattern_bytes, scan, limit,
+                                   limit - pattern_bytes + 1, prefix, 0};
+    const char *found;
+    while ((found = string_search_next(&cursor)) != NULL) {
+        match = found;
+        if (all) {
+            size_t distance;
+            if (!scheme_utf8_count_range(count_from, (size_t)(found - count_from),
+                                         &distance, NULL, &error)) {
+                show_error("%%string-search-range: %s", error);
+                free(prefix_heap);
+                return TOK_ERROR;
+            }
+            match_index += distance;
+            count_from = found;
+            // String bytes are externally allocated and remain stable
+            // while their cells are rooted; only the result list moves.
+            index_cell = store((int64_t)match_index);
+            results = alloc_cons(index_cell, results);
+        }
+        if (stop_at_first)
+            break;
+    }
+    free(prefix_heap);
+    if (all) {
+        unsigned reversed = 0;
+        while (IS_PAIR(results)) {
+            unsigned next = cdr(results);
+            cell_set_cdr(results, reversed);
+            reversed = results;
+            results = next;
+        }
+        return reversed;
+    }
+    if (!match)
+        return ctx.atom_false;
+    size_t index;
+    if (!scheme_utf8_count_range(text + first, (size_t)(match - (text + first)),
+                                 &index, NULL,
+                                 &error)) {
+        show_error("%%string-search-range: %s", error);
+        return TOK_ERROR;
+    }
+    return store((int64_t)((size_t)start + index));
 }
 
 typedef struct {
