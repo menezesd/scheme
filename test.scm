@@ -8823,6 +8823,24 @@
       (let ((s (string->uninterned-symbol "ab")))
         (list (eq? s 'ab) (symbol->string s) (symbol? (generate-uninterned-symbol)))))
 
+
+;;; MIT convenience bindings
+(test "cells, weak pairs and misc MIT bindings"
+      '(5 #t 1 #f "ab" "a" #t 9 (2) #u8(7 7))
+      (let ((c (make-cell 5)) (b (make-bytevector 2 0)))
+        (bytevector-fill! b 7)
+        (list (cell-contents c) (cell? c) (weak-car (weak-cons 1 2)) (cell? 1)
+              (string-concatenate '("a" "b")) (char->string #\a)
+              (exact-positive-integer? 5) (bitwise-merge 12 10 5)
+              (bytevector->list (bytevector 1 2) 1) b)))
+(test "hash-table-intern! and hash-table-prune!" '(10 10 ((2 . 20)))
+      (let ((h (make-equal-hash-table)))
+        (let* ((a (hash-table-intern! h 1 (lambda () 10)))
+               (b (hash-table-intern! h 1 (lambda () 99))))
+          (hash-table-set! h 2 20)
+          (hash-table-prune! (lambda (k v) (= k 1)) h)
+          (list a b (hash-table->alist h)))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================
