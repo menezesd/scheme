@@ -318,6 +318,28 @@ procedural interface is available: `record?`, `record-type-descriptor`,
 too, printed like MIT's: `#[condition 7 simple-error]`,
 `#[promise 8 (evaluated) 5]`, `#[char-set 9]`, `#[binary-input-port 10]`.
 
+### MIT lambda lists and restarts
+
+`lambda`, `named-lambda` and procedure `define` accept MIT's `#!optional` and
+`#!rest` markers. An optional parameter that was not supplied is bound to the
+default object, which `default-object?` recognizes:
+
+```scheme
+(define (greet name #!optional greeting)
+  (string-append (if (default-object? greeting) "Hello" greeting) ", " name))
+(greet "Ada")        ; => "Hello, Ada"
+(greet "Ada" "Hi")   ; => "Hi, Ada"
+```
+
+The reader rewrites these forms into ordinary rest-argument lambdas, so both
+engines share the implementation; passing too many arguments is an error.
+Procedure backtraces show the rewritten parameter list.
+
+MIT's restart protocol is available: `with-simple-restart`, `with-restart`,
+`find-restart`, `invoke-restart`, `bound-restarts`, `use-value`, `continue`,
+`retry` and `store-value`, plus `access-condition` for `message` and
+`irritants`.
+
 ### MIT-style structures and libraries
 
 `define-structure` builds on the record implementation. It supports positional
