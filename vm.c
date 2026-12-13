@@ -1661,16 +1661,13 @@ void backtrace_lambda_label(char *buf, size_t size, const char *name,
 void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc,
                         unsigned required, bool rest)
 {
-    const char *name = procedure_name(proc);
-    char anonymous[64];
-    if (!name) {
-        snprintf(anonymous, sizeof(anonymous), "#[compound-procedure %u]",
-                 object_hash_number(proc));
-        name = anonymous;
-    }
-    snprintf(buf, size, "%s: expected %s%u argument%s, got %u", name,
-             rest ? "at least " : "", required, required == 1 ? "" : "s",
-             argc);
+    char repr[160];
+    format_object_repr(repr, sizeof(repr), proc);
+    snprintf(buf, size,
+             "The procedure %s has been called with %u argument%s; it "
+             "requires %s%u argument%s.",
+             repr, argc, argc == 1 ? "" : "s", rest ? "at least " : "exactly ",
+             required, required == 1 ? "" : "s");
 }
 
 // A call with the wrong number of arguments. Out of line and cold, so the

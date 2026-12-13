@@ -8117,7 +8117,7 @@
          (with-exception-handler
           (lambda (e) (k (error-object-message e)))
           (lambda () (letrec ((x y) (y 1)) x))))))
-(test "unbound is still undefined variable" "undefined variable: ua-nowhere"
+(test "unbound is still an unbound variable" "Unbound variable: ua-nowhere"
       (ua-msg (lambda () ua-nowhere)))
 
 ;; Re-entering a letrec init with a continuation: the bindings assigned when

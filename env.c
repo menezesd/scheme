@@ -847,7 +847,7 @@ void show_variable_read_error(int64_t var, unsigned env)
     if (lookup_internal(var, env) == CELL_UNASSIGNED)
         show_unassigned_variable(var, env);
     else
-        show_variable_error("undefined variable", var);
+        show_variable_error("Unbound variable", var);
 }
 
 unsigned lookup(int64_t var, unsigned env)
@@ -856,7 +856,7 @@ unsigned lookup(int64_t var, unsigned env)
     if (__builtin_expect(result == TOK_ERROR || result == CELL_UNASSIGNED,
                          0)) {
         if (result == TOK_ERROR)
-            show_variable_error("undefined variable", var);
+            show_variable_error("Unbound variable", var);
         else
             show_unassigned_variable(var, env);
         return TOK_ERROR;

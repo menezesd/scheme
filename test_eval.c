@@ -662,7 +662,8 @@ TEST(eval_arity_error_uses_relocated_closure)
     unsigned original_fn = fn;
     char expected[128];
     snprintf(expected, sizeof(expected),
-             "#[compound-procedure %u]: expected 2 arguments, got 1",
+             "The procedure #[compound-procedure %u] has been called with 1 "
+             "argument; it requires exactly 2 arguments.",
              object_hash_number(fn));
 
     const char *previous_stress = getenv("VESPER_GC_STRESS_MAJOR");
@@ -702,9 +703,10 @@ TEST(eval_wrong_arity_reports_the_full_formal_count)
     unsigned fn = make_typed_cell(BT_FUNCTION, params, body_env);
     gc_protect(&fn);
 
-    char expected[128];
+    char expected[256];
     snprintf(expected, sizeof(expected),
-             "#[compound-procedure %u]: expected 100001 arguments, got 0",
+             "The procedure #[compound-procedure %u] has been called with 0 "
+             "arguments; it requires exactly 100001 arguments.",
              object_hash_number(fn));
     apply_function(fn, 0, env, 0);
     ASSERT_STR_EQ(ctx.last_error, expected);

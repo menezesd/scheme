@@ -27,6 +27,17 @@ bool write_simple_obj_port_checked(unsigned s, FILE *port);
 void display_obj_port(unsigned s, FILE *port);
 bool display_obj_port_checked(unsigned s, FILE *port);
 
+// The written form of an object, truncated to fit buf, for error messages.
+void format_object_repr(char *buf, size_t size, unsigned obj);
+
+// MIT's wording for a bad argument, e.g.
+//   The object (), passed as the first argument to car, is not the correct type.
+// argpos is 1-based; 0 means "an argument".
+void format_wrong_type_message(char *buf, size_t size, unsigned obj,
+                               unsigned argpos, const char *who);
+void format_bad_range_message(char *buf, size_t size, unsigned obj,
+                              unsigned argpos, const char *who);
+
 // Get type name for error messages
 const char *type_name(unsigned cell);
 

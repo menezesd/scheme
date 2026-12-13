@@ -122,6 +122,60 @@ void format_double_repr(char *buf, size_t size, double d)
     snprintf(buf, size, "%s", out);
 }
 
+void format_object_repr(char *buf, size_t size, unsigned obj)
+{
+    char *mem_buf = NULL;
+    size_t mem_len = 0;
+    FILE *mem = open_memstream(&mem_buf, &mem_len);
+    if (!mem) {
+        snprintf(buf, size, "?");
+        return;
+    }
+    bool ok = write_simple_obj_port_checked(obj, mem);
+    fclose(mem);
+    if (!ok || !mem_buf)
+        snprintf(buf, size, "%s", "#[object]");
+    else
+        snprintf(buf, size, "%s", mem_buf);
+    free(mem_buf);
+}
+
+static const char *ordinal_word(unsigned n)
+{
+    static const char *const words[] = {
+        "an", "first", "second", "third", "fourth", "fifth",
+        "sixth", "seventh", "eighth", "ninth", "tenth"};
+    return n <= 10 ? words[n] : "an";
+}
+
+static void format_bad_argument_message(char *buf, size_t size, unsigned obj,
+                                        unsigned argpos, const char *who,
+                                        const char *complaint)
+{
+    char repr[160];
+    format_object_repr(repr, sizeof(repr), obj);
+    if (argpos >= 1 && argpos <= 10)
+        snprintf(buf, size, "The object %s, passed as the %s argument to %s, is not %s.",
+                 repr, ordinal_word(argpos), who, complaint);
+    else
+        snprintf(buf, size, "The object %s, passed as an argument to %s, is not %s.",
+                 repr, who, complaint);
+}
+
+void format_wrong_type_message(char *buf, size_t size, unsigned obj,
+                               unsigned argpos, const char *who)
+{
+    format_bad_argument_message(buf, size, obj, argpos, who,
+                                "the correct type");
+}
+
+void format_bad_range_message(char *buf, size_t size, unsigned obj,
+                              unsigned argpos, const char *who)
+{
+    format_bad_argument_message(buf, size, obj, argpos, who,
+                                "in the correct range");
+}
+
 // ============================================================================
 // Type Names for Error Messages
 // ============================================================================

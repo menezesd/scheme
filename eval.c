@@ -849,7 +849,7 @@ static void eval_step(void)
         unsigned val = lookup(CELL_ID(id), env);
         if (val == TOK_ERROR) {
             cps_signal_error(ctx.last_error[0] ? ctx.last_error
-                                               : "undefined variable",
+                                               : "Unbound variable",
                              env, cont);
             return;
         }

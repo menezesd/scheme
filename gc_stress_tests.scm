@@ -1155,8 +1155,10 @@
 
 (define (gc-arity-target first second) (list first second))
 (check "arity errors retain the called procedure name across collection"
-       "gc-arity-target: expected 2 arguments, got 1"
-       (gc-unassigned (lambda () (gc-arity-target (string-copy "first")))))
+       '(#t #t)
+       (let ((message (gc-unassigned (lambda () (gc-arity-target (string-copy "first"))))))
+         (list (and (string-search-forward " gc-arity-target] has been called with 1 argument;" message 0) #t)
+               (and (string-search-forward "it requires exactly 2 arguments." message 0) #t))))
 
 (check "inlined rest list keeps stack operands rooted"
        '("a" 10001000 "b" 20002000 "c")

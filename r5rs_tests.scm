@@ -2707,7 +2707,7 @@ b")
 (test "er error raised where the use runs" '(#t "macro transformer: bad form: (pm-bad 1 2)")
       (guard (e (#t (list (error-object? e) (condition/report-string e))))
         (pm-call-bad)))
-(test "transformer cannot see locals" "macro transformer: undefined variable: z"
+(test "transformer cannot see locals" "macro transformer: Unbound variable: z"
       (guard (e (#t (condition/report-string e)))
         (eval '(let ((z 3))
                  (let-syntax ((m (er-macro-transformer (lambda (f r c) z))))
