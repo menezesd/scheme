@@ -111,7 +111,19 @@ behavior checks on those systems.
 ]=> (factorial 50)
 
 ;Value: 30414093201713378043612608166064768844377641568960512000000000000
+]=> (display "hi")
+hi
+;Unspecified return value
+]=> (values)
+
+;No values
 ```
+
+As in MIT Scheme, expressions whose value is unspecified - a one-armed `if`
+whose test fails, `vector-set!`, `display`, `for-each` and the like - return
+the unspecific object, which prints as `#!unspecific` and can be read back
+with that syntax. `set!` returns the variable's previous value, and a `do`
+loop with no result expressions returns the value of its test.
 
 On a terminal the REPL has line editing: arrow keys, Home/End, Delete, the
 emacs keys (Ctrl-A/E/B/F/K/U/W/Y/T/D/L, Alt-B/F), and history on Up/Down,

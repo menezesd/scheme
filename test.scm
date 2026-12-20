@@ -1279,8 +1279,8 @@
         (string-set! s 1 #\z)
         (display s p)
         (get-output-string p)))
-(test "empty display leaves the output string and return value intact"
-      '("" "" "λ!" #t)
+(test "empty display leaves the output string intact and returns unspecific"
+      '("" #!unspecific "λ!" #t)
       (let ((p (open-output-string)) (empty (string-copy "")))
         (display empty p)
         (let ((before (get-output-string p)))
@@ -1288,7 +1288,7 @@
           (let ((returned (display empty p)))
             (display "!" p)
             (list before returned (get-output-string p)
-                  (eq? returned empty))))))
+                  (eq? returned (if #f #f)))))))
 (test "closed output string port retains text and rejects writes" '("λ𝄞" #f #t)
       (let ((p (open-output-string)))
         (display "λ𝄞" p)
@@ -3309,20 +3309,21 @@
             (write-bytevector #u8(4 0) p)
             (close-output-port p)
             (list empty first (get-output-bytevector p))))))
-(test "newline returns the bytevector port's chunk list"
+(test "newline adds one chunk to a bytevector port"
       '(#t #u8(1 10) "write-u8: port is closed")
       (let* ((port (open-output-bytevector))
-             (previous (write-u8 1 port))
-             (chunks (newline port)))
+             (previous (begin (write-u8 1 port) (%bvout-chunks port)))
+             (chunks (begin (newline port) (%bvout-chunks port))))
         (close-output-port port)
         (list (eq? (cdr chunks) previous) (get-output-bytevector port)
               (guard (e (else (error-object-message e))) (newline port)))))
 (test "write-char to a bytevector port preserves bytes and return values"
-      '(() () #u8(65 206 187 33) (#u8(33) #u8(187) #u8(206) #u8(65)) #t)
+      '(#!unspecific #!unspecific #u8(65 206 187 33)
+        (#u8(33) #u8(187) #u8(206) #u8(65)) #t)
       (let ((port (open-output-bytevector)))
         (let* ((ascii (write-char #\A port))
                (unicode (write-char #\λ port))
-               (chunks (write-u8 33 port)))
+               (chunks (begin (write-u8 33 port) (%bvout-chunks port))))
           (list ascii unicode (get-output-bytevector port) chunks
                 (guard (e (else #t))
                   (write-char (integer->char 0) port) #f)))))
@@ -3333,7 +3334,7 @@
         (display "é" p)
         (display (string-slice "λ" 1 1) p)
         (display #\A p)
-        (let ((chunks (write-u8 10 p)))
+        (let ((chunks (begin (write-u8 10 p) (%bvout-chunks p))))
           (close-output-port p)
           (list (get-output-bytevector p) chunks
                 (guard (e (else (error-object-message e)))
@@ -3344,7 +3345,7 @@
       '("reverse: improper list" "reverse: circular list"
         "bytevector-append: not a bytevector" #u8(42))
       (let* ((p (open-output-bytevector))
-             (chunks (write-u8 42 p))
+             (chunks (begin (write-u8 42 p) (%bvout-chunks p)))
              (chunk (car chunks))
              (snapshot (lambda ()
                          (guard (e (else (error-object-message e)))
@@ -5331,7 +5332,7 @@
        (lambda (port)
          (for-each (lambda (c) (display c port))
                    '(#\A #\λ #\雪 #\𝄞)))))
-(test "unicode write char roundtrip" "#\\x1D11E"
+(test "unicode write char roundtrip" "#\\𝄞"
       (write-to-string (integer->char #x1D11E)))
 (test "unicode read written char roundtrip" 119070
       (char->integer (read (open-input-string
@@ -8396,13 +8397,15 @@
       (list (exp 0) (sin 0) (cos 0) (log 1) (atan 0) (asin 0) (acos 1) (angle 5)
             (atan 0 1) (exp 0.) (log 1.)))
 
-(test "write prints letters and digits as themselves, marks and symbols escaped"
-      "#\\λ #\\é #\\x301 #\\x1F600 #\\a"
+(test "write prints graphic characters as themselves, separators and controls in hex"
+      "#\\λ #\\é #\\́ #\\😀 #\\a #\\xa0 #\\x200b"
       (call-with-output-string
        (lambda (p)
          (write #\λ p) (write-char #\space p) (write #\é p) (write-char #\space p)
          (write (integer->char #x301) p) (write-char #\space p)
-         (write (integer->char #x1F600) p) (write-char #\space p) (write #\a p))))
+         (write (integer->char #x1F600) p) (write-char #\space p) (write #\a p)
+         (write-char #\space p) (write (integer->char #xA0) p)
+         (write-char #\space p) (write (integer->char #x200B) p))))
 
 (test "MIT hash table and random conveniences" '(#t #t #t #t 1)
       (list (hash-table-empty? (make-equal-hash-table))
@@ -9312,6 +9315,77 @@
 
 (test "string concatenates display forms of any objects (MIT 12)" '("" "ab" "12" "abc1.5(1 x)")
       (list (string) (string #\a #\b) (string 1 2) (string "a" 'b #\c 1.5 '(1 "x"))))
+
+;;; ============================================================================
+;;; The unspecific object (MIT)
+;;; ============================================================================
+
+(test "one-armed if, cond and case yield #!unspecific"
+      '(#!unspecific #!unspecific #!unspecific #!unspecific #!unspecific)
+      (list (if #f #f) (cond (#f 1)) (case 1 ((2) 3)) (when #f 1) (begin)))
+(test "#!unspecific reads as the unspecific object"
+      '(#t #f #f #f)
+      (list (eq? '#!unspecific (if #f #f)) (null? (if #f #f))
+            (boolean? (if #f #f)) (symbol? (if #f #f))))
+(test "mutators and output procedures return #!unspecific"
+      '(#!unspecific #!unspecific #!unspecific #!unspecific #!unspecific
+        #!unspecific #!unspecific #!unspecific)
+      (let ((p (list 1)) (v (vector 1)) (s (make-string 1 #\a))
+            (h (make-equal-hash-table)) (out (open-output-string)))
+        (list (set-car! p 2) (set-cdr! p '()) (vector-set! v 0 2)
+              (string-set! s 0 #\b) (hash-table-set! h 1 2)
+              (display "x" out) (newline out) (for-each car '()))))
+(test "vector-set! and set-car! still store their values"
+      '((2) #(3))
+      (let ((p (list 1)) (v (vector 1)))
+        (set-car! p 2) (vector-set! v 0 3) (list p v)))
+(test "#!unspecific writes as itself"
+      "(#!unspecific)"
+      (call-with-output-string (lambda (port) (write (list (if #f #f)) port))))
+(test "set! returns the previous value, as in MIT"
+      '(1 1 2)
+      (let ((x 1))
+        (define (local y) (set! y 5))
+        (list (set! x 2) (local 1) x)))
+(test "set! of an unassigned variable returns #!unspecific"
+      #!unspecific
+      (letrec ((f (lambda () (set! g 1))) (g (f))) (f)))
+(test "do with no result expressions returns its test value"
+      '((2) #t 5)
+      (list (do ((i 0 (+ i 1))) ((memv i '(2))))
+            (do ((i 0 (+ i 1))) ((= i 3)))
+            (do ((i 0 (+ i 1))) ((= i 5) i))))
+(test "named let still calls its loop procedure"
+      10
+      (let loop ((i 0) (acc 0)) (if (= i 5) acc (loop (+ i 1) (+ acc i)))))
+(test "hash-table-delete! counts the entries it removed"
+      '(1 0)
+      (let ((h (make-equal-hash-table)))
+        (hash-table-set! h 'a 1)
+        (list (hash-table-delete! h 'a) (hash-table-delete! h 'a))))
+(test "bytevector-copy! returns the index past the copied bytes"
+      3
+      (bytevector-copy! (make-bytevector 4 0) 1 (bytevector 1 2)))
+(test "MIT character names"
+      '(27 10 0 12 127 65 #t)
+      (list (char->integer #\altmode) (char->integer #\linefeed)
+            (char->integer #\nul) (char->integer #\page)
+            (char->integer #\rubout) (char->integer #\U+41)
+            (char=? (name->char "U+41") #\A)))
+(test "control characters write in lower-case hex"
+      "#\\x1"
+      (call-with-output-string (lambda (p) (write (integer->char 1) p))))
+(test "ports and hash tables print as MIT's do"
+      '(#t #t #t)
+      (list (string-prefix? "#[textual-input-port "
+                            (write-to-string (open-input-string "x")))
+            (string-suffix? " from string]"
+                            (write-to-string (open-input-string "x")))
+            (string-prefix? "#[hash-table "
+                            (write-to-string (make-equal-hash-table)))))
+(test "substring-fill! fills a range"
+      "abbd"
+      (let ((s (string-copy "abcd"))) (substring-fill! s 1 3 #\b) s))
 
 ;;; ============================================================================
 ;;; Summary

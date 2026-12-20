@@ -77,6 +77,7 @@ enum lisp_type {
     BT_EOF,             // End-of-file object (distinct singleton type)
     BT_UNASSIGNED,      // The unassigned marker (CELL_UNASSIGNED); never a
                         // value: reading a variable that holds it is an error
+    BT_UNSPECIFIC,      // MIT's unspecific object (CELL_UNSPECIFIC)
     BT_CLOSURE = 100,   // VM closure (bytecode)
     BT_VMCONT = 101,    // VM continuation (distinct from CPS BT_CONT)
     BT_COMPILED_PATTERN = 102, // Compiled pattern: ptr = compiled_pattern*
@@ -250,6 +251,7 @@ typedef struct {
     bool binary;
     bool input;
     bool owns_file;
+    char *filename; // malloc'd name it was opened with; NULL for the console
 } file_port;
 
 typedef enum {
@@ -380,7 +382,11 @@ enum core_form {
 // lookup, the VM's inline-cached lookup); set! and define overwrite it. It
 // is never a Scheme value: no read path hands it out.
 #define CELL_UNASSIGNED (CELL_EXPANDED_LAMBDA + 1)
-#define HEAP_RESERVED (CELL_UNASSIGNED + 1) // Reserved cells
+// The value of an expression whose value is unspecified: a one-armed if
+// whose test fails, an assignment, a side-effecting primitive. It reads and
+// writes as #!unspecific, as in MIT Scheme.
+#define CELL_UNSPECIFIC (CELL_UNASSIGNED + 1)
+#define HEAP_RESERVED (CELL_UNSPECIFIC + 1) // Reserved cells
 #define NUMBER_BUF_SIZE 128   // Buffer size for number->string conversion
 #define CHAR_NAME_BUF_SIZE 16 // Buffer size for character name parsing
 

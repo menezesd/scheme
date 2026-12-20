@@ -636,8 +636,7 @@
             (let ((bytes (string->utf8 string 0 end)))
               (%record-set! port %binary-output-port-type 1
                             (%bytevector-prepend-chunks bytes (%bvout-chunks port))
-                            'binary-output-port)
-              '())))))
+                            'binary-output-port))))))
   (define (render-object-to-bytevector-port writer object port)
     (let ((temporary (open-output-string)))
       (writer object temporary)
@@ -685,7 +684,7 @@
         (if (bytevector-output-port? port)
             (let ((code (if (char? char) (char->integer char) 0)))
               (if (< 0 code 128)
-                  (begin (write-byte-to-bytevector-port code port) '())
+                  (write-byte-to-bytevector-port code port)
                   (write-text-to-bytevector-port (string char) port)))
             (primitive-write-char char port)))))
   (set! newline
@@ -901,7 +900,7 @@
                       (car opt-port)
                       (current-output-port))))
         (cond
-          ((bytevector-output-port-open? port) #f)
+          ((bytevector-output-port-open? port) (if #f #f))
           ((bytevector-output-port? port)
            (error "flush-output-port: port is closed"))
           (else
@@ -1422,6 +1421,17 @@
 ; do - iteration (uses nested ellipsis for any number of variables)
 (define-syntax do
   (syntax-rules ()
+    ; With no result expressions, MIT returns the value of the test.
+    ((do ((var init step ...) ...)
+         (test)
+       command ...)
+     (letrec ((loop
+               (lambda (var ...)
+                 (or test
+                     (begin
+                       command ...
+                       (loop (do-step var step ...) ...))))))
+       (loop init ...)))
     ((do ((var init step ...) ...)
          (test expr ...)
        command ...)
@@ -1669,7 +1679,7 @@
   ; As with map, an empty first list means no procedure or companion is
   ; inspected.  This is observable with invalid unused arguments in MIT.
   (if (null? lst)
-      '()
+      (if #f #f)
       (begin
         (%require-circular-lists "for-each" (cons lst lsts))
         (if (null? lsts)
@@ -6419,6 +6429,11 @@
                    ((string-ci=? name "return") 13)
                    ((string-ci=? name "space") 32)
                    ((string-ci=? name "tab") 9)
+                   ((string-ci=? name "altmode") 27)
+                   ((string-ci=? name "linefeed") 10)
+                   ((string-ci=? name "nul") 0)
+                   ((string-ci=? name "page") 12)
+                   ((string-ci=? name "rubout") 127)
                    (else #f))))
         ;; Code point zero is a valid result for "null" but is false in
         ;; Scheme, so distinguish the absent-name sentinel explicitly.
@@ -6426,9 +6441,17 @@
             (integer->char special)
             (if (and (> (string-length name) 1)
                      (or (char=? (string-ref name 0) #\x)
-                         (char=? (string-ref name 0) #\X)))
+                         (char=? (string-ref name 0) #\X)
+                         (and (> (string-length name) 2)
+                              (char-ci=? (string-ref name 0) #\u)
+                              (char=? (string-ref name 1) #\+))))
                 (let ((code (string->number
-                             (substring name 1 (string-length name)) 16)))
+                             (substring name
+                                        (if (char=? (string-ref name 1) #\+)
+                                            2
+                                            1)
+                                        (string-length name))
+                             16)))
                   (if (and code (integer? code) (exact? code))
                       (integer->char code)
                       (error "name->char: invalid character name")))
@@ -7057,6 +7080,10 @@
 (define (subvector->list vector start end)
   (%require-vector-range "subvector->list" vector start end)
   (vector->list vector start end))
+
+; MIT: fill string[start, end) with char.
+(define (substring-fill! string start end char)
+  (string-fill! string char start end))
 
 (define (subvector-fill! vector start end value)
   (%require-vector-range "subvector-fill!" vector start end)
@@ -8101,7 +8128,7 @@
               (if (predicate key (hash-table-ref table key))
                   (hash-table-delete! table key)))
             (hash-table-keys table)))
-(define (hash-table-clean! table) table)
+(define (hash-table-clean! table) (if #f #f))
 (define (hash-table-map->list procedure table)
   (map (lambda (entry) (procedure (car entry) (cdr entry)))
        (hash-table->alist table)))

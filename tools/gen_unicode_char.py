@@ -35,6 +35,9 @@ def parse_unicode_data(path):
         "title": [],
         "punctuation": [],
         "symbol": [],
+        # Letters, marks, numbers, punctuation and symbols: what MIT's write
+        # prints as itself in a character literal (not Z* or C*).
+        "graphic": [],
     }
     upper_map = {}
     lower_map = {}
@@ -56,11 +59,15 @@ def parse_unicode_data(path):
             if name.endswith(", Last>"):
                 if range_start is not None and range_category not in ("Cn", "Cs"):
                     add_range(props["assigned"], range_start, code)
+                if range_start is not None and range_category[0] in "LMNPS":
+                    add_range(props["graphic"], range_start, code)
                 range_start = None
                 range_category = None
                 continue
             if category not in ("Cn", "Cs"):
                 add_range(props["assigned"], code, code)
+            if category[0] in "LMNPS":
+                add_range(props["graphic"], code, code)
             if category == "Nd":
                 add_range(props["decimal"], code, code)
             elif category == "Lt":
@@ -225,6 +232,7 @@ def main(argv):
             emit_ranges("unicode_titlecase_ranges", category_props["title"])
             emit_ranges("unicode_punctuation_ranges", category_props["punctuation"])
             emit_ranges("unicode_symbol_ranges", category_props["symbol"])
+            emit_ranges("unicode_graphic_ranges", category_props["graphic"])
             print(f"#define UNICODE_UPCASE_COUNT {len(upper_map)}")
             print("static const unicode_simple_fold_entry unicode_upcase_table[] = {")
             for code, mapped in sorted(upper_map.items()):

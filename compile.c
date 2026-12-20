@@ -2849,8 +2849,8 @@ static compile_result compile_if(unsigned expr, compile_ctx *cctx)
             if (cdddr(expr)) {
                 return compile_expr_internal(cadddr(expr), cctx);
             } else {
-                emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-                return const_result(0);
+                emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNSPECIFIC));
+                return const_result(CELL_UNSPECIFIC);
             }
         }
     }
@@ -2876,8 +2876,8 @@ static compile_result compile_if(unsigned expr, compile_ctx *cctx)
     if (cdddr(expr)) {
         else_result = compile_expr_internal(cadddr(expr), cctx);
     } else {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-        else_result = const_result(0);
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNSPECIFIC));
+        else_result = const_result(CELL_UNSPECIFIC);
     }
     cctx->env = branch_env;
 
@@ -4049,8 +4049,8 @@ static compile_result compile_begin(unsigned exprs, compile_ctx *cctx)
         return emit_syntax_error(cctx, "begin: invalid syntax");
 
     if (!exprs) {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0)); // unspecified
-        return const_result(0);
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNSPECIFIC)); // unspecified
+        return const_result(CELL_UNSPECIFIC);
     }
 
     // Scan for internal defines and extend compile-time environment
@@ -4217,7 +4217,8 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     procedure_name_id = CELL_ID(name);
     compile_lambda(lambda_expr, cctx);
     procedure_name_expr = 0;
-    emit2(cctx, OP_SET, CELL_ID(name));
+    emit(cctx, OP_DUP);
+    emit2(cctx, OP_SET_VOID, CELL_ID(name));
     emit2(cctx, OP_CALL, argc);
 
     cctx->env = saved_env;
@@ -4642,8 +4643,8 @@ static compile_result compile_cond_expand(unsigned expr, compile_ctx *cctx)
             return compile_begin(body, cctx);
     }
 
-    emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
-    return const_result(0);
+    emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNSPECIFIC));
+    return const_result(CELL_UNSPECIFIC);
 }
 
 static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
@@ -4656,8 +4657,8 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
     gc_protect(&clauses);
 
     if (!clauses) {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0)); // unspecified
-        return const_result(0);
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNSPECIFIC)); // unspecified
+        return const_result(CELL_UNSPECIFIC);
     }
 
     // Count clauses
@@ -4794,7 +4795,7 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
 
     // If no else clause was found, emit unspecified for fall-through
     if (!found_else) {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNSPECIFIC));
     }
 
     // Patch all end jumps

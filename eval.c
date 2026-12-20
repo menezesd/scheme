@@ -1067,7 +1067,7 @@ static void apply_load(unsigned args, unsigned env, unsigned cont)
     }
 
     if (!exprs) {
-        tramp_apply(0, cont);
+        tramp_apply(CELL_UNSPECIFIC, cont);
         return;
     }
 

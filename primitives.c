@@ -1456,7 +1456,8 @@ static unsigned bytevector_copy_to(unsigned argc, unsigned *argv,
     }
     if (len)
         memmove(dst->data + at, src->data + start, len);
-    return 0;
+    // As in MIT (and string-copy!), the index just past the copied bytes.
+    return store((int64_t)at + len);
 }
 
 static unsigned string_to_utf8_value(unsigned argc, unsigned *argv,
@@ -2913,8 +2914,9 @@ static unsigned hash_table_delete_value(unsigned table_arg, unsigned key,
         *slot = entry->next;
         free(entry);
         ht->size--;
+        return store(1); // the number of entries deleted, as in MIT
     }
-    return 0;
+    return store(0);
 }
 
 static unsigned hash_table_exists_value(unsigned table_arg, unsigned key,
@@ -3891,7 +3893,10 @@ unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
         for (unsigned i = 0; i < argc; i++)
             gc_protect(&argv[i]);
     }
-    return dispatch_primitive(prim_id, argc, argv);
+    unsigned result = dispatch_primitive(prim_id, argc, argv);
+    if ((info->flags & PRIM_UNSPECIFIC) && result != TOK_ERROR)
+        return CELL_UNSPECIFIC;
+    return result;
 }
 
 unsigned apply_primitive(unsigned prim_id, unsigned args)

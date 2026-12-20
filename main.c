@@ -283,6 +283,38 @@ static void print_usage(const char *prog)
     fprintf(stderr, "  --help         Show this help message\n");
 }
 
+// Report a REPL result the way MIT does: ";Value: ..." for each value,
+// ";Unspecified return value" for the unspecific object and ";No values"
+// for (values).
+static void repl_report_value(unsigned x)
+{
+    if (x == CELL_UNSPECIFIC) {
+        puts("\n;Unspecified return value");
+        return;
+    }
+    if (IS_MULTIVAL(x) && proper_list_silent(CELL_CAR(x))) {
+        unsigned vals = CELL_CAR(x);
+        if (!vals) {
+            puts("\n;No values");
+            return;
+        }
+        putchar('\n');
+        for (; vals; vals = cdr(vals)) {
+            if (car(vals) == CELL_UNSPECIFIC) {
+                puts(";Unspecified return value");
+            } else {
+                printf(";Value: ");
+                write_obj(car(vals));
+                puts("");
+            }
+        }
+        return;
+    }
+    printf("\n;Value: ");
+    write_obj(x);
+    puts("");
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_CTYPE, "");
@@ -498,9 +530,7 @@ int main(int argc, char **argv)
             // diagnostic just printed.
             had_error = true;
         } else {
-            printf("\n;Value: ");
-            write_obj(x);
-            puts("");
+            repl_report_value(x);
         }
         env = gc(env);
     }

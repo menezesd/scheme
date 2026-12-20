@@ -67,12 +67,13 @@ void handle_cont_begin(unsigned val, unsigned data, unsigned env, unsigned next)
  */
 void handle_cont_set(unsigned val, unsigned data, unsigned env, unsigned next)
 {
-    unsigned result = setvar(CELL_ID(data), val, env);
-    if (result == TOK_ERROR) {
+    unsigned old = setvar(CELL_ID(data), val, env);
+    if (old == TOK_ERROR) {
         cps_signal_current_error(env, next);
         return;
     }
-    tramp_apply(val, next);
+    // As in MIT, set! returns the previous value.
+    tramp_apply(old == CELL_UNASSIGNED ? CELL_UNSPECIFIC : old, next);
 }
 
 /**
@@ -162,7 +163,7 @@ void handle_cont_cond_test(unsigned val, unsigned data, unsigned env,
         }
     } else {
         if (!rest) {
-            tramp_apply(0, next);
+            tramp_apply(CELL_UNSPECIFIC, next);
         } else {
             unsigned clause = car(rest);
             unsigned test = car(clause);

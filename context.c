@@ -1301,6 +1301,7 @@ static void free_external_cell_data(unsigned x)
                 fclose(port->file);
             }
             file_port_unregister(port);
+            free(port->filename);
             free(port);
         }
         CELL_PTR(x) = NULL;
@@ -2468,6 +2469,11 @@ static bool object_hash_by_cell(unsigned obj)
     case BT_CONT:
     case BT_VMCONT:
     case BT_VMCLOSURE:
+    case BT_HASHTABLE:
+    case BT_INPORT:
+    case BT_OUTPORT:
+    case BT_STRINPORT:
+    case BT_STROUTPORT:
         return true;
     default:
         return false;
@@ -4330,6 +4336,8 @@ void init_keywords(void)
     // So is the unassigned marker (see CELL_UNASSIGNED in types.h)
     CELL_TYPE(CELL_UNASSIGNED) = BT_UNASSIGNED;
     CELL_ID(CELL_UNASSIGNED) = 0;
+    CELL_TYPE(CELL_UNSPECIFIC) = BT_UNSPECIFIC;
+    CELL_ID(CELL_UNSPECIFIC) = 0;
 
     // Initialize permanent atoms in reserved cells (never GC'd)
     init_boolean_atom(CELL_ATOM_FALSE, "#f");

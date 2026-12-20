@@ -178,7 +178,7 @@ bool handle_lambda(unsigned id, unsigned env, unsigned cont)
  *
  * Evaluates test first. The CONT_IF continuation then evaluates
  * either consequent (if test is truthy) or alternate (if test is #f).
- * Missing alternate defaults to unspecified (nil).
+ * Missing alternate defaults to the unspecific object.
  */
 bool handle_if(unsigned id, unsigned env, unsigned cont)
 {
@@ -189,7 +189,9 @@ bool handle_if(unsigned id, unsigned env, unsigned cont)
     }
     unsigned test = cadr(id);
     unsigned then_branch = caddr(id);
-    unsigned else_branch = cadddr(id);
+    // A missing alternate yields the unspecific object, which evaluates to
+    // itself.
+    unsigned else_branch = cdddr(id) ? cadddr(id) : CELL_UNSPECIFIC;
     gc_protect(&test);
     gc_protect(&then_branch);
     gc_protect(&else_branch);
@@ -205,7 +207,7 @@ bool handle_if(unsigned id, unsigned env, unsigned cont)
  * Handle begin: (begin expr1 expr2 ...)
  *
  * Evaluates expressions in sequence, returning the value of the last.
- * Empty begin returns unspecified (nil). Single expression is a tail call.
+ * Empty begin returns the unspecific object. Single expression is a tail call.
  */
 bool handle_begin(unsigned id, unsigned env, unsigned cont)
 {
@@ -215,7 +217,7 @@ bool handle_begin(unsigned id, unsigned env, unsigned cont)
         return true;
     }
     if (!seq) {
-        tramp_apply(0, cont);
+        tramp_apply(CELL_UNSPECIFIC, cont);
         return true;
     }
     if (!cdr(seq)) {
@@ -388,7 +390,7 @@ bool handle_cond(unsigned id, unsigned env, unsigned cont)
         return true;
     }
     if (!clauses) {
-        tramp_apply(0, cont);
+        tramp_apply(CELL_UNSPECIFIC, cont);
         return true;
     }
     unsigned clause = car(clauses);
@@ -452,7 +454,7 @@ bool handle_cond_expand(unsigned id, unsigned env, unsigned cont)
         bool is_else = macros_identifier_is_core(requirement, env, CF_ELSE);
         if (is_else || cond_expand_requirement_satisfied(requirement)) {
             if (!body) {
-                tramp_apply(0, cont);
+                tramp_apply(CELL_UNSPECIFIC, cont);
             } else {
                 eval_body(body, env, cont);
             }
@@ -460,7 +462,7 @@ bool handle_cond_expand(unsigned id, unsigned env, unsigned cont)
         }
     }
 
-    tramp_apply(0, cont);
+    tramp_apply(CELL_UNSPECIFIC, cont);
     return true;
 }
 

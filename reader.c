@@ -800,6 +800,11 @@ static bool read_reader_directive(unsigned *datum)
         sb_free(&sb);
         return *datum != TOK_ERROR;
     }
+    if (strcmp(sb.data, "unspecific") == 0) {
+        *datum = CELL_UNSPECIFIC;
+        sb_free(&sb);
+        return true;
+    }
     if (strcmp(sb.data, "eof") == 0) {
         *datum = CELL_EOF_OBJECT;
         sb_free(&sb);
@@ -1453,6 +1458,9 @@ static const struct {
     {"alarm", '\a'},     {"backspace", '\b'}, {"delete", 0x7f},
     {"escape", 27},      {"newline", '\n'},   {"null", 0},
     {"return", '\r'},    {"space", ' '},      {"tab", '\t'},
+    // MIT's other names for the same characters
+    {"altmode", 27},     {"linefeed", '\n'},  {"nul", 0},
+    {"page", '\f'},      {"rubout", 0x7f},
     {NULL, 0},
 };
 
@@ -1527,6 +1535,16 @@ static unsigned read_character_literal(void)
             int char_val = lookup_char_name(buf);
             if (char_val >= 0) {
                 return make_char(char_val);
+            }
+            // MIT's #\U+41 names a character by its code point.
+            if ((buf[0] == 'U' || buf[0] == 'u') && buf[1] == '+' &&
+                buf[2]) {
+                char *end;
+                unsigned long code = strtoul(buf + 2, &end, 16);
+                if (!*end && isxdigit((unsigned char)buf[2]) &&
+                    validate_hex_scalar((unsigned)code, 1,
+                                        "character scalar literal"))
+                    return make_char((int)code);
             }
             show_error("unknown character name: %s", buf);
             return TOK_ERROR;

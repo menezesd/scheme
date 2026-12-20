@@ -245,6 +245,8 @@ const char *type_name(unsigned cell)
         return "eof-object";
     case BT_UNASSIGNED:
         return "unassigned";
+    case BT_UNSPECIFIC:
+        return "unspecific";
     case BT_CLOSURE:
         return "bytecode-closure";
     case BT_VMCLOSURE:
@@ -767,10 +769,10 @@ static void write_character_literal(FILE *fp, int c)
                 fputs("#\\", fp);
                 fwrite(encoded, 1, len, fp);
             } else {
-                fprintf(fp, "#\\x%X", (unsigned)c);
+                fprintf(fp, "#\\x%x", (unsigned)c);
             }
         } else {
-            fprintf(fp, "#\\x%X", (unsigned)c);
+            fprintf(fp, "#\\x%x", (unsigned)c);
         }
         break;
     }
@@ -1174,7 +1176,7 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         write_bytevector_literal(fp, CELL_PTR(s));
         break;
     case BT_HASHTABLE:
-        fprintf(fp, "#<hash-table>");
+        fprintf(fp, "#[hash-table %u]", object_hash_number(s));
         break;
     // Records print like MIT's: #[point 12], numbered by object hash. The
     // runtime's own record types have the forms MIT gives them.
@@ -1225,17 +1227,35 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
     case BT_FREE:
         fprintf(fp, "[NULL]");
         break;
+    // Ports print as MIT's do: #[textual-input-port 12 for file: "x"].
     case BT_INPORT:
-        fprintf(fp, "[input-port]");
+    case BT_OUTPORT: {
+        const file_port *port = CELL_PTR(s);
+        bool input = CELL_TYPE(s) == BT_INPORT;
+        bool well_formed = file_port_is_registered(port);
+        bool console = well_formed && !port->filename &&
+                       (port->file == stdin || port->file == stdout ||
+                        port->file == stderr);
+        fprintf(fp, "#[%s-%s-port %u",
+                well_formed && port->binary ? "binary" : "textual",
+                console ? "i/o" : input ? "input" : "output",
+                object_hash_number(s));
+        if (console) {
+            fprintf(fp, " for console");
+        } else if (well_formed && port->filename) {
+            fprintf(fp, " for file: ");
+            write_escaped(fp, port->filename, '"');
+        }
+        fprintf(fp, "]");
         break;
-    case BT_OUTPORT:
-        fprintf(fp, "[output-port]");
-        break;
+    }
     case BT_STRINPORT:
-        fprintf(fp, "[string-input-port]");
+        fprintf(fp, "#[textual-input-port %u from string]",
+                object_hash_number(s));
         break;
     case BT_STROUTPORT:
-        fprintf(fp, "[string-output-port]");
+        fprintf(fp, "#[textual-output-port %u to string]",
+                object_hash_number(s));
         break;
     case BT_FUNCTION:
     case BT_BUILTIN:
@@ -1262,6 +1282,9 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         break;
     case BT_EOF:
         fprintf(fp, "#!eof");
+        break;
+    case BT_UNSPECIFIC:
+        fprintf(fp, "#!unspecific");
         break;
     case BT_UNASSIGNED:
         // Not a value; printed only if a bug lets it escape (or in bytecode

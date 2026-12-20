@@ -2700,10 +2700,13 @@ static unsigned vm_dispatch(vm_state *vm)
             if (vm->error)
                 break;
             val = ensure_boxed(val);
-            if (setvar(sym_id, val, vm->env) == TOK_ERROR)
+            unsigned old = setvar(sym_id, val, vm->env);
+            if (old == TOK_ERROR)
                 VM_ERROR_BREAK(vm, "unbound variable in set!");
+            // As in MIT, set! returns the previous value.
             if (op == OP_SET)
-                vm->stack[vm->sp++] = val;
+                vm->stack[vm->sp++] = old == CELL_UNASSIGNED ? CELL_UNSPECIFIC
+                                                             : old;
             break;
         }
 
@@ -2923,9 +2926,13 @@ static unsigned vm_dispatch(vm_state *vm)
             // The value and its destination must occupy separate slots.
             if (idx == vm->sp - 1)
                 VM_ERROR_BREAK(vm, "local slot out of bounds");
+            unsigned old = vm->stack[idx];
             vm->stack[idx] = vm->stack[vm->sp - 1];
             if (op == OP_LOCAL_SET_VOID)
                 vm->sp--;
+            else // set! returns the previous value, as in MIT
+                vm->stack[vm->sp - 1] = old == CELL_UNASSIGNED
+                                            ? CELL_UNSPECIFIC : old;
             break;
         }
 
@@ -3725,7 +3732,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 cell_set_car(pair, val);
             else
                 cell_set_cdr(pair, val);
-            vm->stack[vm->sp++] = val;
+            vm->stack[vm->sp++] = CELL_UNSPECIFIC;
             break;
         }
 
@@ -3935,7 +3942,7 @@ static unsigned vm_dispatch(vm_state *vm)
             val = ensure_boxed(val);
             gc_unprotect(1);
             vector_set_elem(vec, (unsigned)i, val);
-            vm->stack[vm->sp++] = val;
+            vm->stack[vm->sp++] = CELL_UNSPECIFIC;
             break;
         }
 

@@ -41,6 +41,10 @@
 // predicate, so a tagged fixnum in an argument slot is handled like its boxed
 // form. The engines may therefore pass fixnum arguments to it unboxed.
 #define PRIM_FIXNUM_ARGS (1u << 6)
+// Called for its effect: apply_primitive_argv returns the unspecific object
+// in place of whatever the implementation returned (unless it failed), as
+// MIT's mutators and output procedures do.
+#define PRIM_UNSPECIFIC (1u << 7)
 
 // max_args of a primitive that takes any number of arguments from min_args.
 #define PRIM_ARGS_ANY UINT8_MAX

@@ -35,6 +35,13 @@ PRELUDE = """\
 # reported as the symbol error in every implementation rather than dropping
 # one of them into a REPL.
 PROBES = [
+    "(list (if #f #f) (cond (#f 1)) (case 1 ((2) 3)) (vector-fill! (make-vector 1) 0) (for-each car '()))",
+    "(let ((p (list 1)) (v (vector 1)) (h (make-equal-hash-table))) (list (set-car! p 2) (vector-set! v 0 2) (hash-table-set! h 1 2) (write-string \"\")))",
+    "(let* ((x 1) (old (set! x 2))) (list old x))",
+    "(list (do ((i 0 (+ i 1))) ((memv i '(2)))) (do ((i 0 (+ i 1))) ((= i 3))))",
+    "(let ((h (make-equal-hash-table))) (hash-table-set! h 1 2) (let* ((a (hash-table-delete! h 1)) (b (hash-table-delete! h 1))) (list a b)))",
+    "(list #\\altmode #\\U+41 #\\rubout #\\linefeed #\\nul (integer->char 1) (integer->char 8364) (integer->char 160))",
+    "(eq? '#!unspecific (if #f #f))",
     "(list (char-set=? (char-set) (char-set 'alphabetic)) (char-set=? (char-set 'numeric) (char-set)))",
     "(list (char-set=?) (char-set=? 'unused) (char-set= 'unused) (char-set<= 'unused))",
     "(char-set=? (char-set #\\a) (char-set #\\b) 'unused)",

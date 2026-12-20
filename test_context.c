@@ -294,7 +294,7 @@ TEST(equal_hash_table_handles_cyclic_numeric_payload)
     unsigned table = apply_primitive_argv(PMAKEEQUALHASHTABLE, 0, NULL);
     ASSERT(IS_HASHTABLE(table));
     unsigned args[3] = {table, cyclic, store(1)};
-    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
     PASS();
 }
 
@@ -412,7 +412,7 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
         ASSERT_EQ(first_hash, second_hash);
         args[0] = table;
         args[1] = first;
-        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
         args[1] = second;
         ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(123));
         ASSERT_EQ(apply_primitive_argv(PHASHTABLEEXISTS, 2, args), ctx.atom_true);
@@ -420,7 +420,7 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
         args[0] = table;
         args[1] = second;
         ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(123));
-        ASSERT_EQ(apply_primitive_argv(PHASHTABLEDELETE, 2, args), 0);
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEDELETE, 2, args), store(1));
         unsigned size = apply_primitive_argv(PHASHTABLESIZE, 1, args);
         ASSERT(IS_NUM(size) && CELL_ID(size) == 0);
     }
@@ -433,7 +433,7 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
     ASSERT(deep_equal(left, right));
     table = apply_primitive_argv(PMAKEEQUALHASHTABLE, 0, NULL);
     unsigned args[] = {table, left, MAKE_FIXNUM(42)};
-    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
     args[1] = right;
     ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(42));
 
@@ -445,7 +445,7 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
         table = apply_primitive_argv(makers[i], 0, NULL);
         args[0] = table;
         args[1] = first;
-        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
         args[1] = second;
         ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(42));
     }
@@ -460,7 +460,7 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
         table = apply_primitive_argv(makers[i], 0, NULL);
         args[0] = table;
         args[1] = first;
-        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
         gc(0);
         args[0] = table;
         args[1] = second;
@@ -536,7 +536,7 @@ TEST(string_set_of_existing_scalar_keeps_buffers_registered)
     unsigned args[] = {slice, MAKE_FIXNUM(1), value};
     uint64_t epoch = string_buffer_epoch;
 
-    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), CELL_UNSPECIFIC);
     ASSERT(string_buffer_epoch == epoch);
     ASSERT_STR_EQ(GET_STRING_PTR(original), "aλ𝄞");
     ASSERT_STR_EQ(GET_STRING_PTR(slice), "λ𝄞");
@@ -636,7 +636,7 @@ TEST(string_set_same_width_keeps_source_buffer_and_refreshes_views)
     char *buffer = GET_STRING_PTR(source);
     unsigned omega = make_char(0x03A9);
     unsigned args[] = {source, MAKE_FIXNUM(1), omega};
-    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), CELL_UNSPECIFIC);
     ASSERT(GET_STRING_PTR(source) == buffer);
     ASSERT_STR_EQ(buffer, "aΩz");
 
@@ -653,7 +653,7 @@ TEST(string_set_same_width_keeps_source_buffer_and_refreshes_views)
     unsigned replacement = make_char(0x03BB);
     unsigned set_args[] = {slice, MAKE_FIXNUM(0), replacement};
     uint64_t epoch = string_buffer_epoch;
-    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, set_args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, set_args), CELL_UNSPECIFIC);
     ASSERT(GET_STRING_PTR(source) == buffer);
     ASSERT(GET_STRING_PTR(slice) == slice_buffer);
     ASSERT(GET_STRING_PTR(other) == other_buffer);
@@ -677,7 +677,7 @@ TEST(string_fill_ascii_range_keeps_source_buffer_and_refreshes_views)
 
     unsigned fill = make_char('x');
     unsigned args[] = {source, fill, MAKE_FIXNUM(1), MAKE_FIXNUM(4)};
-    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), CELL_UNSPECIFIC);
     ASSERT(GET_STRING_PTR(source) == buffer);
     ASSERT_STR_EQ(buffer, "λxxxd𝄞");
     ASSERT_STR_EQ(GET_STRING_PTR(slice), "xxd");
@@ -688,14 +688,14 @@ TEST(string_fill_ascii_range_keeps_source_buffer_and_refreshes_views)
     args[0] = source;
     args[2] = MAKE_FIXNUM(0);
     args[3] = MAKE_FIXNUM(1);
-    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), CELL_UNSPECIFIC);
     ASSERT_STR_EQ(GET_STRING_PTR(source), "xxxxd𝄞");
     ASSERT(GET_STRING_PTR(slice) == slice_buffer);
     ASSERT_STR_EQ(GET_STRING_PTR(slice), "xxd");
 
     unsigned snow = make_char(0x96EA);
     unsigned set_args[] = {slice, MAKE_FIXNUM(2), snow};
-    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, set_args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, set_args), CELL_UNSPECIFIC);
     ASSERT_STR_EQ(GET_STRING_PTR(source), "xxxx雪𝄞");
     ASSERT_STR_EQ(GET_STRING_PTR(slice), "xx雪");
     PASS();
@@ -709,7 +709,7 @@ TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths)
     unsigned fill = make_char(0x00E9);
     unsigned args[] = {source, fill, MAKE_FIXNUM(1), MAKE_FIXNUM(3)};
     char *buffer = GET_STRING_PTR(source);
-    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), CELL_UNSPECIFIC);
     ASSERT(GET_STRING_PTR(source) == buffer);
     ASSERT_STR_EQ(buffer, "aéé雪");
 
@@ -717,7 +717,7 @@ TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths)
     args[2] = MAKE_FIXNUM(0);
     args[3] = MAKE_FIXNUM(4);
     uint64_t epoch = string_buffer_epoch;
-    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRFILL, 4, args), CELL_UNSPECIFIC);
     ASSERT(string_buffer_epoch != epoch);
     ASSERT_STR_EQ(GET_STRING_PTR(source), "éééé");
     PASS();
@@ -764,7 +764,7 @@ TEST(hash_table_enumeration_survives_gc_rehash)
         unsigned key = alloc_cons(MAKE_FIXNUM((int)i),
                                   MAKE_FIXNUM((int)(i + 100)));
         unsigned args[3] = {table, key, MAKE_FIXNUM((int)i)};
-        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
     }
 
     if (ctx.card_table) {
@@ -1153,7 +1153,7 @@ TEST(vector_copy_preserves_young_values_in_an_old_vector)
     ASSERT(is_in_nursery(right));
     unsigned args[] = {dest, MAKE_FIXNUM(1), source, MAKE_FIXNUM(1),
                        MAKE_FIXNUM(4)};
-    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), CELL_UNSPECIFIC);
     source = 0;
     minor_gc(0);
 
@@ -1187,14 +1187,14 @@ TEST(vector_copy_between_old_cards_tracks_new_nursery_references)
     ASSERT(!CARD_IS_DIRTY(ctx.card_table, source / CARD_SIZE));
     unsigned args[] = {dest, MAKE_FIXNUM(0), source, MAKE_FIXNUM(0),
                        MAKE_FIXNUM(1)};
-    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), CELL_UNSPECIFIC);
     ASSERT_EQ(vector_data_ptr(dest)[0], store(42));
     ASSERT(!CARD_IS_DIRTY(ctx.card_table, dest / CARD_SIZE));
 
     unsigned young = make_string_copy("young source element");
     vector_set_elem(source, 0, young);
     ASSERT(CARD_IS_DIRTY(ctx.card_table, source / CARD_SIZE));
-    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), CELL_UNSPECIFIC);
     ASSERT(CARD_IS_DIRTY(ctx.card_table, dest / CARD_SIZE));
     vector_set_elem(source, 0, 0);
     minor_gc(0);
@@ -1221,7 +1221,7 @@ TEST(vector_copy_into_a_dirty_card_keeps_new_nursery_references)
     vector_set_elem(source, 0, copied);
     unsigned args[] = {dest, MAKE_FIXNUM(1), source, MAKE_FIXNUM(0),
                        MAKE_FIXNUM(1)};
-    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), CELL_UNSPECIFIC);
     vector_set_elem(dest, 0, 0);
     source = 0;
     minor_gc(0);
@@ -1245,7 +1245,7 @@ TEST(vector_self_copy_keeps_the_remembered_nursery_reference)
     vector_set_elem(vec, 0, value);
     unsigned args[] = {vec, MAKE_FIXNUM(1), vec, MAKE_FIXNUM(0),
                        MAKE_FIXNUM(3)};
-    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PVECCOPYRANGE, 5, args), CELL_UNSPECIFIC);
     vector_set_elem(vec, 0, 0);
     minor_gc(0);
 
@@ -1431,7 +1431,7 @@ TEST(writer_writes_unicode_character_literal)
 
     write_obj_port(ch, mem);
     fclose(mem);
-    ASSERT_STR_EQ(buf, "#\\x1D11E");
+    ASSERT_STR_EQ(buf, "#\\\xF0\x9D\x84\x9E"); // written as itself, as in MIT
     free(buf);
     PASS();
 }
@@ -2422,7 +2422,7 @@ TEST(math_primitives_handle_direct_fixnums)
     ASSERT_EQ(FIXNUM_VALUE(floor_result), -9);
 
     ASSERT(apply_primitive_argv(PRANDOMSEED, 1, square_arg) ==
-           MAKE_FIXNUM(9));
+           CELL_UNSPECIFIC);
     PASS();
 }
 
@@ -4023,14 +4023,16 @@ TEST(vm_pair_mutators_reuse_the_operand_slots)
         vm_state vm;
         vm_init(&vm);
         unsigned result = vm_run(&vm, code, empty_environment());
-        ASSERT(IS_NUM(result));
-        ASSERT_EQ(CELL_ID(result), 42);
+        ASSERT_EQ(result, CELL_UNSPECIFIC);
         ASSERT_EQ(vm.sp, 2);
         ASSERT_EQ(vm.stack[1], result);
         unsigned pair = vm.stack[0];
         ASSERT(IS_PAIR(pair));
-        ASSERT_EQ(car(pair), opcodes[i] == OP_SETCAR ? result : ctx.atom_false);
-        ASSERT_EQ(cdr(pair), opcodes[i] == OP_SETCDR ? result : ctx.atom_false);
+        unsigned stored = opcodes[i] == OP_SETCAR ? car(pair) : cdr(pair);
+        ASSERT(IS_NUM(stored));
+        ASSERT_EQ(CELL_ID(stored), 42);
+        ASSERT_EQ(opcodes[i] == OP_SETCAR ? cdr(pair) : car(pair),
+                  ctx.atom_false);
         vm_free(&vm);
         code_free(code);
     }
@@ -4695,7 +4697,7 @@ TEST(vm_vector_access_reuses_the_operand_slots)
     ASSERT_EQ(CELL_ID(result), 42);
     ASSERT_EQ(vm.sp, 3);
     ASSERT_EQ(vm.stack[0], ctx.atom_true);
-    ASSERT_EQ(vm.stack[1], result);
+    ASSERT_EQ(vm.stack[1], CELL_UNSPECIFIC);
     ASSERT_EQ(vm.stack[2], result);
     vm_free(&vm);
     code_free(code);
@@ -5007,7 +5009,7 @@ TEST(vm_set_and_set_void_preserve_stack_effects)
     vm_init(&vm);
     unsigned result = vm_run(&vm, code, env);
     ASSERT_EQ(vm.sp, 1);
-    ASSERT(deep_equal(result, MAKE_FIXNUM(17)));
+    ASSERT_EQ(result, ctx.atom_false); // set! returns the previous value
     ASSERT(deep_equal(lookup(sym, env), MAKE_FIXNUM(42)));
     ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
     ASSERT_STR_EQ(ctx.last_error, "VM error: unbound variable in set!");
@@ -7634,7 +7636,7 @@ TEST(old_record_set_to_nursery_object_survives_minor_gc)
     ASSERT(is_in_nursery(fresh));
     // store(0) is a cached cell: nothing here allocates.
     unsigned args[5] = {rec, rtd, store(0), fresh, who};
-    ASSERT(apply_primitive_argv(PRECORDSET, 5, args) == fresh);
+    ASSERT(apply_primitive_argv(PRECORDSET, 5, args) == CELL_UNSPECIFIC);
     // Nothing else refers to the pair now: no root, only the old record.
     unsigned majors = ctx.major_gc_count;
     unsigned minors = ctx.minor_gc_count;

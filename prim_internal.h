@@ -656,6 +656,7 @@ static inline file_port *file_port_new(FILE *file, bool binary, bool input,
     port->binary = binary;
     port->input = input;
     port->owns_file = owns_file;
+    port->filename = NULL;
     file_port_register(port);
     return port;
 }
@@ -708,8 +709,12 @@ static inline unsigned open_file_port(const char *filename, const char *mode,
         note_error_kind("file");
         return TOK_ERROR;
     }
-    return make_file_port_cell(f, strchr(mode, 'b') != NULL,
-                               type == BT_INPORT, true, type, name);
+    unsigned port = make_file_port_cell(f, strchr(mode, 'b') != NULL,
+                                        type == BT_INPORT, true, type, name);
+    // The name is only for printing the port; without memory it goes unnamed.
+    if (port != TOK_ERROR)
+        GET_FILE_PORT_PTR(port)->filename = strdup(filename);
+    return port;
 }
 
 static inline bool flush_file_port(FILE *fport, const char *name)

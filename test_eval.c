@@ -5384,7 +5384,8 @@ TEST(compiled_quasiquote_allows_data_in_unquote_expression)
     PASS();
 }
 
-TEST(compiled_local_set_returns_assigned_value)
+// As in MIT, set! returns the variable's previous value.
+TEST(compiled_local_set_returns_previous_value)
 {
     unsigned env = default_environment();
     GC_GUARD;
@@ -5394,7 +5395,7 @@ TEST(compiled_local_set_returns_assigned_value)
         "  (define local-set-result (lambda (x) (set! x 2))) "
         "  (local-set-result 1))",
         env);
-    ASSERT(is_int(result, 2));
+    ASSERT(is_int(result, 1));
     PASS();
 }
 
@@ -7124,7 +7125,7 @@ TEST(eval_calls_bytecode_closure_with_stack_locals)
     ASSERT(define_result != TOK_ERROR);
 
     unsigned result = eval_string("(bytecode-local-set 1)", env);
-    ASSERT(is_int(result, 2));
+    ASSERT(is_int(result, 1)); // set! returns the previous value
     PASS();
 }
 
@@ -9138,7 +9139,7 @@ int main(void)
     RUN_TEST(compiled_legacy_macro_rejects_circular_invocation);
     RUN_TEST(compiled_quasiquote_rejects_malformed_subforms);
     RUN_TEST(compiled_quasiquote_allows_data_in_unquote_expression);
-    RUN_TEST(compiled_local_set_returns_assigned_value);
+    RUN_TEST(compiled_local_set_returns_previous_value);
     RUN_TEST(compiled_call_with_values_accepts_zero_values);
     RUN_TEST(compiled_call_with_values_zero_values_to_list);
     RUN_TEST(compiled_callcc_accepts_multiple_values);

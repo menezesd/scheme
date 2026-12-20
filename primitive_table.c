@@ -20,6 +20,7 @@
 //   OWN_ARITY  reports a wrong argument count itself, with its own message
 //   BOOTSTRAP  bound only while the stdlib loads, not in default_environment
 //   FIXNUM_ARGS accepts tagged fixnum arguments (the engines may skip boxing)
+//   UNSPEC     called for its effect; returns the unspecific object
 // test_context checks that every id has a well-formed entry.
 
 #define PRIM(name, min, max, flags) {name, min, max, flags, NULL}
@@ -33,6 +34,7 @@
 #define OWN_ARITY PRIM_OWN_ARITY
 #define BOOTSTRAP PRIM_BOOTSTRAP
 #define FIXNUM_ARGS PRIM_FIXNUM_ARGS
+#define UNSPEC PRIM_UNSPECIFIC
 
 const primitive_info primitive_table[PRIM_COUNT] = {
     // Arithmetic
@@ -92,8 +94,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PCDDADR] = PRIM("cddadr", 1, 1, NO_ALLOC | FIXNUM_ARGS),
     [PCDDDAR] = PRIM("cdddar", 1, 1, NO_ALLOC | FIXNUM_ARGS),
     [PCDDDDR] = PRIM("cddddr", 1, 1, NO_ALLOC | FIXNUM_ARGS),
-    [PSETCAR] = PRIM("set-car!", 2, 2, NO_ALLOC | FIXNUM_ARGS),
-    [PSETCDR] = PRIM("set-cdr!", 2, 2, NO_ALLOC | FIXNUM_ARGS),
+    [PSETCAR] = PRIM("set-car!", 2, 2, NO_ALLOC | FIXNUM_ARGS | UNSPEC),
+    [PSETCDR] = PRIM("set-cdr!", 2, 2, NO_ALLOC | FIXNUM_ARGS | UNSPEC),
     [PLIST] = PRIM("list", 0, ANY, PURE | FIXNUM_ARGS),
     [PLENGTH] = PRIM("length", 1, 1, FOLD | FIXNUM_ARGS),
     [PAPPEND] = PRIM("append", 0, ANY, PURE | FIXNUM_ARGS),
@@ -128,17 +130,17 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PINEXACTP] = PRIM("inexact?", 1, 1, NO_ALLOC | FIXNUM_ARGS),
 
     // I/O
-    [PDISPLAY] = PRIM("display", 1, 2, 0),
-    [PWRITE] = PRIM("write", 1, 2, 0),
-    [PWRITESHARED] = PRIM("write-shared", 1, 2, 0),
-    [PWRITESIMPLE] = PRIM("write-simple", 1, 2, 0),
-    [PNEWLINE] = PRIM("newline", 0, 1, 0),
+    [PDISPLAY] = PRIM("display", 1, 2, UNSPEC),
+    [PWRITE] = PRIM("write", 1, 2, UNSPEC),
+    [PWRITESHARED] = PRIM("write-shared", 1, 2, UNSPEC),
+    [PWRITESIMPLE] = PRIM("write-simple", 1, 2, UNSPEC),
+    [PNEWLINE] = PRIM("newline", 0, 1, UNSPEC),
     [PREAD] = PRIM("read", 0, 1, 0),
     [PREADCHAR] = PRIM("read-char", 0, 1, 0),
     [PREADCHARNOHANG] = PRIM("read-char-no-hang", 0, 1, 0),
     [PUNREADCHAR] = PRIM("unread-char", 1, 2, 0),
     [PPEEKCHAR] = PRIM("peek-char", 0, 1, 0),
-    [PWRITECHAR] = PRIM("write-char", 1, 2, 0),
+    [PWRITECHAR] = PRIM("write-char", 1, 2, UNSPEC),
     [PEOFOBJECT] = PRIM("eof-object", 0, 0, 0),
     [PEOF] = PRIM("eof-object?", 1, 1, 0),
     [PCHARREADY] = PRIM("char-ready?", 0, 1, 0),
@@ -158,7 +160,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     // String operations
     [PSTRLEN] = PRIM("string-length", 1, 1, FOLD | FIXNUM_ARGS),
     [PSTRREF] = PRIM("string-ref", 2, 2, FOLD | FIXNUM_ARGS),
-    [PSTRSET] = PRIM("string-set!", 3, 3, FIXNUM_ARGS),
+    [PSTRSET] = PRIM("string-set!", 3, 3, FIXNUM_ARGS | UNSPEC),
     [PSTRAPP] = PRIM("string-append", 0, ANY, PURE | FIXNUM_ARGS),
     [PSUBSTR] = PRIM("substring", 1, 3, FIXNUM_ARGS),
     [PSTRSLICE] = PRIM("string-slice", 1, 3, FIXNUM_ARGS),
@@ -171,7 +173,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PSTRCOPY] = PRIM("string-copy", 1, 3, FIXNUM_ARGS),
     [PSTR2LIST] = PRIM("string->list", 1, 3, FIXNUM_ARGS),
     [PLIST2STR] = PRIM("list->string", 1, 1, FIXNUM_ARGS),
-    [PSTRFILL] = PRIM("string-fill!", 2, 4, FIXNUM_ARGS),
+    [PSTRFILL] = PRIM("string-fill!", 2, 4, FIXNUM_ARGS | UNSPEC),
     [PSTRNFD] = PRIM("string-normalize-nfd", 1, 1, FIXNUM_ARGS),
     [PSTRNFC] = PRIM("string-normalize-nfc", 1, 1, FIXNUM_ARGS),
     [PSTRNFKD] = PRIM("string-normalize-nfkd", 1, 1, FIXNUM_ARGS),
@@ -225,9 +227,9 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PMAKEVEC] = PRIM("make-vector", 1, 2, FIXNUM_ARGS),
     [PVECTOR] = PRIM("vector", 0, ANY, FIXNUM_ARGS),
     [PVECREF] = PRIM("vector-ref", 2, 2, FIXNUM_ARGS),
-    [PVECSET] = PRIM("vector-set!", 3, 3, FIXNUM_ARGS),
+    [PVECSET] = PRIM("vector-set!", 3, 3, FIXNUM_ARGS | UNSPEC),
     [PVECLEN] = PRIM("vector-length", 1, 1, FIXNUM_ARGS),
-    [PVECFILL] = PRIM("vector-fill!", 2, 4, FIXNUM_ARGS),
+    [PVECFILL] = PRIM("vector-fill!", 2, 4, FIXNUM_ARGS | UNSPEC),
     [PLIST2VEC] = PRIM("list->vector", 1, 1, FIXNUM_ARGS),
     [PVEC2LIST] = PRIM("vector->list", 1, 3, FIXNUM_ARGS),
 
@@ -254,7 +256,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     // Random numbers (SRFI-27)
     [PRANDOMINTEGER] = PRIM("random-integer", 1, 1, 0),
     [PRANDOMREAL] = PRIM("random-real", 0, 0, 0),
-    [PRANDOMSEED] = PRIM("random-seed!", 1, 1, 0),
+    [PRANDOMSEED] = PRIM("random-seed!", 1, 1, UNSPEC),
 
     // Process control (exit is a Scheme wrapper in stdlib.scm that runs
     // dynamic-wind after-thunks first; this is the raw primitive behind it)
@@ -270,7 +272,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     // Bytevector operations
     [PMAKEBYTEVEC] = PRIM("make-bytevector", 1, 2, FIXNUM_ARGS),
     [PBYTEVECREF] = PRIM("bytevector-u8-ref", 2, 2, FIXNUM_ARGS),
-    [PBYTEVECSET] = PRIM("bytevector-u8-set!", 3, 3, FIXNUM_ARGS),
+    [PBYTEVECSET] = PRIM("bytevector-u8-set!", 3, 3, FIXNUM_ARGS | UNSPEC),
     [PBYTEVECLEN] = PRIM("bytevector-length", 1, 1, FIXNUM_ARGS),
     [PBYTEVECCOPY] = PRIM("bytevector-copy", 1, 3, FIXNUM_ARGS),
     [PBYTEVECCOPYTO] = PRIM("bytevector-copy!", 3, 5, FIXNUM_ARGS),
@@ -288,9 +290,9 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [POPENBINARYOUTPUT] = PRIM("open-binary-output-file", 1, 1, 0),
     [PREADBYTEVEC] = PRIM("read-bytevector", 2, 2, 0),
     [PREADBYTEVECINTO] = PRIM("read-bytevector!", 2, 4, 0),
-    [PWRITEBYTEVEC] = PRIM("write-bytevector", 2, 4, 0),
+    [PWRITEBYTEVEC] = PRIM("write-bytevector", 2, 4, UNSPEC),
     [PREADSTRING] = PRIM("read-string", 1, 2, 0),
-    [PWRITESTRING] = PRIM("write-string", 1, 4, 0),
+    [PWRITESTRING] = PRIM("write-string", 1, 4, UNSPEC),
     [PU8READY] = PRIM("u8-ready?", 0, 1, 0),
     [PPEEKU8] = PRIM("peek-u8", 0, 1, 0),
 
@@ -364,11 +366,11 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PSTRINGPORTP] = PRIM("string-port?", 1, 1, 0),
 
     // Internal port setters
-    [PSETCURRENTINPUT] = PRIM("set-current-input-port!", 1, 1, 0),
-    [PSETCURRENTOUTPUT] = PRIM("set-current-output-port!", 1, 1, 0),
-    [PSETCURRENTERROR] = PRIM("set-current-error-port!", 1, 1, 0),
+    [PSETCURRENTINPUT] = PRIM("set-current-input-port!", 1, 1, UNSPEC),
+    [PSETCURRENTOUTPUT] = PRIM("set-current-output-port!", 1, 1, UNSPEC),
+    [PSETCURRENTERROR] = PRIM("set-current-error-port!", 1, 1, UNSPEC),
     [PCURRENTERROR] = PRIM("current-error-port", 0, 0, 0),
-    [PFLUSHOUTPUT] = PRIM("flush-output-port", 0, 1, 0),
+    [PFLUSHOUTPUT] = PRIM("flush-output-port", 0, 1, UNSPEC),
     [PCURRENTSECOND] = PRIM("current-second", 0, 0, 0),
     [PCURRENTJIFFY] = PRIM("current-jiffy", 0, 0, 0),
     [PJIFFIESPERSECOND] = PRIM("jiffies-per-second", 0, 0, 0),
@@ -387,11 +389,11 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PMAKEEQUALHASHTABLE] = PRIM("make-equal-hash-table", 0, 1, FIXNUM_ARGS),
     [PHASHTABLEP] = PRIM("hash-table?", 1, 1, FIXNUM_ARGS),
     [PHASHTABLEREF] = PRIM("hash-table-ref", 2, 3, FIXNUM_ARGS),
-    [PHASHTABLESET] = PRIM("hash-table-set!", 3, 3, FIXNUM_ARGS),
+    [PHASHTABLESET] = PRIM("hash-table-set!", 3, 3, FIXNUM_ARGS | UNSPEC),
     [PHASHTABLEDELETE] = PRIM("hash-table-delete!", 2, 2, FIXNUM_ARGS),
     [PHASHTABLEEXISTS] = PRIM("hash-table-exists?", 2, 2, FIXNUM_ARGS),
     [PHASHTABLESIZE] = PRIM("hash-table-size", 1, 1, FIXNUM_ARGS),
-    [PHASHTABLECLEAR] = PRIM("hash-table-clear!", 1, 1, FIXNUM_ARGS),
+    [PHASHTABLECLEAR] = PRIM("hash-table-clear!", 1, 1, FIXNUM_ARGS | UNSPEC),
     [PHASHTABLEKEYS] = PRIM("hash-table-keys", 1, 1, FIXNUM_ARGS),
     [PHASHTABLEVALUES] = PRIM("hash-table-values", 1, 1, FIXNUM_ARGS),
     [PHASHTABLEALIST] = PRIM("hash-table->alist", 1, 1, FIXNUM_ARGS),
@@ -421,7 +423,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PRECORDTYPEDESCRIPTOR] = PRIM_AS("%record-type-descriptor", 1, 1, 0,
                                       "record-type-descriptor"),
     [PRECORDREF] = PRIM("%record-ref", 4, 4, 0),
-    [PRECORDSET] = PRIM("%record-set!", 5, 5, 0),
+    [PRECORDSET] = PRIM("%record-set!", 5, 5, UNSPEC),
     [PREGISTERBUILTINRECORDTYPE] =
         PRIM("%register-builtin-record-type!", 2, 2, 0),
 
@@ -458,7 +460,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PSTRAFFIX] = PRIM("%string-affix?", 3, 3, BOOTSTRAP),
     [PVECRANGETOSTR] = PRIM("%vector-range->string", 3, 3, BOOTSTRAP),
     [PVECAPPEND] = PRIM("%vector-append", 0, ANY, BOOTSTRAP),
-    [PVECCOPYRANGE] = PRIM("%vector-copy-range!", 5, 5, BOOTSTRAP | NO_ALLOC),
+    [PVECCOPYRANGE] = PRIM("%vector-copy-range!", 5, 5, BOOTSTRAP | NO_ALLOC | UNSPEC),
     [PVECSLICE] = PRIM("%vector-slice", 3, 3, BOOTSTRAP),
     [PBYTEVECCOLLECTCHUNKS] = PRIM("%bytevector-collect-chunks", 1, 1, BOOTSTRAP),
     [PBYTEVECPREPENDCHUNKS] = PRIM("%bytevector-prepend-chunks", 2, 2, BOOTSTRAP),
