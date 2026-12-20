@@ -9375,6 +9375,18 @@
       "abbd"
       (let ((s (string-copy "abcd"))) (substring-fill! s 1 3 #\b) s))
 
+(test "string escapes use MIT's lower-case hex and escape format characters"
+      "\"\\x1;\\x1b;\\x7f;λ\\x200b;　\\x85;\""
+      (write-to-string
+       (string (integer->char 1) (integer->char 27) (integer->char 127) #\λ
+               (integer->char #x200B) (integer->char #x3000)
+               (integer->char #x85))))
+(test "make-vector fills with #f by default, as in MIT" #(#f #f) (make-vector 2))
+(test "distinct NaNs are not eqv?, the same NaN object is"
+      '(#f #t #f)
+      (let ((x (/ 0. 0.)))
+        (list (eqv? x (- x)) (eqv? x x) (eqv? 0. -0.))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

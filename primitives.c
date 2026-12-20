@@ -975,10 +975,16 @@ bool values_eqv(unsigned arg1, unsigned arg2)
         bignum *b = get_bignum(arg2);
         return a && b && bn_cmp(a, b) == 0;
     }
-    case BT_INEXACT:
-        // Bit equality: distinguishes 0.0 from -0.0, treats nan as eqv to
-        // itself
-        return CELL_ID(arg1) == CELL_ID(arg2);
+    case BT_INEXACT: {
+        // Bit equality distinguishes 0.0 from -0.0. As in MIT, two NaNs are
+        // eqv only when they are the same object (values_eq above).
+        if (CELL_ID(arg1) != CELL_ID(arg2))
+            return false;
+        double d;
+        int64_t bits = CELL_ID(arg1);
+        memcpy(&d, &bits, sizeof d);
+        return !isnan(d);
+    }
     case BT_RATIONAL:
     case BT_COMPLEX:
         return values_eqv(CELL_CAR(arg1), CELL_CAR(arg2)) &&

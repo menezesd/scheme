@@ -35,6 +35,8 @@ PRELUDE = """\
 # reported as the symbol error in every implementation rather than dropping
 # one of them into a REPL.
 PROBES = [
+    "(list (make-vector 2) (let ((x (/ 0. 0.))) (list (eqv? x x) (eqv? x (- x)))))",
+    "(write-to-string (string (integer->char 1) (integer->char 27) (integer->char 127) (integer->char 955) (integer->char 8203) (integer->char 12288) (integer->char 133)))",
     "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (car 1)))))",
     "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (cdr '())))))",
     "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (set-car! '() 1)))))",

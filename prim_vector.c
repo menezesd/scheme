@@ -130,7 +130,8 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
 {
     switch (prim_id) {
     case PMAKEVEC: {
-        unsigned fill = (argc == 2) ? argv[1] : 0;
+        // MIT fills with #f when no fill is given.
+        unsigned fill = (argc == 2) ? argv[1] : CELL_ATOM_FALSE;
         return make_filled_vector(argv[0], fill, "make-vector");
     }
     case PVECTOR: {

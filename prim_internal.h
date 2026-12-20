@@ -1471,6 +1471,7 @@ uint32_t unicode_upcase(uint32_t code);
 uint32_t unicode_downcase(uint32_t code);
 bool unicode_is_cased(uint32_t code);
 bool unicode_is_plain_graphic(uint32_t code);
+bool unicode_writes_literally(uint32_t code);
 bool unicode_is_case_ignorable(uint32_t code);
 bool unicode_full_foldcase(uint32_t code, const uint32_t **mapping,
                            size_t *length);

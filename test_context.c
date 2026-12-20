@@ -1416,7 +1416,7 @@ TEST(writer_escapes_control_strings_with_scalar_escape)
 
     write_obj_port(s, mem);
     fclose(mem);
-    ASSERT_STR_EQ(buf, "\"a\\x01;\\x7F;b\"");
+    ASSERT_STR_EQ(buf, "\"a\\x1;\\x7f;b\""); // as MIT writes them
     free(buf);
     PASS();
 }

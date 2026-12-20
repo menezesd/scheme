@@ -119,6 +119,18 @@ bool unicode_is_plain_graphic(uint32_t code)
                                   UNICODE_GRAPHIC_RANGES_COUNT, code);
 }
 
+// Written as itself inside a string literal, as MIT does: a graphic
+// character or a space separator (Zs: White_Space from U+00A0, less the line
+// and paragraph separators).
+bool unicode_writes_literally(uint32_t code)
+{
+    if (unicode_is_plain_graphic(code))
+        return true;
+    return code >= 0xA0 && code != 0x2028 && code != 0x2029 &&
+           unicode_range_contains(unicode_whitespace_ranges,
+                                  UNICODE_WHITESPACE_RANGES_COUNT, code);
+}
+
 bool unicode_is_cased(uint32_t code)
 {
     return unicode_range_contains(unicode_cased_ranges,

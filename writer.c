@@ -656,6 +656,8 @@ static void mark_shared_inner(unsigned s)
 // Forward declaration
 static void write_obj_fp(unsigned s, bool with_quotes, FILE *fp);
 
+bool unicode_writes_literally(uint32_t code); // prim_char.c
+
 // Write s between delim characters (" for strings, | for symbols), escaping
 // the delimiter, backslash and control characters.
 static void write_escaped(FILE *fp, const char *s, char delim)
@@ -664,19 +666,33 @@ static void write_escaped(FILE *fp, const char *s, char delim)
     const unsigned char *start = (const unsigned char *)s;
     const unsigned char *p = start;
     for (; *p; p++) {
-        // U+0080..U+009F (C1 controls) are UTF-8 C2 80..C2 9F.
-        bool c1 = p[0] == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F;
-        if (!c1 && *p >= 0x20 && *p != 0x7f && *p != '\\' &&
+        // A non-ASCII character is written as itself when it is graphic or
+        // a space separator, as MIT does, and as a hex escape otherwise
+        // (C1 controls, format characters, line separators, ...).
+        if (*p >= 0x80) {
+            size_t width = scheme_utf8_sequence_length(*p);
+            size_t offset = 0;
+            uint32_t code;
+            if (width < 2 ||
+                !scheme_utf8_decode_next((const char *)p, width, &offset,
+                                         &code, NULL) ||
+                unicode_writes_literally(code)) {
+                if (width > 1)
+                    p += width - 1;
+                continue;
+            }
+            if (p != start)
+                fwrite(start, 1, (size_t)(p - start), fp);
+            fprintf(fp, "\\x%x;", (unsigned)code);
+            p += width - 1;
+            start = p + 1;
+            continue;
+        }
+        if (*p >= 0x20 && *p != 0x7f && *p != '\\' &&
             *p != (unsigned char)delim)
             continue;
         if (p != start)
             fwrite(start, 1, (size_t)(p - start), fp);
-        if (c1) {
-            fprintf(fp, "\\x%X;", (unsigned)p[1]);
-            p++;
-            start = p + 1;
-            continue;
-        }
         switch (*p) {
         case '\\':
             fputs("\\\\", fp);
@@ -701,7 +717,7 @@ static void write_escaped(FILE *fp, const char *s, char delim)
                 fputc('\\', fp);
                 fputc(delim, fp);
             } else {
-                fprintf(fp, "\\x%02X;", *p);
+                fprintf(fp, "\\x%x;", *p);
             }
             break;
         }
