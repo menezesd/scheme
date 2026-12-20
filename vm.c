@@ -921,7 +921,8 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
     if (!list_length_checked(args, &argc, "closure arguments"))
         return TOK_ERROR;
 
-    if (code->has_rest ? argc < code->arity : argc != code->arity) {
+    if ((code->has_rest ? argc < code->arity : argc != code->arity) ||
+        (code->optional_max_plus_one && argc >= code->optional_max_plus_one)) {
         char message[256];
         format_arity_error(message, sizeof(message), closure, argc,
                            code->arity, code->has_rest);
@@ -1663,11 +1664,30 @@ void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc,
 {
     char repr[160];
     format_object_repr(repr, sizeof(repr), proc);
-    snprintf(buf, size,
-             "The procedure %s has been called with %u argument%s; it "
-             "requires %s%u argument%s.",
-             repr, argc, argc == 1 ? "" : "s", rest ? "at least " : "exactly ",
-             required, required == 1 ? "" : "s");
+    unsigned optional_max = 0;
+    bool bounded_optional = false;
+    if (is_bytecode_closure_object(proc)) {
+        const code_object *code = GET_CLOSURE_CODE(proc);
+        if (code->optional_max_plus_one) {
+            optional_max = code->optional_max_plus_one - 1;
+            bounded_optional = true;
+        }
+    } else if (IS_FUNCTION(proc)) {
+        bounded_optional = lowered_optional_max_arity(car(proc), &optional_max);
+    }
+    if (bounded_optional) {
+        snprintf(buf, size,
+                 "The procedure %s has been called with %u argument%s; it "
+                 "requires between %u and %u arguments.",
+                 repr, argc, argc == 1 ? "" : "s", required, optional_max);
+    } else {
+        snprintf(buf, size,
+                 "The procedure %s has been called with %u argument%s; it "
+                 "requires %s%u argument%s.",
+                 repr, argc, argc == 1 ? "" : "s",
+                 rest ? "at least " : "exactly ", required,
+                 required == 1 ? "" : "s");
+    }
 }
 
 // A call with the wrong number of arguments. Out of line and cold, so the
@@ -2293,6 +2313,10 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             return;
         }
         if (code->has_rest && argc < code->arity) {
+            vm_arity_error(vm, fn, argc, code);
+            return;
+        }
+        if (code->optional_max_plus_one && argc >= code->optional_max_plus_one) {
             vm_arity_error(vm, fn, argc, code);
             return;
         }

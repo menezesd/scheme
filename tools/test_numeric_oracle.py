@@ -87,6 +87,16 @@ def iota_cases():
         step = rng.getrandbits(rng.randrange(1, 600)) * rng.choice((-1, 0, 1))
         expected = sum(start + i * step for i in range(count))
         cases.append((f"(apply + (iota {count} {start} {step}))", expected))
+    # A weighted sum checks ordering, and these small operands exercise the
+    # native fixnum path rather than almost always taking the bignum fallback.
+    for _ in range(300):
+        count = rng.randrange(65)
+        start = rng.choice((rng.randrange(-100000, 100001),
+                            -(1 << 30), (1 << 30) - 1))
+        step = rng.randrange(-1000, 1001)
+        expected = sum((i + 1) * (start + i * step) for i in range(count))
+        cases.append((f"(apply + (map * (iota {count} {start} {step}) "
+                      f"(iota {count} 1)))", expected))
     return cases
 
 
@@ -168,6 +178,84 @@ def float_cases(rng):
     ratios.extend(exact_rounding_cases())
     return [(f"(exact->inexact {ratio})", ratio_float(ratio))
             for ratio in ratios]
+
+
+def integer_float_cases(rng):
+    """Check direct integer conversion, including discarded guard bits."""
+    values = []
+    for _ in range(300):
+        bits = rng.randrange(1, 1100)
+        value = rng.getrandbits(bits) | (1 << (bits - 1))
+        values.extend((value, -value))
+    for exponent in (53, 54, 63, 64, 95, 127, 511, 1023, 1024):
+        # Midpoints between adjacent binary64 values at each scale, and
+        # their immediate integer neighbours, exercise ties-to-even.
+        half_ulp = 1 << max(0, exponent - 53)
+        for base in (1 << exponent, (1 << exponent) + 2 * half_ulp):
+            for delta in (-1, 0, 1):
+                value = base + half_ulp + delta
+                values.extend((value, -value))
+    return [(f"(exact->inexact {value})", ratio_float(value))
+            for value in values]
+
+
+def comparison_cases(rng):
+    """Compare exact rationals and binary64 values without rounding either."""
+    cases = []
+
+    def add(left_text, right_text, left, right):
+        # Check both argument orders to exercise sign and operand reversal.
+        expected = (int(left == right) + 2 * int(left < right) +
+                    4 * int(left > right) + 8 * int(right < left) +
+                    16 * int(right > left))
+        expression = (
+            f"(let ((a {left_text}) (b {right_text})) "
+            "(+ (if (= a b) 1 0) (if (< a b) 2 0) "
+            "(if (> a b) 4 0) (if (< b a) 8 0) (if (> b a) 16 0)))")
+        cases.append((expression, expected))
+
+    for _ in range(250):
+        bits = rng.randrange(64, 800)
+        denominator = rng.getrandbits(bits) | 1
+        numerator = rng.getrandbits(bits) * rng.choice((-1, 1))
+        left = fractions.Fraction(numerator, denominator)
+        right = fractions.Fraction(numerator + rng.choice((-1, 0, 1)),
+                                   denominator)
+        add(str(left), str(right), left, right)
+
+    # Consecutive Fibonacci ratios have different large denominators and
+    # cross products differing by exactly one, so high limbs cannot decide
+    # the comparison until every lower limb has been examined.
+    fib = [1, 1]
+    while len(fib) < 1400:
+        fib.append(fib[-1] + fib[-2])
+    for index in range(80, 1398, 11):
+        left = fractions.Fraction(fib[index], fib[index + 1])
+        right = fractions.Fraction(fib[index + 1], fib[index + 2])
+        add(str(left), str(right), left, right)
+        add(str(-left), str(-right), -left, -right)
+
+    # Rational/integer comparisons have a separate streamed-product path.
+    # Place the fraction one denominator unit either side of the integer.
+    for _ in range(150):
+        denominator = rng.getrandbits(rng.randrange(64, 800)) | 1
+        integer = rng.getrandbits(rng.randrange(64, 800)) + 1
+        integer *= rng.choice((-1, 1))
+        value = fractions.Fraction(integer * denominator + rng.choice((-1, 1)),
+                                   denominator)
+        add(str(value), str(integer), value, integer)
+
+    for _ in range(250):
+        while True:
+            value = struct.unpack(">d", rng.getrandbits(64).to_bytes(8, "big"))[0]
+            if math.isfinite(value):
+                break
+        exact = fractions.Fraction.from_float(value)
+        delta = fractions.Fraction(rng.choice((-1, 0, 1)),
+                                   exact.denominator * (1 << 60))
+        neighbour = exact + delta
+        add(str(neighbour), repr(value), neighbour, exact)
+    return cases
 
 
 def float_text_cases(rng):
@@ -288,6 +376,44 @@ def inexact_complex_cases(rng):
     return cases
 
 
+def complex_quotient_cases():
+    """Compare complex division to exact rational component arithmetic."""
+    rng = random.Random(46833)
+    cases = []
+    for _ in range(400):
+        values = [math.ldexp(rng.uniform(-1, 1), rng.randrange(-900, 901))
+                  for _ in range(4)]
+        a, b, c, d = map(fractions.Fraction.from_float, values)
+        denominator = c * c + d * d
+        if not denominator:
+            continue
+        parts = ((a * c + b * d) / denominator,
+                 (b * c - a * d) / denominator)
+        z = (f"(/ (make-rectangular {values[0]!r} {values[1]!r}) "
+             f"(make-rectangular {values[2]!r} {values[3]!r}))")
+        for accessor, part in zip(("real-part", "imag-part"), parts):
+            expected = ratio_float(part)
+            # Relative error avoids demanding correct rounding while still
+            # catching lost components. Skip overflow and near-underflow.
+            if not math.isfinite(expected) or not 1e-290 < abs(expected) < 1e290:
+                continue
+            expression = (f"(if (< (abs (- (/ ({accessor} {z}) "
+                          f"{expected!r}) 1.0)) 1e-12) 1 0)")
+            cases.append((expression, 1))
+    # Adjacent real components make the imaginary numerator the difference
+    # of two nearly equal products. Compute that difference exactly.
+    for _ in range(150):
+        c, d = rng.uniform(0.5, 2), rng.uniform(0.5, 2)
+        a, b = math.nextafter(c, math.inf), d
+        A, B, C, D = map(fractions.Fraction.from_float, (a, b, c, d))
+        expected = float((B * C - A * D) / (C * C + D * D))
+        z = f"(/ (make-rectangular {a!r} {b!r}) (make-rectangular {c!r} {d!r}))"
+        expression = (f"(if (< (abs (- (/ (imag-part {z}) {expected!r}) "
+                      "1.0)) 1e-12) 1 0)")
+        cases.append((expression, 1))
+    return cases
+
+
 def rational_sqrt_cases():
     """Finite nonsquare ratios follow sqrt of their rounded binary64 value."""
     rng = random.Random(2194)
@@ -305,6 +431,105 @@ def rational_sqrt_cases():
         ratios.append(value)
     return [(f"(inexact (sqrt {value.numerator}/{value.denominator}))",
              math.sqrt(float(value))) for value in ratios]
+
+
+def large_integer_sqrt_rounding_cases():
+    """A nonzero square-root remainder must break binary64 midpoint ties."""
+    cases = []
+    for exponent in (512, 600, 800, 1000, 1023):
+        base = 1 << exponent
+        ulp = 1 << (exponent - 52)
+        for offset in (0, 1):
+            lower = base + offset * ulp
+            midpoint = lower + ulp // 2
+            # The exact square roots lie strictly on opposite sides of the
+            # midpoint, even though their integer square roots differ by one.
+            for adjustment, expected in ((-1, lower), (1, lower + ulp)):
+                value = midpoint * midpoint + adjustment
+                cases.append((f"(sqrt {value})", float(expected)))
+                # A non-integer rational exercises the separate scaled
+                # rational square-root path at the same midpoint.
+                numerator = 3 * midpoint * midpoint + adjustment
+                cases.append((f"(sqrt {numerator}/3)", float(expected)))
+    # At the top of binary64, the upper neighbor is infinity. Values just
+    # below the overflow midpoint must still round to the largest finite.
+    midpoint = (1 << 1024) - (1 << 970)
+    for adjustment, expected in ((-1, sys.float_info.max), (1, math.inf)):
+        value = midpoint * midpoint + adjustment
+        cases.append((f"(sqrt {value})", expected))
+        numerator = 3 * midpoint * midpoint + adjustment
+        cases.append((f"(sqrt {numerator}/3)", expected))
+    return cases
+
+
+def tiny_rational_sqrt_rounding_cases():
+    """Check midpoint rounding through the normal/subnormal and zero seams."""
+    cases = []
+    for exponent in (600, 800, 1000, 1022, 1023, 1073, 1074):
+        base = fractions.Fraction(1, 1 << exponent)
+        ulp = fractions.Fraction(1, 1 << min(exponent + 52, 1074))
+        midpoint = base + ulp / 2
+        epsilon = ulp * ulp / 3
+        for adjustment, expected in ((-1, base), (1, base + ulp)):
+            value = midpoint * midpoint + adjustment * epsilon
+            cases.append((f"(sqrt {value.numerator}/{value.denominator})",
+                          float(expected)))
+    midpoint = fractions.Fraction(1, 1 << 1075)
+    epsilon = fractions.Fraction(1, 3 * (1 << 2200))
+    for adjustment, expected in ((-1, 0.0), (1, math.ldexp(1.0, -1074))):
+        value = midpoint * midpoint + adjustment * epsilon
+        cases.append((f"(sqrt {value.numerator}/{value.denominator})", expected))
+    return cases
+
+
+def extreme_rational_sqrt_cases():
+    """Generate extreme ratios checked against exact rounding intervals."""
+    rng = random.Random(67034)
+    cases = []
+    for _ in range(160):
+        denominator = (rng.getrandbits(60) | 1) << rng.randrange(1200, 2350)
+        numerator = rng.getrandbits(80) | 1
+        value = fractions.Fraction(numerator, denominator)
+        cases.append((f"(inexact (sqrt {value.numerator}/{value.denominator}))",
+                      ("sqrt", value)))
+    for _ in range(160):
+        denominator = rng.getrandbits(rng.randrange(30, 300)) | 1
+        bits = denominator.bit_length() + rng.randrange(1024, 2043)
+        numerator = rng.getrandbits(bits) | (1 << (bits - 1))
+        value = fractions.Fraction(numerator, denominator)
+        cases.append((f"(inexact (sqrt {value.numerator}/{value.denominator}))",
+                      ("sqrt", value)))
+    return cases
+
+
+def extreme_integer_sqrt_cases():
+    """Check large integer roots against exact rounding intervals."""
+    rng = random.Random(17591)
+    cases = []
+    for _ in range(160):
+        bits = rng.randrange(1025, 2043)
+        value = rng.getrandbits(bits) | (1 << (bits - 1))
+        cases.append((f"(inexact (sqrt {value}))",
+                      ("sqrt", fractions.Fraction(value))))
+    return cases
+
+
+def sqrt_matches_exact_interval(value, result):
+    """Compare value to squared midpoints around result, with ties to even."""
+    if not math.isfinite(result) or result < 0 or math.copysign(1, result) < 0:
+        return False
+    result_exact = fractions.Fraction.from_float(result)
+    previous = math.nextafter(result, -math.inf)
+    following = math.nextafter(result, math.inf)
+    if not math.isfinite(following):
+        return False  # These generated cases do not approach overflow.
+    lower = (fractions.Fraction(0) if result == 0 else
+             (fractions.Fraction.from_float(previous) + result_exact) / 2)
+    upper = (result_exact + fractions.Fraction.from_float(following)) / 2
+    lower_sq, upper_sq = lower * lower, upper * upper
+    even = (struct.unpack(">Q", float_bits(result))[0] & 1) == 0
+    return ((value > lower_sq or (value == lower_sq and even)) and
+            (value < upper_sq or (value == upper_sq and even)))
 
 
 def read_float(text):
@@ -327,8 +552,12 @@ def run(mode, cases, path):
                            f"{len(cases)} cases")
     for (expression, expected), actual in zip(cases, lines):
         try:
-            matches = (float_bits(read_float(actual)) == float_bits(expected)
-                       if isinstance(expected, float) else int(actual) == expected)
+            if isinstance(expected, tuple):
+                matches = sqrt_matches_exact_interval(expected[1], read_float(actual))
+            elif isinstance(expected, float):
+                matches = float_bits(read_float(actual)) == float_bits(expected)
+            else:
+                matches = int(actual) == expected
         except (ValueError, OverflowError):
             matches = False
         if not matches:
@@ -340,10 +569,14 @@ def run(mode, cases, path):
 def main():
     rng = random.Random(492105)
     cases = (integer_cases(rng) + iota_cases() + character_set_cases()
-             + gcd_cases(rng) + float_cases(rng)
+             + gcd_cases(rng) + float_cases(rng) + integer_float_cases(rng)
+             + comparison_cases(rng)
              + float_text_cases(rng)
              + complex_radix_cases(rng)
-             + inexact_complex_cases(rng) + rational_sqrt_cases())
+             + inexact_complex_cases(rng) + complex_quotient_cases()
+             + rational_sqrt_cases() + large_integer_sqrt_rounding_cases()
+             + tiny_rational_sqrt_rounding_cases() + extreme_rational_sqrt_cases()
+             + extreme_integer_sqrt_cases())
     source = "".join(f"(write {expression}) (newline)\n"
                      for expression, _ in cases)
     try:

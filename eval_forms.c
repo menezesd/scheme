@@ -158,7 +158,8 @@ bool handle_lambda(unsigned id, unsigned env, unsigned cont)
     gc_protect(&body);
     gc_protect(&env);
     gc_protect(&cont);
-    if (!lambda_params_valid(params)) {
+    if (!lower_optional_formals(&params, &body) ||
+        !lambda_params_valid(params)) {
         show_error("lambda: invalid formals");
         cps_signal_current_error(env, cont);
         return true;
@@ -292,6 +293,7 @@ bool handle_define(unsigned id, unsigned env, unsigned cont)
         gc_protect(&cont);
         if (!identifier_valid(name) || !body ||
             !list_length_checked(body, NULL, "define") ||
+            !lower_optional_formals(&params, &body) ||
             !lambda_params_valid(params)) {
             show_error("define: invalid syntax");
             cps_signal_current_error(env, cont);

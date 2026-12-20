@@ -83,6 +83,7 @@
 #include "env.h"
 #include "eval.h"
 #include "prim_internal.h" // make_string_copy
+#include "reader.h"
 #include "writer.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -834,21 +835,28 @@ static unsigned expand_lambda(unsigned expr, unsigned syn_env,
     gc_protect(&expr);
     gc_protect(&syn_env);
     if (!IS_PAIR(cdr(expr)) || !IS_PAIR(cddr(expr)) ||
-        !proper_list_silent(cddr(expr)) || !lambda_params_valid(cadr(expr)))
+        !proper_list_silent(cddr(expr)))
+        return with_core_head(expr, CF_LAMBDA, syn_env); // reported later
+    unsigned params = cadr(expr), source_body = cddr(expr);
+    gc_protect(&params);
+    gc_protect(&source_body);
+    if (!lower_optional_formals(&params, &source_body) ||
+        !lambda_params_valid(params))
         return with_core_head(expr, CF_LAMBDA, syn_env); // reported later
     bool expanded = false;
-    unsigned body = expand_procedure(cadr(expr), cddr(expr), syn_env,
+    unsigned body = expand_procedure(params, source_body, syn_env,
                                      bindings_out, &expanded);
     if (body == TOK_ERROR)
         return TOK_ERROR;
     gc_protect(&body);
+    reader_source_alias(source_body, body);
     unsigned head = expanded ? expanded_lambda_head(syn_env) : 0;
     if (!head)
         head = core_head_atom(car(expr), core_alias_cell(CF_LAMBDA), syn_env);
-    if (head == car(expr) && body == cddr(expr))
+    if (head == car(expr) && params == cadr(expr) && body == cddr(expr))
         return expr;
     gc_protect(&head);
-    unsigned rest = alloc_cons(cadr(expr), body);
+    unsigned rest = alloc_cons(params, body);
     gc_protect(&rest);
     return alloc_cons(head, rest);
 }
@@ -1057,11 +1065,18 @@ static unsigned expand_form_inner(unsigned expr, unsigned syn_env,
         gc_protect(&rest);
         if (IS_PAIR(target)) {
             if (!IS_ATOM(car(target)) || !cddr(expr) ||
-                !proper_list_silent(cddr(expr)) ||
-                !lambda_params_valid(cdr(target)))
+                !proper_list_silent(cddr(expr)))
                 return with_core_head(expr, form, syn_env); // reported later
+            unsigned params = cdr(target), source_body = cddr(expr);
+            gc_protect(&params);
+            gc_protect(&source_body);
+            if (!lower_optional_formals(&params, &source_body) ||
+                !lambda_params_valid(params))
+                return with_core_head(expr, form, syn_env); // reported later
+            if (params != cdr(target))
+                target = alloc_cons(car(target), params);
             bool expanded = false;
-            rest = expand_procedure(cdr(target), cddr(expr), syn_env,
+            rest = expand_procedure(params, source_body, syn_env,
                                     bindings_out, &expanded);
             unsigned lambda_head =
                 expanded ? expanded_lambda_head(syn_env) : 0;
@@ -1076,6 +1091,7 @@ static unsigned expand_form_inner(unsigned expr, unsigned syn_env,
                 // hold what is still needed, are rooted above.
                 gc_unprotect(2);
             }
+            gc_unprotect(2); // params and source_body are scoped to this arm
         } else {
             if (!IS_ATOM(target) || !IS_PAIR(cddr(expr)) || cdr(cddr(expr)))
                 return with_core_head(expr, form, syn_env); // malformed
@@ -3261,8 +3277,11 @@ static unsigned hygienize_lambda(unsigned tmpl, unsigned bindings)
         unsigned param = IS_PAIR(p) ? car(p) : p;
         if (identifier_valid(param)) {
             int64_t param_id = CELL_ID(param);
-            // Skip ellipsis - it's a macro template construct, not a real param
-            if (param_id == ctx.kw_ellipsis)
+            // Lambda-list markers, like ellipsis, are syntax rather than
+            // introduced bindings and must retain their identity.
+            if (param_id == ctx.kw_ellipsis ||
+                param_id == intern("#!optional") ||
+                param_id == intern("#!rest"))
                 continue;
             if (!is_pattern_var(param_id, bindings)) {
                 unsigned new_sym = do_gensym();
@@ -4299,7 +4318,20 @@ unsigned apply_syntax(unsigned transformer, unsigned input, unsigned use_env,
 
             if (bindings_out)
                 append_bindings_chain(bindings_out, produced_bindings);
-            return unwrap_protected(result, false);
+            unsigned output = unwrap_protected(result, false);
+            // named-lambda's body carries its name and source position from
+            // the reader; keep them when its syntax-rules output is a lambda.
+            static int64_t named_lambda_id = -1;
+            if (named_lambda_id < 0)
+                named_lambda_id = intern("named-lambda");
+            if (output != TOK_ERROR && IS_PAIR(input) && IS_ATOM(car(input)) &&
+                CELL_ID(car(input)) == named_lambda_id &&
+                IS_PAIR(cdr(input)) && IS_PAIR(cddr(input)) &&
+                IS_PAIR(output) && IS_ATOM(car(output)) &&
+                atom_core_form(CELL_ID(car(output))) == CF_LAMBDA &&
+                IS_PAIR(cdr(output)) && IS_PAIR(cddr(output)))
+                reader_source_alias(cddr(input), cddr(output));
+            return output;
         }
     }
 

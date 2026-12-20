@@ -5,6 +5,7 @@
 
 #include "bytecode.h"
 #include "prim_internal.h"
+#include "reader.h"
 
 static bool integer_predicate(unsigned arg)
 {
@@ -158,6 +159,10 @@ unsigned procedure_arity_value(unsigned proc)
         const code_object *code = GET_CLOSURE_CODE(proc);
         min = max = code->arity;
         bounded = !code->has_rest;
+        if (code->optional_max_plus_one) {
+            bounded = true;
+            max = code->optional_max_plus_one - 1;
+        }
     } else if (IS_FUNCTION(proc)) {
         unsigned tail;
         if (!pair_chain_length_and_tail(car(proc), &min, &tail)) {
@@ -166,6 +171,8 @@ unsigned procedure_arity_value(unsigned proc)
         }
         max = min;
         bounded = IS_NIL(tail);
+        if (!bounded)
+            bounded = lowered_optional_max_arity(car(proc), &max);
     } else if (IS_CONT(proc) || is_vm_continuation_object(proc)) {
         bounded = false;
     } else {

@@ -922,7 +922,7 @@ static double round_significand(uint64_t bits, unsigned discarded,
     return scalbn((double)significand, exponent);
 }
 
-double bn_to_double(const bignum *a)
+double bn_to_double_with_sticky(const bignum *a, bool fractional_sticky)
 {
     size_t length = bn_bit_length(a);
     if (length == 0)
@@ -938,7 +938,8 @@ double bn_to_double(const bignum *a)
         bits = (bits << LIMB_BITS) | a->limbs[i];
     bits = (bits << (LIMB_BITS - offset)) | (a->limbs[first] >> offset);
 
-    bool sticky = (a->limbs[first] & ((UINT64_C(1) << offset) - 1)) != 0;
+    bool sticky = fractional_sticky ||
+                  (a->limbs[first] & ((UINT64_C(1) << offset) - 1)) != 0;
     // The low bits matter only when the guard bit is set at an exact tie.
     unsigned guard = length > DBL_MANT_DIG;
     if (guard && (bits & 3) == 1)
@@ -947,6 +948,11 @@ double bn_to_double(const bignum *a)
 
     double result = round_significand(bits, guard, sticky, (int)drop + (int)guard);
     return a->sign ? -result : result;
+}
+
+double bn_to_double(const bignum *a)
+{
+    return bn_to_double_with_sticky(a, false);
 }
 
 bool bn_ratio_to_double(const bignum *a, const bignum *b, double *out)

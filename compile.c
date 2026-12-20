@@ -3504,7 +3504,7 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
 
     if (!body || !list_length_checked(body, NULL, "lambda"))
         return emit_syntax_error(cctx, "lambda: invalid syntax");
-    if (!lambda_params_valid(params))
+    if (!lower_optional_formals(&params, &body) || !lambda_params_valid(params))
         return emit_syntax_error(cctx, "lambda: invalid formals");
 
     // Build a dummy frame with parameters as vars, all bound to 0
@@ -3579,6 +3579,9 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     lambda_cctx->code->params = code_add_const(lambda_cctx->code, params);
     lambda_cctx->code->arity = arity;
     lambda_cctx->code->has_rest = has_rest;
+    unsigned optional_max;
+    if (has_rest && lowered_optional_max_arity(params, &optional_max))
+        lambda_cctx->code->optional_max_plus_one = optional_max + 1;
     // A self tail call compiled as a jump (or TRMC) re-enters with exactly
     // arity arguments, which would skip packing the rest list.
     if (has_rest)
@@ -4824,6 +4827,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         gc_protect(&body);
         if (!identifier_valid(name) || !body ||
             !list_length_checked(body, NULL, "define") ||
+            !lower_optional_formals(&params, &body) ||
             !lambda_params_valid(params))
             return emit_syntax_error(cctx, "define: invalid syntax");
 
@@ -5216,6 +5220,12 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
         *result = emit_syntax_error(cctx, "lambda: invalid syntax");
         return true;
     }
+    // Optional lambdas need their argument handling lowered before use.
+    // Let the ordinary closure path perform that lowering.
+    unsigned optional_max;
+    if (formals_have_optional(lambda_params) ||
+        lowered_optional_max_arity(lambda_params, &optional_max))
+        return false;
     unsigned param_count, rest_param;
     if (!lambda_params_validate(lambda_params, &param_count, &rest_param)) {
         *result = emit_syntax_error(cctx, "lambda: invalid formals");

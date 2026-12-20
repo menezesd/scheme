@@ -10,8 +10,9 @@ Skips cleanly (exit 0) when mit-scheme is not installed, so `make test-diff`
 stays usable on machines without it.
 """
 
-import os
+import itertools
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -109,6 +110,9 @@ PROBES = [
     '(map string->number \'("2@1" "1@1/2" "#e1@0" "#i2@0" "#x10@1" "1@2@3" "1@+i"))',
     "(list (make-polar 1/2 0) (make-polar +inf.0 0) (make-polar 0 1) (make-polar 0.0 -1) (make-polar 2 -0.0))",
     "(let ((r (expt 10 400))) (= (make-polar r 0) r))",
+    "(let ((n (expt 2 2000))) (list (angle 0) (angle 1/2) (angle n) (angle (/ 1 n)) (inexact? (angle (make-rectangular 3 0.0)))))",
+    "(let ((n (expt 2 2000))) (list (atan 0 0) (atan 0 1/2) (atan 0 n) (atan 0 (/ 1 n)) (inexact? (atan 0 1.0))))",
+    "(let* ((n (expt 2 2000)) (tiny (/ 1 n)) (negative (- tiny))) (list (zero? tiny) (positive? tiny) (negative? negative) (expt 0 tiny) (angle negative) (atan 0 negative)))",
     "(let ((x '#1=(1 #1#))) (eq? (cadr x) x))",
     "(let ((x '#1=#2=#(#1#))) (eq? (vector-ref x 0) x))",
     "(let-syntax ((identity (syntax-rules () ((_ x) x)))) (let ((x (identity '#1=(a b))) (y (identity '#1#))) (eq? x y)))",
@@ -148,6 +152,8 @@ PROBES = [
     "(/ 1/2+3/4i)",
     "(inexact->exact (make-rectangular 1/3 0.5))",
     "(inexact->exact (make-rectangular 0.5 1/3))",
+    "(let* ((n (expt 2 2000)) (a (exact->inexact (make-rectangular 3 1.0))) (b (exact->inexact (make-rectangular 1.0 3))) (c (exact->inexact (make-rectangular n 1.0))) (d (exact->inexact (make-rectangular 3 -0.0)))) (list (inexact? (real-part a)) (inexact? (imag-part b)) (infinite? (real-part c)) (inexact? (real-part d)) (negative? (/ 1.0 (imag-part d)))))",
+    "(let* ((n (expt 2 2000)) (a (exact->inexact (make-rectangular 1 (/ 1 n)))) (b (exact->inexact (make-rectangular 1 (- (/ 1 n)))))) (list (inexact? (imag-part a)) (positive? (/ 1.0 (imag-part a))) (inexact? (imag-part b)) (negative? (/ 1.0 (imag-part b)))))",
     "(inexact->exact (make-rectangular 9007199254740993 0.5))",
     "(inexact->exact (make-rectangular +inf.0 1.0))",
     "(inexact->exact (make-rectangular 1.0 +inf.0))",
@@ -167,6 +173,36 @@ PROBES = [
     "(rationalize 9007199254740993 0)",
     "(rationalize -3/2 1/2)",
     "(let ((z (make-rectangular (expt 10 400) 1))) (list (finite? z) (infinite? z) (nan? z)))",
+    "(list (/ 0 +nan.0) (/ 0 +inf.0 0) (/ 0 +inf.0) (/ 0 0.0))",
+    "(/ 0 1.0 0)",
+    "(/ 0 0.0 0)",
+    "(/ 1 0 1.0)",
+    "(/ 1 1.0 0)",
+    "(list (/ 1.0 1.0 0) (/ 1e300 1e300 1e300) (/ 1e-300 1e-300 1e-300))",
+    "(list (/ 0 0 1.0 +inf.0) (/ 0 0 1.0 +nan.0) (/ 0 1e300 1e300 0))",
+    "(list (nan? (/ 0.0 (make-rectangular 1.0 +nan.0))) (nan? (/ (make-rectangular +nan.0 0.0) 1.0)) (nan? (/ 0.0 (make-rectangular +inf.0 +nan.0))))",
+    "(list (nan? (/ (make-rectangular 1.0 2.0) (make-rectangular +inf.0 +inf.0))) (nan? (/ 0.0 (make-rectangular +inf.0 +inf.0))) (nan? (/ (make-rectangular 1.0 2.0) (make-rectangular +inf.0 1.0))))",
+    "(list (/ (make-rectangular +inf.0 1.0) 2.0) (/ (make-rectangular 1.0 +inf.0) -2.0) (/ (make-rectangular +nan.0 1.0) 2.0))",
+    "(let* ((n (expt 2 2000)) (a (/ (make-rectangular n 1.0) 2)) (b (/ (make-rectangular 3 -0.0) 2)) (c (/ (make-rectangular 0 1.0) 0.0))) (list (= (real-part a) (/ n 2)) (exact? (real-part a)) (real-part b) (negative? (/ 1.0 (imag-part b))) (real-part c) (infinite? (imag-part c))))",
+    "(/ (make-rectangular 1 1.0) 0)",
+    "(list (/ (make-rectangular +inf.0 1.0) (make-rectangular 0 2.0)) (/ (make-rectangular 1.0 +inf.0) (make-rectangular 0 -2.0)) (/ (make-rectangular 1.0 2.0) (make-rectangular 0 -0.0)))",
+    "(let* ((n (expt 2 2000)) (a (/ 1 (make-rectangular 0 2.0))) (b (/ 1 (make-rectangular 0 +nan.0))) (c (/ (make-rectangular n 1.0) (make-rectangular 0 2))) (d (/ (make-rectangular 0 2.0)))) (list (real-part a) (= (imag-part a) -0.5) (real-part b) (nan? (imag-part b)) (= (imag-part c) (- (/ n 2))) (exact? (imag-part c)) (real-part d)))",
+    "(list (/ 0 (make-rectangular 0 1.0)) (/ 0 (make-rectangular 0 -1.0)) (/ 0 (make-rectangular 0 0.0)) (/ 0 (make-rectangular 0 +inf.0)) (nan? (/ 0 (make-rectangular 0 +nan.0))))",
+    "(let ((z (/ 0 (make-rectangular 0 +nan.0)))) (list (real-part z) (exact? (real-part z)) (nan? (imag-part z))))",
+    "(let ((n (expt 10 400))) (list (* 0 n 1.0) (* 0 (/ n 3) 1.0)))",
+    "(let ((a (+ (make-rectangular 0 1.0))) (b (+ (make-rectangular 3 0.0)))) (list (real-part a) (real-part b) (inexact? (imag-part b))))",
+    "(let* ((n (expt 2 2000)) (a (- (make-rectangular n 1.0))) (b (- (make-rectangular 0 1.0))) (c (- (make-rectangular 3 0.0)))) (list (= (real-part a) (- n)) (exact? (real-part a)) (real-part b) (real-part c) (negative? (/ 1.0 (imag-part c)))))",
+    "(let* ((n (expt 2 2000)) (z (make-rectangular n 1.0)) (a (+ z 1)) (b (- z 1)) (c (+ (make-rectangular 0 1.0) (make-rectangular 0 -1.0)))) (list (= (real-part a) (+ n 1)) (exact? (real-part a)) (= (real-part b) (- n 1)) (exact? (real-part b)) (real-part c) (inexact? (imag-part c))))",
+    "(let ((neg (make-rectangular 1 -0.0)) (pos (make-rectangular 1 0.0))) (list (imag-part (+ neg 1)) (imag-part (+ 1 neg)) (imag-part (- neg 1)) (imag-part (- 1 pos))))",
+    "(let* ((z (make-rectangular -1.0 +inf.0)) (a (* 0 z)) (b (* z 0))) (list (real-part a) (nan? (imag-part a)) (real-part b) (nan? (imag-part b))))",
+    "(let* ((z (make-rectangular -1.0 +inf.0)) (a (* 0 z 1.0)) (b (* 1.0 0 z)) (c (* z 1.0 0))) (list (real-part a) (nan? (imag-part a)) (real-part b) (nan? (imag-part b)) (real-part c) (nan? (imag-part c))))",
+    "(list (* (make-rectangular 1.0 +inf.0)) (* (make-rectangular 1.0 +inf.0) 2.0) (* 2.0 (make-rectangular 1.0 +inf.0)) (* (make-rectangular +inf.0 1.0) 2.0) (* (make-rectangular 1.0 +nan.0) 2.0))",
+    "(let* ((n (expt 2 2000)) (z (make-rectangular n 1.0)) (a (* z 2)) (b (* 2 z)) (c (* 2 z 3)) (d (* (make-rectangular 3 0.0) 2))) (list (= (real-part a) (* n 2)) (exact? (real-part a)) (= (real-part b) (* n 2)) (= (real-part c) (* n 6)) (real-part d) (inexact? (imag-part d))))",
+    "(list (* (make-rectangular +inf.0 1.0) (make-rectangular 0 2.0)) (* (make-rectangular 0 2.0) (make-rectangular +inf.0 1.0)) (* (make-rectangular 0 2.0) 2.0 (make-rectangular +inf.0 1.0)))",
+    "(let ((n (expt 2 2000)) (z (make-rectangular 0 1.0))) (list (* n z) (* z n)))",
+    "(let* ((n (expt 2 2000)) (z (make-rectangular n 1.0)) (j (make-rectangular 0 2)) (a (* z j)) (b (* j z)) (c (* z j 3))) (list (= (real-part a) -2.0) (= (imag-part a) (* n 2)) (exact? (imag-part a)) (= (imag-part b) (* n 2)) (= (imag-part c) (* n 6))))",
+    "(let ((i (make-rectangular 0 1.0)) (j (make-rectangular 0 2.0)) (z (make-rectangular +inf.0 1.0))) (list (* i j z) (* i j 3.0 z)))",
+    "(let ((z (* (make-rectangular 1e308 1e308) (make-rectangular 1e308 -1e308)))) (list (infinite? (real-part z)) (nan? (imag-part z))))",
     "(quotient -7 2)",
     "(remainder -7 2)",
     "(modulo -7 2)",
@@ -409,6 +445,9 @@ PROBES = [
     "(map procedure-arity (list car cons + - * / = vector-ref number->string string-copy list append length call/cc call-with-values values string-append make-vector substring atan exact->inexact memq cadr vector-fill! eof-object bytevector-copy! map for-each max abs))",
     "(map procedure-arity (list (lambda () 1) (lambda (a b) a) (lambda (a . r) a) (lambda r r)))",
     "(let () (define (f a b c) a) (procedure-arity f))",
+    "(map procedure-arity (list (lambda (#!optional x y) x) (lambda (x #!optional y z) x) (lambda (x #!optional y #!rest r) r) (lambda (x #!optional y) x)))",
+    "(let ((h (expt 2 2000))) (list (* 0 h 1.0) (* h 0 1.0) (* h 1.0 0) (* 1.0 h 0) (* (- h) 1.0 0) (* 1.0 (- h) 0) (* 1e308 2.0 0) (* 0 1e308 2.0)))",
+    "(let ((n (make-rectangular 0 +nan.0)) (i (make-rectangular 0 1.0)) (j (make-rectangular 0 +inf.0)) (z (make-rectangular 1.0 +inf.0))) (map (lambda (v) (list (real? v) (nan? (real-part v)) (nan? (imag-part v)))) (list (* 0 z i) (* 1 n i) (* 1 i n) (* 1 i j) (* 1 j i))))",
     "(procedure-arity 5)",
     # Ordinary non-tail recursion should not hit an engine limit at this depth.
     "(let ((f (lambda (f n) (if (= n 0) '() (cons n (f f (- n 1))))))) (length (f f 100000)))",
@@ -455,6 +494,18 @@ PROBES = [
     "(let-syntax ((push (sc-macro-transformer (lambda (f e) (let ((item (make-syntactic-closure e '() (cadr f))) (lst (make-syntactic-closure e '() (caddr f)))) `(set! ,lst (cons ,item ,lst))))))) (let ((cons list) (l '())) (push 3 l) l))",
     "(let-syntax ((m (sc-macro-transformer (lambda (f e) `(quote ,(list (identifier? 'a) (identifier? (close-syntax 'a e)) (identifier? 1) (identifier=? e 'a e 'a) (identifier=? e 'a e 'b))))))) (m))",
 ]
+
+# Compare every element across the native/fallback boundary. The step and
+# count combinations cover both directions, zero steps, and empty progressions.
+PROBES.extend(
+    f"(iota {count} {start} {step})"
+    for count, start, step in itertools.product(
+        (0, 1, 2, 3, 17),
+        (-(1 << 30) - 1, -(1 << 30), -(1 << 30) + 1,
+         -1, 0, 1, (1 << 30) - 2, (1 << 30) - 1, 1 << 30),
+        (-2, -1, 0, 1, 2),
+    )
+)
 
 def list_boundary_probes():
     """Exercise traversal boundaries without following an endless cycle.
@@ -874,6 +925,95 @@ PROBES.extend([
 ])
 
 PROBES.extend(mit_library_probes())
+
+
+def exact_zero_product_probes():
+    """Check exactness and non-finite components across factor orderings."""
+    values = (
+        "0", "1", "1.0", "-1.0", "+inf.0", "+nan.0",
+        "(make-rectangular 1.0 +inf.0)",
+        "(make-rectangular +inf.0 1.0)",
+        "(make-rectangular 0 +inf.0)",
+        "(make-rectangular 1.0 +nan.0)",
+    )
+    probes = []
+    for factors in itertools.product(values, repeat=3):
+        if "0" not in factors:
+            continue
+        product = " ".join(factors)
+        probes.append(
+            f"(let* ((z (* {product})) (a (real-part z)) (b (imag-part z))) "
+            "(list (exact? a) (nan? a) (infinite? a) "
+            "(exact? b) (nan? b) (infinite? b)))")
+    return probes
+
+
+PROBES.extend(exact_zero_product_probes())
+
+
+def complex_component_probe(expression):
+    """Observe component exactness and signed zero, ignoring NaN sign."""
+    return (f"(let* ((z {expression}) (r (real-part z)) (i (imag-part z))) "
+            "(list (exact? r) (nan? r) (infinite? r) "
+            "(and (inexact? r) (zero? r) (negative? (/ 1.0 r))) "
+            "(exact? i) (nan? i) (infinite? i) "
+            "(and (inexact? i) (zero? i) (negative? (/ 1.0 i)))))")
+
+
+def complex_addition_probes():
+    """Exercise addition and subtraction across complex component types."""
+    reals = ("0", "1.0", "+inf.0")
+    imags = ("0", "0.0", "-0.0", "+nan.0")
+    probes = []
+    for op, ar, ai, br, bi in itertools.product(("+", "-"), reals, imags,
+                                                  reals, imags):
+        expression = (f"({op} (make-rectangular {ar} {ai}) "
+                      f"(make-rectangular {br} {bi}))")
+        probes.append(complex_component_probe(expression))
+    return probes
+
+
+PROBES.extend(complex_addition_probes())
+
+
+def pure_imaginary_division_probes():
+    """Check component exactness and special values for division by di."""
+    numerators = ("0", "0.0", "-0.0", "1", "1.0", "-1.0", "+inf.0", "+nan.0")
+    divisors = ("0.0", "-0.0", "1", "1.0", "-1.0", "+inf.0", "+nan.0")
+    probes = []
+    for real, imag, divisor in itertools.product(numerators, numerators, divisors):
+        expression = (f"(/ (make-rectangular {real} {imag}) "
+                      f"(make-rectangular 0 {divisor}))")
+        probes.append(complex_component_probe(expression))
+    return probes
+
+
+PROBES.extend(pure_imaginary_division_probes())
+
+
+def scalar_complex_product_probes():
+    """Exercise both operand orders for scalar and complex multiplication."""
+    values = ("0", "0.0", "-0.0", "1", "+inf.0", "+nan.0")
+    probes = []
+    for scalar, real, imag in itertools.product(values, repeat=3):
+        complex_value = f"(make-rectangular {real} {imag})"
+        for left, right in ((scalar, complex_value), (complex_value, scalar)):
+            probes.append(complex_component_probe(f"(* {left} {right})"))
+    return probes
+
+
+PROBES.extend(scalar_complex_product_probes())
+
+
+def complex_scalar_division_probes():
+    """Exercise exactness and non-finite values when dividing by a real."""
+    values = ("0", "0.0", "-0.0", "1", "+inf.0", "+nan.0")
+    return [complex_component_probe(
+                f"(/ (make-rectangular {real} {imag}) {divisor})")
+            for real, imag, divisor in itertools.product(values, repeat=3)]
+
+
+PROBES.extend(complex_scalar_division_probes())
 
 
 # Probes where vesper deliberately differs from MIT. Keep this list short and

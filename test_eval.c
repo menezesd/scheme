@@ -3476,7 +3476,65 @@ TEST(eval_expt_zero_and_complex_range)
     PASS();
 }
 
-TEST(eval_inexact_preserves_complex_arguments)
+TEST(optional_lambda_in_loop_reuses_lowered_symbols)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    unsigned before = ctx.atom_count;
+    unsigned result = eval_string(
+        "((lambda () (let loop ((i 0))"
+        "  (if (= i 1000) #t"
+        "      (begin (lambda (#!optional x) x) (loop (+ i 1)))))))",
+        env);
+    ASSERT(result == ctx.atom_true);
+    // The source introduces only a handful of identifiers and generated
+    // temporaries, independent of the number of closure creations.
+    ASSERT(ctx.atom_count - before < 30);
+    PASS();
+}
+
+TEST(optional_lambda_repeated_eval_reuses_lowered_symbols)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    const char *source =
+        "(let ((form '(lambda (#!optional x) x))"
+        "      (e (interaction-environment)))"
+        "  (let loop ((i 0))"
+        "    (if (= i 1000) #t"
+        "        (begin (eval form e)"
+        "               (if (= i 500) (gc-flip))"
+        "               (loop (+ i 1))))))";
+    unsigned before = ctx.atom_count;
+    ASSERT(eval_string(source, env) == ctx.atom_true);
+    ASSERT(ctx.atom_count - before < 30);
+    before = ctx.atom_count;
+    ASSERT(compiled_eval_string(source, env) == ctx.atom_true);
+    ASSERT(ctx.atom_count - before < 30);
+    PASS();
+}
+
+TEST(optional_lambda_vm_call_checks_bounded_arity)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    unsigned proc = compiled_eval_string("(lambda (x #!optional y) x)", env);
+    gc_protect(&proc);
+    ASSERT(is_bytecode_closure_object(proc));
+    unsigned values[] = {MAKE_FIXNUM(1), MAKE_FIXNUM(2), MAKE_FIXNUM(3)};
+    unsigned args = make_list_from_argv(3, values);
+    gc_protect(&args);
+    ASSERT_EQ(vm_call_closure(proc, args), TOK_ERROR);
+    ASSERT(strstr(ctx.last_error, "requires between 1 and 2 arguments.") != NULL);
+    args = make_list_from_argv(2, values);
+    ASSERT(vm_call_closure(proc, args) != TOK_ERROR);
+    PASS();
+}
+
+TEST(eval_inexact_converts_complex_components)
 {
     GC_GUARD;
     unsigned env = default_environment();
@@ -3485,10 +3543,11 @@ TEST(eval_inexact_preserves_complex_arguments)
         "(let ((z (make-rectangular -4.0 -0.0)))"
         "  (= (imag-part (sqrt (exact->inexact z))) -2.0))",
         "(let* ((z (make-rectangular 1/3 0.5)) (w (exact->inexact z)))"
-        "  (and (eqv? (real-part w) 1/3) (= (imag-part w) 0.5)))",
+        "  (and (inexact? (real-part w)) (= (real-part w) (exact->inexact 1/3))"
+        "       (= (imag-part w) 0.5)))",
         "(let* ((n (expt 10 400))"
         "       (z (exact->inexact (make-rectangular n 1.0))))"
-        "  (eqv? (real-part z) n))",
+        "  (and (inexact? (real-part z)) (= (real-part z) +inf.0)))",
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         ASSERT(eval_string(cases[i], env) == ctx.atom_true);
@@ -9128,7 +9187,10 @@ int main(void)
     RUN_TEST(eval_complex_transcendentals_avoid_intermediate_overflow);
     RUN_TEST(eval_stable_complex_helpers_keep_small_components);
     RUN_TEST(eval_expt_zero_and_complex_range);
-    RUN_TEST(eval_inexact_preserves_complex_arguments);
+    RUN_TEST(optional_lambda_in_loop_reuses_lowered_symbols);
+    RUN_TEST(optional_lambda_repeated_eval_reuses_lowered_symbols);
+    RUN_TEST(optional_lambda_vm_call_checks_bounded_arity);
+    RUN_TEST(eval_inexact_converts_complex_components);
     RUN_TEST(eval_complex_number_text_round_trips);
     RUN_TEST(eval_complex_division_scales_finite_components);
     RUN_TEST(eval_macro_set_target_is_referentially_transparent);

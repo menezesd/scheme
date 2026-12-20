@@ -303,6 +303,12 @@ test-backtrace: $(TARGET)
 		[ -n "$$mode" ] || expected=$$(printf '%s\n%s\n' "$$expected" \
 			'  in <top-level> at tools/backtrace_fixture.scm:15'); \
 		[ "$$out" = "$$expected" ] || { echo "FAIL: backtrace (mode=$$mode):"; echo "$$out"; exit 1; }; \
+		for form in '(named-lambda (explicit-name x) (begin (error "boom") x))' \
+		            '(named-lambda (explicit-name x #!optional y) (begin (error "boom") x))'; do \
+			out=$$(printf '%s\n' "(define named-test $$form)" '(named-test 1)' | ./$(TARGET) $$mode 2>/dev/null); \
+			printf '%s\n' "$$out" | grep -q '^  in (explicit-name x' || \
+				{ echo "FAIL: named-lambda backtrace (mode=$$mode): $$out"; exit 1; }; \
+		done; \
 		out=$$(./$(TARGET) $$mode tools/backtrace_mutual.scm 2>/dev/null | \
 			sed -n '/^Unhandled exception:/,$$p'); \
 		lines=$$(printf '%s\n' "$$out" | grep -c '^  '); \
@@ -310,6 +316,12 @@ test-backtrace: $(TARGET)
 		[ "$$lines" -eq 21 ] && printf '%s\n' "$$last" | grep -Eq '^  \.\.\. [0-9]+ more frames$$' || \
 			{ echo "FAIL: backtrace line budget (mode=$$mode):"; echo "$$out"; exit 1; }; \
 	done
+	@out=$$(printf '%s\n' \
+		'(define named-test (named-lambda (explicit-name x #!optional y) (begin (error "boom") x)))' \
+		'(named-test 1)' | env VESPER_GC_STRESS=1 ./$(TARGET) --interpreter 2>&1); \
+	printf '%s\n' "$$out" | grep -q '^  in (explicit-name x' && \
+	! printf '%s\n' "$$out" | grep -q 'invalid continuation' || \
+		{ echo "FAIL: interpreter error backtrace under collection: $$out"; exit 1; }
 	@echo "PASS: backtraces of unhandled errors"
 
 # Compare a stable semantic probe set against MIT/GNU Scheme.

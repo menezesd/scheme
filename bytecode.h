@@ -287,7 +287,7 @@ typedef struct code_object {
     unsigned params;   // Parameter list (cell index to list of symbols)
     unsigned arity;    // Number of required parameters
     bool has_rest;     // True if has rest parameter
-    unsigned rest_idx; // Index of rest parameter (if has_rest)
+    unsigned optional_max_plus_one; // 0 if unbounded or no optional formals
     bool use_locals;   // True if params are stack locals (not in env)
 
     // Tail recursion modulo a constructor. Read by RETURN_LOCALS, which has

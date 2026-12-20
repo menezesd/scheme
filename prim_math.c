@@ -30,6 +30,7 @@
 #define _USE_MATH_DEFINES
 #include "prim_internal.h"
 #include <complex.h>
+#include <float.h>
 #include <time.h>
 
 #ifndef M_PI
@@ -783,11 +784,80 @@ static bignum *bn_exact_nth_root(const bignum *base, int64_t n)
     return NULL; // Not a perfect nth power
 }
 
+// Round sqrt(num/den) outside the normal range of a double input. Keep guard
+// bits in the scaled integer root and use division/root remainders as a
+// sticky bit, avoiding a prior rounding of num/den at a root midpoint.
+static bool scaled_rational_sqrt(const bignum *num, const bignum *den,
+                                 size_t half, bool large, double *result)
+{
+    const size_t precision = DBL_MANT_DIG + 2;
+    const int minimum_unit = DBL_MIN_EXP - DBL_MANT_DIG;
+    bool subnormal = !large && half >= (size_t)(1 - DBL_MIN_EXP);
+    if (large && half > INT_MAX) {
+        *result = HUGE_VAL;
+        return true;
+    }
+    size_t shift = large ? 2 * (half - precision)
+                         : 2 * (subnormal ? (size_t)(1 - minimum_unit)
+                                          : half + precision);
+    bignum *scaled = bn_lshift(large ? den : num, shift);
+    if (!scaled)
+        return false;
+    bignum *remainder = NULL;
+    bignum *quotient = large ? bn_div(num, scaled, &remainder)
+                             : bn_div(scaled, den, &remainder);
+    bn_free(scaled);
+    if (!quotient || !remainder) {
+        bn_free(quotient);
+        bn_free(remainder);
+        return false;
+    }
+    if (bn_is_zero(quotient)) {
+        bn_free(quotient);
+        bn_free(remainder);
+        *result = 0.0;
+        return true;
+    }
+    bignum *root = bn_approx_nth_root(quotient, 2);
+    bignum *square = root ? bn_mul(root, root) : NULL;
+    if (!root || !square) {
+        bn_free(quotient);
+        bn_free(remainder);
+        bn_free(root);
+        bn_free(square);
+        return false;
+    }
+    bool sticky = !bn_is_zero(remainder) || bn_cmp(square, quotient) != 0;
+    if (subnormal) {
+        uint64_t bits;
+        if (bn_to_uint64(root, &bits) != 0) {
+            bn_free(quotient);
+            bn_free(remainder);
+            bn_free(root);
+            bn_free(square);
+            return false;
+        }
+        uint64_t rounded = bits >> 1;
+        if ((bits & 1) && (sticky || (rounded & 1)))
+            rounded++;
+        *result = scalbn((double)rounded, minimum_unit);
+    } else {
+        double rounded = bn_to_double_with_sticky(root, sticky);
+        int exponent = large ? (int)(half - precision) : -(int)(half + precision);
+        *result = scalbn(rounded, exponent);
+    }
+    bn_free(quotient);
+    bn_free(remainder);
+    bn_free(root);
+    bn_free(square);
+    return true;
+}
+
 // Inexact square root of the non-negative rational num/den. Dividing by
 // 4^half first brings the quotient near 1, so its correctly rounded
 // conversion cannot overflow or underflow, and multiplying the root by
-// 2^half is exact. Where num/den fits in a double this equals
-// (sqrt (exact->inexact x)); beyond that range the root stays finite.
+// 2^half is exact. Near the double overflow and underflow boundaries, compute
+// the root directly so scaling does not erase midpoint distinctions.
 static unsigned inexact_rational_sqrt(const bignum *num, const bignum *den,
                                       const char *name)
 {
@@ -798,6 +868,15 @@ static unsigned inexact_rational_sqrt(const bignum *num, const bignum *den,
     size_t num_bits = bn_bit_length(num), den_bits = bn_bit_length(den);
     bool large = num_bits >= den_bits;
     size_t half = (large ? num_bits - den_bits : den_bits - num_bits) / 2;
+    if ((large && num_bits - den_bits >= DBL_MAX_EXP) ||
+        (!large && den_bits - num_bits >= (size_t)(DBL_MANT_DIG - DBL_MIN_EXP))) {
+        double result;
+        if (!scaled_rational_sqrt(num, den, half, large, &result)) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+        return store_inexact(result);
+    }
     bignum *scaled = bn_lshift(large ? den : num, 2 * half);
     double quotient;
     bool ok = scaled && bn_ratio_to_double(large ? num : scaled,
@@ -909,10 +988,14 @@ static unsigned sqrt_value(unsigned arg, const char *name)
             // approximate through the integer square root instead, which
             // halves the exponent back into double range
             bool out_of_range = isinf(bn_to_double(bn));
-            double approx = bn_to_double(root);
-            bn_free(root);
-            if (out_of_range)
+            if (out_of_range) {
+                // The root is a strict lower bound for a non-square. Its
+                // fractional remainder breaks floating-point midpoint ties.
+                double approx = bn_to_double_with_sticky(root, true);
+                bn_free(root);
                 return store_inexact(approx);
+            }
+            bn_free(root);
         }
     }
 
@@ -1085,9 +1168,12 @@ static unsigned exact_special_case(unsigned prim_id, unsigned argc,
         }
     } else if (argc == 2 && prim_id == PATAN &&
                is_exact_small_integer(argv[0], 0)) {
-        int64_t x;
-        if (exact_int64_value(argv[1], &x) && x > 0)
-            return MAKE_FIXNUM(0);
+        unsigned x = argv[1];
+        if (!IS_COMPLEX(x) && is_exact(x)) {
+            unsigned numerator = IS_RATIONAL(x) ? CELL_CAR(x) : x;
+            if (!is_negative_number(numerator))
+                return MAKE_FIXNUM(0);
+        }
     }
     return TOK_ERROR;
 }

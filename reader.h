@@ -3,6 +3,12 @@
 
 #include "types.h"
 
+// Lower MIT optional/rest formals without mutating the source datum.
+bool formals_have_optional(unsigned formals);
+bool lower_optional_formals(unsigned *params, unsigned *body);
+// Return the original maximum arity for lowered bounded optional formals.
+bool lowered_optional_max_arity(unsigned params, unsigned *max);
+
 // Read and return the next token from input
 unsigned read_token(void);
 

@@ -1163,6 +1163,7 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
         gc_protect(&cont);
         cps_capture_backtrace(handler, env, cont);
         unsigned err_cont = make_cont(CONT_ERR_RETURN, handler, env, cont);
+        gc_protect(&err_cont);
         unsigned raise_args = alloc_cons(obj, 0);
         apply_function(handler, raise_args, env, err_cont);
         return;
@@ -1263,6 +1264,22 @@ void apply_function(unsigned fn, unsigned args, unsigned env, unsigned cont)
         gc_protect(&def_env);
         gc_protect(&env);
         gc_protect(&cont);
+        unsigned optional_max;
+        if (lowered_optional_max_arity(params, &optional_max)) {
+            unsigned argc;
+            if (!list_length_checked(args, &argc, "procedure")) {
+                cps_signal_current_error(env, cont);
+                return;
+            }
+            if (argc > optional_max) {
+                unsigned required, tail;
+                if (pair_chain_length_and_tail(params, &required, &tail))
+                    format_arity_error(ctx.last_error, sizeof(ctx.last_error),
+                                       fn, argc, required, true);
+                cps_signal_current_error(env, cont);
+                return;
+            }
+        }
         unsigned frame = bind_params(params, args);
         if (frame == TOK_ERROR) {
             // bind_params reports a wrong argument count without saying

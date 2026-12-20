@@ -3720,15 +3720,17 @@
   (%require-proper-list "merge" right)
   (%merge-nocheck less? left right))
 
-(define (list-sort less? lst . maybe-key)
+(define list-sort
+  (let ((native-less <) (native-greater >))
+   (define (list-sort less? lst . maybe-key)
   (if (not (procedure? less?))
       (error "list-sort: expected comparison procedure"))
   (%require-proper-list "list-sort" lst)
-  (if (> (length maybe-key) 1)
+  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "list-sort: too many arguments"))
   (or (and (null? maybe-key)
-           (or (eq? less? <) (eq? less? >))
-           (%sort-fixnums lst (eq? less? >)))
+           (or (eq? less? native-less) (eq? less? native-greater))
+           (%sort-fixnums lst (eq? less? native-greater)))
   (let ((key (if (null? maybe-key) (lambda (x) x) (car maybe-key))))
     (if (not (procedure? key))
         (error "list-sort: expected key procedure"))
@@ -3761,9 +3763,10 @@
           (if (= n 0)
               '()
               (car (sort-n lst n)))))))))
+   list-sort))
 
 (define (stable-sort sequence less? . maybe-key)
-  (if (> (length maybe-key) 1)
+  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "stable-sort: too many arguments"))
   (if (vector? sequence)
       (list->vector (apply list-sort less? (vector->list sequence)
@@ -3773,23 +3776,23 @@
 (define sort stable-sort)
 
 (define (vector-sort less? vec . maybe-key)
-  (if (> (length maybe-key) 1)
+  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "vector-sort: too many arguments"))
   (list->vector (apply list-sort less? (vector->list vec) maybe-key)))
 
 (define (vector-sort! less? vec . maybe-key)
-  (if (> (length maybe-key) 1)
+  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "vector-sort!: too many arguments"))
   (let ((sorted (apply vector-sort less? vec maybe-key)))
     (let loop ((i 0))
-      (if (< i (vector-length vec))
+      (if (not (= i (vector-length vec)))
           (begin
             (vector-set! vec i (vector-ref sorted i))
             (loop (+ i 1)))
           vec))))
 
 (define (sort! sequence less? . maybe-key)
-  (if (> (length maybe-key) 1)
+  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "sort!: too many arguments"))
   (if (vector? sequence)
       (apply vector-sort! less? sequence maybe-key)
@@ -8000,7 +8003,7 @@
                        port as-code? 0))
                     (record-type-field-names type))))))
 
-; MIT #!optional lambda lists: the reader rewrites them (see reader.c), and
+; MIT #!optional lambda lists are lowered at procedure creation (see reader.c);
 ; unsupplied optionals are bound to the #!default object.
 (define-syntax default-object?
   (syntax-rules ()

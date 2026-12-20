@@ -36,6 +36,27 @@ static bool all_complex_args_exact(unsigned argc, unsigned *argv)
     return true;
 }
 
+static bool finite_number(unsigned x)
+{
+    if (IS_COMPLEX(x))
+        return finite_number(CELL_CAR(x)) && finite_number(CELL_CDR(x));
+    return is_exact(x) || isfinite(to_double(x));
+}
+
+static unsigned exact_zero_times_complex(unsigned x)
+{
+    GC_GUARD;
+    gc_protect(&x);
+    unsigned real = CELL_CAR(x);
+    unsigned real_result = finite_number(real) ? store(0)
+                                               : store_inexact(0.0 * to_double(real));
+    gc_protect(&real_result);
+    unsigned imag = CELL_CDR(x);
+    unsigned imag_result = finite_number(imag) ? store(0)
+                                               : store_inexact(0.0 * to_double(imag));
+    return store_complex(real_result, imag_result);
+}
+
 static bool require_exact_integer_pair(unsigned xa, unsigned xb,
                                        const char *name)
 {
@@ -200,18 +221,42 @@ static bignum *bignum_multiply_args(unsigned argc, unsigned *argv,
     return result;
 }
 
-static double rescale_complex_quotient_component(double component,
-                                                 double numerator_scale,
-                                                 double divisor_scale)
-{
-    if (component == 0.0)
-        return component;
+typedef struct {
+    double mantissa;
+    int exponent;
+} scaled_double;
 
-    int numerator_exp, divisor_exp;
-    double numerator_mantissa = frexp(numerator_scale, &numerator_exp);
-    double divisor_mantissa = frexp(divisor_scale, &divisor_exp);
-    return scalbn(component * (numerator_mantissa / divisor_mantissa),
-                  numerator_exp - divisor_exp);
+// Form a*b + c*d with a separate power of two, so neither product has to
+// fit in a double before the final complex quotient is calculated.
+static scaled_double scaled_product_sum(double a, double b, double c, double d)
+{
+    int ae, be, ce, de;
+    double am = frexp(a, &ae), bm = frexp(b, &be);
+    double cm = frexp(c, &ce), dm = frexp(d, &de);
+    bool first = a != 0.0 && b != 0.0;
+    bool second = c != 0.0 && d != 0.0;
+    if (!first && !second)
+        return (scaled_double){a * b + c * d, 0};
+    int e1 = ae + be, e2 = ce + de;
+    int exponent = !first ? e2 : !second ? e1 : (e1 > e2 ? e1 : e2);
+    double p = am * bm, q = cm * dm;
+    double sum = (first ? scalbn(p, e1 - exponent) : a * b) +
+                 (second ? scalbn(q, e2 - exponent) : c * d);
+    // Retain the rounding residuals of both products. Without them, two
+    // nearly equal products can round to the same value and cancel to zero.
+    if (first)
+        sum += scalbn(fma(am, bm, -p), e1 - exponent);
+    if (second)
+        sum += scalbn(fma(cm, dm, -q), e2 - exponent);
+    int adjustment;
+    double mantissa = frexp(sum, &adjustment);
+    return (scaled_double){mantissa, exponent + adjustment};
+}
+
+static double scaled_quotient(scaled_double numerator, scaled_double denominator)
+{
+    return scalbn(numerator.mantissa / denominator.mantissa,
+                  numerator.exponent - denominator.exponent);
 }
 
 static unsigned inexact_complex_div_value(unsigned argc, unsigned *argv)
@@ -230,6 +275,26 @@ static unsigned inexact_complex_div_value(unsigned argc, unsigned *argv)
     for (unsigned i = start; i < argc; i++) {
         double r, im;
         get_complex_parts(argv[i], &r, &im);
+        // A real divisor has an exact zero imaginary component. Dividing
+        // separately avoids artificial infinity*zero NaNs and preserves
+        // the sign of an inexact zero divisor.
+        if (!IS_COMPLEX(argv[i])) {
+            real /= r;
+            imag /= r;
+            continue;
+        }
+        // fmax ignores a single NaN, so check components before either
+        // zero-scale or infinite-scale shortcuts can hide one.
+        if (isnan(real) || isnan(imag) || isnan(r) || isnan(im)) {
+            real = nan("");
+            imag = nan("");
+            continue;
+        }
+        if (isinf(r) && isinf(im)) {
+            real = nan("");
+            imag = nan("");
+            continue;
+        }
         if (r == 0.0 && im == 0.0) {
             // IEEE semantics for inexact division by zero (R7RS 6.2.4)
             real = real / 0.0;
@@ -237,12 +302,6 @@ static unsigned inexact_complex_div_value(unsigned argc, unsigned *argv)
             continue;
         }
 
-        /*
-         * Normalize both operands before combining their components.  This
-         * keeps the products in [-1, 1], so it cannot overflow or underflow
-         * before the final exponent-aware rescaling.  In particular, this
-         * preserves a zero component when enormous intermediate terms cancel.
-         */
         double numerator_scale = fmax(fabs(real), fabs(imag));
         if (numerator_scale == 0.0) {
             real = 0.0;
@@ -264,22 +323,11 @@ static unsigned inexact_complex_div_value(unsigned argc, unsigned *argv)
             imag = new_imag;
             continue;
         }
-        double real_normalized = real / numerator_scale;
-        double imag_normalized = imag / numerator_scale;
-        double divisor_real_normalized = r / divisor_scale;
-        double divisor_imag_normalized = im / divisor_scale;
-        double divisor_norm = divisor_real_normalized * divisor_real_normalized +
-                              divisor_imag_normalized * divisor_imag_normalized;
-        double new_real = (real_normalized * divisor_real_normalized +
-                           imag_normalized * divisor_imag_normalized) /
-                          divisor_norm;
-        double new_imag = (imag_normalized * divisor_real_normalized -
-                           real_normalized * divisor_imag_normalized) /
-                          divisor_norm;
-        real = rescale_complex_quotient_component(new_real, numerator_scale,
-                                                   divisor_scale);
-        imag = rescale_complex_quotient_component(new_imag, numerator_scale,
-                                                   divisor_scale);
+        scaled_double denominator = scaled_product_sum(r, r, im, im);
+        scaled_double real_numerator = scaled_product_sum(real, r, imag, im);
+        scaled_double imag_numerator = scaled_product_sum(imag, r, -real, im);
+        real = scaled_quotient(real_numerator, denominator);
+        imag = scaled_quotient(imag_numerator, denominator);
     }
     return make_complex_inexact(real, imag);
 }
@@ -307,41 +355,36 @@ unsigned prim_plus(unsigned argc, unsigned *argv)
 slow_path:;
     if (!check_numeric_argv(argc, argv, "+"))
         return TOK_ERROR;
-    bool exact;
-    numeric_level level = classify_args_argv(argc, argv, &exact);
+    if (argc == 1)
+        return argv[0];
+    numeric_level level = classify_args_argv(argc, argv, NULL);
 
     switch (level) {
     case NUM_COMPLEX: {
-        if (all_complex_args_exact(argc, argv)) {
-            GC_GUARD;
-            unsigned real_sum = store(0);
-            gc_protect(&real_sum);
-            unsigned imag_sum = store(0);
-            gc_protect(&imag_sum);
-            for (unsigned i = 0; i < argc; i++) {
-                unsigned r, im;
-                get_complex_cells(argv[i], &r, &im);
-                gc_protect(&r);
-                gc_protect(&im);
-                real_sum = binary_add(real_sum, r);
-                RETURN_IF_ERROR(real_sum);
-                imag_sum = binary_add(imag_sum, im);
-                RETURN_IF_ERROR(imag_sum);
-                gc_unprotect(2);
+        unsigned real_sum, imag_sum;
+        get_complex_cells(argv[0], &real_sum, &imag_sum);
+        gc_protect(&real_sum);
+        gc_protect(&imag_sum);
+        bool has_imaginary = IS_COMPLEX(argv[0]);
+        for (unsigned i = 1; i < argc; i++) {
+            unsigned r, im;
+            get_complex_cells(argv[i], &r, &im);
+            gc_protect(&r);
+            gc_protect(&im);
+            real_sum = binary_add(real_sum, r);
+            RETURN_IF_ERROR(real_sum);
+            if (IS_COMPLEX(argv[i])) {
+                if (has_imaginary) {
+                    imag_sum = binary_add(imag_sum, im);
+                    RETURN_IF_ERROR(imag_sum);
+                } else {
+                    imag_sum = im;
+                    has_imaginary = true;
+                }
             }
-            return make_complex_exact(real_sum, imag_sum);
+            gc_unprotect(2);
         }
-
-        // -0.0 is the IEEE additive identity; seeding with 0.0 would turn
-        // (+ -0.0 -0.0) into 0.0.
-        double real = -0.0, imag = -0.0;
-        for (unsigned i = 0; i < argc; i++) {
-            double r, im;
-            get_complex_parts(argv[i], &r, &im);
-            real += r;
-            imag += im;
-        }
-        return make_complex_result(real, imag, exact);
+        return store_complex(real_sum, imag_sum);
     }
     case NUM_INEXACT: {
         double sum = -0.0; // IEEE additive identity, keeps (+ -0.0) negative
@@ -415,30 +458,123 @@ unsigned prim_mult(unsigned argc, unsigned *argv)
 slow_path:;
     if (!check_numeric_argv(argc, argv, "*"))
         return TOK_ERROR;
+    if (argc == 1)
+        return argv[0];
     bool exact;
     numeric_level level = classify_args_argv(argc, argv, &exact);
 
     // MIT: an exact zero times any finite number is an exact zero, even with
     // a flonum or an inexact complex (while 0 * inf and 0 * nan stay nan).
     if (!exact && (level == NUM_INEXACT || level == NUM_COMPLEX)) {
-        bool has_exact_zero = false, all_finite = true;
+        bool has_exact_zero = false;
         for (unsigned i = 0; i < argc; i++) {
             int64_t xi;
             if (exact_int64_value(argv[i], &xi) && xi == 0) {
                 has_exact_zero = true;
-                continue;
+                break;
             }
-            double r, im;
-            get_complex_parts(argv[i], &r, &im);
-            if (!isfinite(r) || !isfinite(im))
-                all_finite = false;
         }
-        if (has_exact_zero && all_finite)
-            return store(0);
+        if (has_exact_zero) {
+            if (argc > 2) {
+                // An earlier product may overflow to infinity before a later
+                // exact zero is encountered, even when each input is finite.
+                // Fold in order so that zero times that infinity stays NaN.
+                // MIT applies each new factor on the left; that distinction
+                // also matters for non-finite complex components.
+                unsigned product = argv[0];
+                gc_protect(&product);
+                for (unsigned i = 1; i < argc; i++) {
+                    product = binary_mul(argv[i], product);
+                    RETURN_IF_ERROR(product);
+                }
+                return product;
+            }
+            bool all_finite = true;
+            for (unsigned i = 0; i < argc; i++) {
+                if (!finite_number(argv[i])) {
+                    all_finite = false;
+                    break;
+                }
+            }
+            if (all_finite)
+                return store(0);
+            unsigned other = IS_COMPLEX(argv[0]) ? argv[0] : argv[1];
+            if (IS_COMPLEX(other))
+                return exact_zero_times_complex(other);
+        }
     }
 
     switch (level) {
     case NUM_COMPLEX: {
+        unsigned complex_count = 0, complex_index = 0;
+        for (unsigned i = 0; i < argc; i++) {
+            if (IS_COMPLEX(argv[i])) {
+                complex_count++;
+                complex_index = i;
+            }
+        }
+        if (complex_count == 1) {
+            if (argc == 2) {
+                unsigned scalar_index = 1 - complex_index;
+                unsigned component = CELL_CAR(argv[complex_index]);
+                unsigned real = binary_mul(component, argv[scalar_index]);
+                RETURN_IF_ERROR(real);
+                gc_protect(&real);
+                component = CELL_CDR(argv[complex_index]);
+                unsigned imag = binary_mul(component, argv[scalar_index]);
+                RETURN_IF_ERROR(imag);
+                return store_complex(real, imag);
+            }
+            // Fold real factors in order. Each binary complex/real product
+            // preserves its components' independent exactness.
+            unsigned product = argv[0];
+            gc_protect(&product);
+            for (unsigned i = 1; i < argc; i++) {
+                product = binary_mul(product, argv[i]);
+                RETURN_IF_ERROR(product);
+            }
+            return product;
+        }
+        if (argc == 2) {
+            bool left_imaginary = is_exact(CELL_CAR(argv[0])) &&
+                                  is_zero_number(CELL_CAR(argv[0]));
+            bool right_imaginary = is_exact(CELL_CAR(argv[1])) &&
+                                   is_zero_number(CELL_CAR(argv[1]));
+            if (left_imaginary || right_imaginary) {
+                // A pure-imaginary factor rotates the other operand. Work
+                // on cells so exact components never have to fit in a double.
+                unsigned real = binary_mul(CELL_CDR(argv[0]), CELL_CDR(argv[1]));
+                RETURN_IF_ERROR(real);
+                gc_protect(&real);
+                real = prim_minus(1, &real);
+                RETURN_IF_ERROR(real);
+                unsigned imag = left_imaginary
+                    ? binary_mul(CELL_CDR(argv[0]), CELL_CAR(argv[1]))
+                    : binary_mul(CELL_CAR(argv[0]), CELL_CDR(argv[1]));
+                RETURN_IF_ERROR(imag);
+                return store_complex(real, imag);
+            }
+        } else if (!all_complex_args_exact(argc, argv)) {
+            bool has_imaginary_factor = false;
+            for (unsigned i = 0; i < argc; i++) {
+                if (IS_COMPLEX(argv[i]) && is_exact(CELL_CAR(argv[i])) &&
+                    is_zero_number(CELL_CAR(argv[i]))) {
+                    has_imaginary_factor = true;
+                    break;
+                }
+            }
+            if (has_imaginary_factor) {
+                // Keep MIT's new-factor-first order: non-finite imaginary
+                // products can have different shapes when operands swap.
+                unsigned product = argv[0];
+                gc_protect(&product);
+                for (unsigned i = 1; i < argc; i++) {
+                    product = binary_mul(argv[i], product);
+                    RETURN_IF_ERROR(product);
+                }
+                return product;
+            }
+        }
         if (all_complex_args_exact(argc, argv)) {
             GC_GUARD;
             unsigned real_prod = store(1);
@@ -475,14 +611,62 @@ slow_path:;
             return make_complex_exact(real_prod, imag_prod);
         }
 
-        double real = 1.0, imag = 0.0;
-        for (unsigned i = 0; i < argc; i++) {
+        double real, imag;
+        get_complex_parts(argv[0], &real, &imag);
+        // Track structural exact zeros even after converting the other
+        // component to double; a huge exact factor can convert to infinity.
+        bool real_product = !IS_COMPLEX(argv[0]);
+        bool real_product_exact = real_product && is_exact(argv[0]);
+        bool imaginary_product = IS_COMPLEX(argv[0]) &&
+            is_exact(CELL_CAR(argv[0])) && is_zero_number(CELL_CAR(argv[0]));
+        for (unsigned i = 1; i < argc; i++) {
             double r, im;
             get_complex_parts(argv[i], &r, &im);
-            double nr = real * r - imag * im;
-            double ni = real * im + imag * r;
+            double nr, ni;
+            bool next_real = false;
+            if (!IS_COMPLEX(argv[i])) {
+                bool keep_imaginary = imaginary_product && finite_number(argv[i]);
+                nr = keep_imaginary ? 0.0 : real * r;
+                ni = imag * r;
+                imaginary_product = keep_imaginary;
+                real_product_exact = real_product_exact && is_exact(argv[i]);
+            } else if (real_product) {
+                unsigned component = CELL_CAR(argv[i]);
+                imaginary_product = (real_product_exact || isfinite(real)) &&
+                                    is_exact(component) && is_zero_number(component);
+                nr = imaginary_product ? 0.0 : real * r;
+                ni = real * im;
+            } else if (imaginary_product) {
+                nr = -imag * im;
+                ni = imag * r;
+                next_real = isfinite(imag) && is_exact(CELL_CAR(argv[i])) &&
+                            is_zero_number(CELL_CAR(argv[i]));
+                imaginary_product = false;
+            } else if (is_exact(CELL_CAR(argv[i])) &&
+                       is_zero_number(CELL_CAR(argv[i]))) {
+                nr = -imag * im;
+                ni = real * im;
+            } else {
+                // Force each product to round before combining it. Compiler
+                // contraction of only one term can otherwise change an
+                // infinity cancellation into an infinity instead of NaN.
+                volatile double ac = real * r, bd = imag * im;
+                volatile double ad = real * im, bc = imag * r;
+                nr = ac - bd;
+                ni = ad + bc;
+            }
             real = nr;
             imag = ni;
+            if (IS_COMPLEX(argv[i])) {
+                real_product = next_real;
+                real_product_exact = false;
+            }
+        }
+        if (imaginary_product) {
+            unsigned zero = store(0);
+            gc_protect(&zero);
+            unsigned imaginary = store_inexact(imag);
+            return store_complex(zero, imaginary);
         }
         return make_complex_result(real, imag, exact);
     }
@@ -553,53 +737,47 @@ unsigned prim_minus(unsigned argc, unsigned *argv)
 slow_path:;
     if (!check_numeric_argv(argc, argv, "-"))
         return TOK_ERROR;
-    bool exact;
-    numeric_level level = classify_args_argv(argc, argv, &exact);
+    numeric_level level = classify_args_argv(argc, argv, NULL);
 
     switch (level) {
     case NUM_COMPLEX: {
-        if (all_complex_args_exact(argc, argv)) {
-            GC_GUARD;
-            unsigned real_res, imag_res;
-            get_complex_cells(argv[0], &real_res, &imag_res);
-            gc_protect(&real_res);
-            gc_protect(&imag_res);
-            if (argc == 1) {
-                unsigned neg_real = binary_sub(store(0), real_res);
-                RETURN_IF_ERROR(neg_real);
-                gc_protect(&neg_real);
-                unsigned neg_imag = binary_sub(store(0), imag_res);
-                RETURN_IF_ERROR(neg_imag);
-                return make_complex_exact(neg_real, neg_imag);
-            }
-            for (unsigned i = 1; i < argc; i++) {
-                unsigned r, im;
-                get_complex_cells(argv[i], &r, &im);
-                gc_protect(&r);
-                gc_protect(&im);
-                real_res = binary_sub(real_res, r);
-                RETURN_IF_ERROR(real_res);
-                imag_res = binary_sub(imag_res, im);
-                RETURN_IF_ERROR(imag_res);
-                gc_unprotect(2);
-            }
-            return make_complex_exact(real_res, imag_res);
-        }
-
-        double real, imag;
-        get_complex_parts(argv[0], &real, &imag);
         if (argc == 1) {
-            real = -real;
-            imag = -imag;
-        } else {
-            for (unsigned i = 1; i < argc; i++) {
-                double r, im;
-                get_complex_parts(argv[i], &r, &im);
-                real -= r;
-                imag -= im;
-            }
+            // Negate each component in its own numeric representation.
+            // Converting an exact component to double can overflow and also
+            // loses the distinction between exact and inexact zero.
+            unsigned part = CELL_CAR(argv[0]);
+            unsigned real = prim_minus(1, &part);
+            RETURN_IF_ERROR(real);
+            gc_protect(&real);
+            part = CELL_CDR(argv[0]);
+            unsigned imag = prim_minus(1, &part);
+            RETURN_IF_ERROR(imag);
+            return store_complex(real, imag);
         }
-        return make_complex_result(real, imag, exact);
+        unsigned real_res, imag_res;
+        get_complex_cells(argv[0], &real_res, &imag_res);
+        gc_protect(&real_res);
+        gc_protect(&imag_res);
+        bool has_imaginary = IS_COMPLEX(argv[0]);
+        for (unsigned i = 1; i < argc; i++) {
+            unsigned r, im;
+            get_complex_cells(argv[i], &r, &im);
+            gc_protect(&r);
+            gc_protect(&im);
+            real_res = binary_sub(real_res, r);
+            RETURN_IF_ERROR(real_res);
+            if (IS_COMPLEX(argv[i])) {
+                if (has_imaginary) {
+                    imag_res = binary_sub(imag_res, im);
+                } else {
+                    imag_res = prim_minus(1, &im);
+                    has_imaginary = true;
+                }
+                RETURN_IF_ERROR(imag_res);
+            }
+            gc_unprotect(2);
+        }
+        return store_complex(real_res, imag_res);
     }
     case NUM_INEXACT: {
         double res = to_double(argv[0]);
@@ -687,7 +865,16 @@ unsigned prim_div(unsigned argc, unsigned *argv)
             int64_t d;
             if (!exact_int64_value(x, &d))
                 goto slow_path;
-            CHECK_DIV_ZERO(d, "/");
+            if (d == 0) {
+                // Later inexact factors can turn the divisor product into
+                // NaN, so only reject zero after checking every argument.
+                for (unsigned j = i + 1; j < argc; j++) {
+                    int64_t ignored;
+                    if (!exact_int64_value(argv[j], &ignored))
+                        goto slow_path;
+                }
+                ERROR_RETURN("/: division by zero");
+            }
             if (__builtin_mul_overflow(denom, d, &denom))
                 goto slow_path;
         }
@@ -697,19 +884,92 @@ unsigned prim_div(unsigned argc, unsigned *argv)
 slow_path:;
     if (!check_numeric_argv(argc, argv, "/"))
         return TOK_ERROR;
+    // Multiple divisors are multiplied first, as in MIT Scheme. Besides
+    // affecting rounding, their product can be an exact zero or a NaN even
+    // when sequential divisions would produce a different result.
+    if (argc > 2) {
+        unsigned divisor = argv[1];
+        gc_protect(&divisor);
+        for (unsigned i = 2; i < argc; i++) {
+            divisor = binary_mul(divisor, argv[i]);
+            RETURN_IF_ERROR(divisor);
+        }
+        unsigned operands[2] = {argv[0], divisor};
+        return prim_div(2, operands);
+    }
     bool exact;
     numeric_level level = classify_args_argv(argc, argv, &exact);
 
-    // MIT: an exact zero divided by a flonum is an exact zero.
+    // Dividing exact zero by a pure inexact imaginary value retains exact
+    // zero, including for inexact zero and infinity. With NaN, only the
+    // imaginary component is NaN; the real component stays exact zero.
+    if (argc == 2 && IS_COMPLEX(argv[1])) {
+        int64_t numerator;
+        unsigned real = CELL_CAR(argv[1]), imag = CELL_CDR(argv[1]);
+        if (exact_int64_value(argv[0], &numerator) && numerator == 0 &&
+            is_exact(real) && is_zero_number(real) && IS_INEXACT(imag)) {
+            double imaginary = to_double(imag);
+            if (isnan(imaginary)) {
+                unsigned nan_imag = store_inexact(-imaginary);
+                return store_complex(argv[0], nan_imag);
+            }
+            return store(0);
+        }
+    }
+
+    // An exact zero numerator stays exact except when the divisor is NaN.
     {
         int64_t first;
         if (!exact && level == NUM_INEXACT && argc >= 2 &&
-            exact_int64_value(argv[0], &first) && first == 0)
+            exact_int64_value(argv[0], &first) && first == 0) {
+            unsigned divisor = argv[1];
+            if (is_exact(divisor) && is_zero_number(divisor))
+                ERROR_RETURN("/: division by zero");
+            if (IS_INEXACT(divisor) && isnan(to_double(divisor)))
+                return store_inexact(to_double(divisor));
             return store(0);
+        }
     }
 
     switch (level) {
     case NUM_COMPLEX: {
+        unsigned divisor_index = argc == 1 ? 0 : 1;
+        if (IS_COMPLEX(argv[divisor_index])) {
+            unsigned divisor_real = CELL_CAR(argv[divisor_index]);
+            if (is_exact(divisor_real) && is_zero_number(divisor_real)) {
+                // (a+bi)/(di) = b/d - (a/d)i. A real numerator has no
+                // imaginary component, so its resulting real part is exact
+                // zero even if the divisor is NaN or inexact zero.
+                unsigned numerator = argc == 1 ? store(1) : argv[0];
+                gc_protect(&numerator);
+                unsigned numerator_real = IS_COMPLEX(numerator)
+                                              ? CELL_CAR(numerator) : numerator;
+                gc_protect(&numerator_real);
+                unsigned real = IS_COMPLEX(numerator)
+                    ? binary_div(CELL_CDR(numerator), CELL_CDR(argv[divisor_index]))
+                    : store(0);
+                RETURN_IF_ERROR(real);
+                gc_protect(&real);
+                unsigned negative_real = prim_minus(1, &numerator_real);
+                RETURN_IF_ERROR(negative_real);
+                gc_protect(&negative_real);
+                unsigned imag = binary_div(negative_real, CELL_CDR(argv[divisor_index]));
+                RETURN_IF_ERROR(imag);
+                return store_complex(real, imag);
+            }
+        }
+        if (argc == 2 && IS_COMPLEX(argv[0]) && !IS_COMPLEX(argv[1])) {
+            // A real divisor acts independently on both components. Keep
+            // exact values exact rather than converting the whole number.
+            unsigned component = CELL_CAR(argv[0]);
+            unsigned real = binary_div(component, argv[1]);
+            RETURN_IF_ERROR(real);
+            gc_protect(&real);
+            component = CELL_CDR(argv[0]);
+            unsigned imag = binary_div(component, argv[1]);
+            RETURN_IF_ERROR(imag);
+            return store_complex(real, imag);
+        }
         if (all_complex_args_exact(argc, argv)) {
             GC_GUARD;
             unsigned real_res, imag_res;

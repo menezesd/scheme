@@ -87,9 +87,9 @@ unsigned prim_reverse(unsigned argc, unsigned *argv)
 }
 
 // (%sort-fixnums list descending?): the list sorted by < (or >), when it is a
-// proper list of fixnums; #f otherwise, so the caller falls back to the
-// general merge sort. Equal fixnums are indistinguishable, so stability is
-// moot, and fixnums are immediate, so the collector cannot invalidate them.
+// proper list of integers in fixnum range; #f otherwise, so the caller falls
+// back to the general merge sort. Boxed and immediate integers compare by
+// value, so equal keys are indistinguishable and stability is moot.
 static int fixnum_cmp_asc(const void *a, const void *b)
 {
     int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
@@ -105,9 +105,23 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
 {
     (void)argc;
     unsigned count = 0;
-    for (unsigned p = argv[0]; p; p = cdr(p)) {
-        if (!IS_PAIR(p) || !IS_FIXNUM(car(p)) || ++count > 100000000u)
+    // Brent's cycle check shares the validation traversal and uses no
+    // allocation; malformed and cyclic inputs both take the fallback.
+    unsigned checkpoint = argv[0], distance = 0, stride = 1;
+    for (unsigned p = argv[0]; p;) {
+        int64_t value;
+        if (!IS_PAIR(p) || !exact_int64_value(car(p), &value) ||
+            !FITS_FIXNUM(value) || ++count > 100000000u)
             return CELL_ATOM_FALSE;
+        p = cdr(p);
+        distance++;
+        if (p && p == checkpoint)
+            return CELL_ATOM_FALSE;
+        if (distance == stride) {
+            checkpoint = p;
+            stride *= 2;
+            distance = 0;
+        }
     }
     if (count == 0)
         return 0;
@@ -115,8 +129,16 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
     if (!keys)
         return CELL_ATOM_FALSE;
     unsigned i = 0;
-    for (unsigned p = argv[0]; p; p = cdr(p))
-        keys[i++] = FIXNUM_VALUE(car(p));
+    for (unsigned p = argv[0]; p; p = cdr(p)) {
+        int64_t value;
+        // The first pass validated every value; no Scheme allocation occurs
+        // between the two passes, so the list cannot move or change here.
+        if (!exact_int64_value(car(p), &value)) {
+            free(keys);
+            return CELL_ATOM_FALSE;
+        }
+        keys[i++] = (int32_t)value;
+    }
     bool descending = argv[1] != CELL_ATOM_FALSE;
     qsort(keys, count, sizeof(int32_t),
           descending ? fixnum_cmp_desc : fixnum_cmp_asc);
@@ -126,15 +148,17 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
 }
 
 // (%iota-fixnums count start step): the list start, start+step, ... when
-// count, start and step are fixnums and every element is a fixnum; #f
-// otherwise, so the caller falls back to the general iota.
+// the arguments and every element fit fixnums; #f otherwise, so the caller
+// falls back to the general iota. Procedure arguments may be boxed integers.
 unsigned prim_iota_fixnums(unsigned argc, unsigned *argv)
 {
     (void)argc;
-    if (!IS_FIXNUM(argv[0]) || !IS_FIXNUM(argv[1]) || !IS_FIXNUM(argv[2]))
+    int64_t count, start, step;
+    if (!exact_int64_value(argv[0], &count) ||
+        !exact_int64_value(argv[1], &start) ||
+        !exact_int64_value(argv[2], &step) ||
+        !FITS_FIXNUM(start) || !FITS_FIXNUM(step))
         return CELL_ATOM_FALSE;
-    int64_t count = FIXNUM_VALUE(argv[0]);
-    int64_t start = FIXNUM_VALUE(argv[1]), step = FIXNUM_VALUE(argv[2]);
     if (count < 0 || count > 50000000)
         return CELL_ATOM_FALSE;
     if (count == 0)
@@ -143,14 +167,7 @@ unsigned prim_iota_fixnums(unsigned argc, unsigned *argv)
     const int64_t lim = (int64_t)1 << 30;
     if (start < -lim || start >= lim || last < -lim || last >= lim)
         return CELL_ATOM_FALSE;
-    int32_t *keys = malloc((size_t)count * sizeof(int32_t));
-    if (!keys)
-        return CELL_ATOM_FALSE;
-    for (int64_t i = 0; i < count; i++)
-        keys[i] = (int32_t)(start + i * step);
-    unsigned result = list_from_fixnums(keys, (unsigned)count);
-    free(keys);
-    return result;
+    return list_from_fixnum_progression(last, step, (unsigned)count);
 }
 
 // ============================================================================

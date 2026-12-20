@@ -331,9 +331,10 @@ default object, which `default-object?` recognizes:
 (greet "Ada" "Hi")   ; => "Hi, Ada"
 ```
 
-The reader rewrites these forms into ordinary rest-argument lambdas, so both
-engines share the implementation; passing too many arguments is an error.
-Procedure backtraces show the rewritten parameter list.
+Both engines lower these forms to ordinary rest-argument lambdas when creating
+or compiling a procedure; passing too many arguments is an error. Reading the
+form as data leaves it unchanged. Procedure backtraces show the lowered
+parameter list.
 
 MIT's restart protocol is available: `with-simple-restart`, `with-restart`,
 `find-restart`, `invoke-restart`, `bound-restarts`, `use-value`, `continue`,

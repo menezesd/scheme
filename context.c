@@ -1064,6 +1064,26 @@ unsigned list_from_fixnums(const int32_t *keys, unsigned count)
     return result;
 }
 
+unsigned list_from_fixnum_progression(int64_t last, int64_t step, unsigned count)
+{
+    unsigned result = 0;
+    unsigned cell = reserve_nursery_cells(count);
+    if (cell) {
+        for (unsigned i = 0; i < count; i++, cell++) {
+            result = init_cons(cell, MAKE_FIXNUM(last), result);
+            last -= step;
+        }
+    } else {
+        GC_GUARD;
+        gc_protect(&result);
+        for (unsigned i = 0; i < count; i++) {
+            result = alloc_cons(MAKE_FIXNUM(last), result);
+            last -= step;
+        }
+    }
+    return result;
+}
+
 unsigned list_reverse_copy(unsigned list)
 {
     unsigned count;

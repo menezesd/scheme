@@ -494,10 +494,13 @@ unsigned apply_numtower_primitive(unsigned prim_id, unsigned argc,
         if (!require_number(argv[0], "angle"))
             return TOK_ERROR;
         unsigned x = argv[0];
-        // The angle of a positive exact real is exactly 0 (as in MIT).
-        int64_t exact_value;
-        if (exact_int64_value(x, &exact_value) && exact_value > 0)
-            return MAKE_FIXNUM(0);
+        // Every nonnegative exact real has exact angle zero, even when a
+        // rational or bignum does not fit in a machine integer or double.
+        if (!IS_COMPLEX(x) && is_exact(x)) {
+            unsigned numerator = IS_RATIONAL(x) ? CELL_CAR(x) : x;
+            if (!is_negative_number(numerator))
+                return MAKE_FIXNUM(0);
+        }
         double real, imag;
         get_complex_parts(x, &real, &imag);
         return store_inexact(atan2(imag, real));
@@ -506,12 +509,24 @@ unsigned apply_numtower_primitive(unsigned prim_id, unsigned argc,
         unsigned x = argv[0];
         if (!require_number(x, "exact->inexact"))
             return TOK_ERROR;
+        if (IS_COMPLEX(x)) {
+            GC_GUARD;
+            gc_protect(&x);
+            unsigned real = CELL_CAR(x);
+            unsigned imag = CELL_CDR(x);
+            if (IS_INEXACT(real) && IS_INEXACT(imag))
+                return x;
+            if (!IS_INEXACT(real))
+                real = store_inexact(to_double(real));
+            gc_protect(&real);
+            // Re-read after allocating: x and its components may have moved.
+            imag = CELL_CDR(x);
+            if (!IS_INEXACT(imag))
+                imag = store_inexact(to_double(imag));
+            return store_complex(real, imag);
+        }
         if (!is_exact(x))
             return x;
-        if (IS_COMPLEX(x)) {
-            return make_complex_inexact(to_double(CELL_CAR(x)),
-                                        to_double(CELL_CDR(x)));
-        }
         return store_inexact(to_double(x));
     }
     case PINEXACT2EXACT: {
