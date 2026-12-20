@@ -37,6 +37,19 @@ void format_wrong_type_message(char *buf, size_t size, unsigned obj,
                                unsigned argpos, const char *who);
 void format_bad_range_message(char *buf, size_t size, unsigned obj,
                               unsigned argpos, const char *who);
+// Report those messages through show_error. The _int form names an integer
+// argument the caller has already converted.
+void error_wrong_type(unsigned obj, unsigned argpos, const char *who);
+void error_bad_range(unsigned obj, unsigned argpos, const char *who);
+void error_bad_range_int(int64_t value, unsigned argpos, const char *who);
+// Division by zero in who, worded as MIT does: "Division by zero signalled
+// by /." or, for the integer divisions, a bad second operand of
+// integer-quotient or integer-remainder.
+void error_division_by_zero(const char *who);
+// MIT's "The object a, passed as an argument to floor, is not a real number."
+void error_not_real(unsigned obj, const char *who);
+// MIT's "The object 1.5, passed as an argument to lcm, is not an integer."
+void error_not_integer(unsigned obj, const char *who);
 
 // Get type name for error messages
 const char *type_name(unsigned cell);

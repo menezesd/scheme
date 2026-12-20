@@ -478,7 +478,8 @@
 (test "guard around eval catches the error raised inside" 'caught
       (guard (e (#t 'caught))
         (eval '(car '()) (interaction-environment))))
-(test "error inside eval reaches an outer guard as itself" "car: not a pair"
+(test "error inside eval reaches an outer guard as itself"
+      "The object (), passed as the first argument to car, is not the correct type."
       (guard (e ((error-object? e) (error-object-message e)))
         (eval '(car '()) (interaction-environment))))
 (test "guard around eval in an import environment" 'caught
@@ -2374,7 +2375,8 @@ b")
          (list y (getx))))))
 
 ;; guard's handler parameter must be renamed throughout its body.
-(test "guard through eval" "car: not a pair"
+(test "guard through eval"
+    "The object 5, passed as the first argument to car, is not the correct type."
     (let loop ((i 0) (r #f))
       (if (= i 20)
           r
@@ -2696,7 +2698,8 @@ b")
 (test "renamed identifiers in quoted data are plain symbols" '(if x a b)
       (let ((if 1) (x 2)) (pm-quoted a b)))
 
-(test "er transformer error is a catchable error" "macro transformer: car: not a pair"
+(test "er transformer error is a catchable error"
+      "macro transformer: The object (), passed as the first argument to car, is not the correct type."
       (guard (e (#t (condition/report-string e)))
         (eval '(let-syntax ((bad (er-macro-transformer (lambda (f r c) (car '())))))
                  (bad))

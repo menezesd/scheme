@@ -683,7 +683,7 @@
              (different-real (make-rectangular (/ 8 3) (/ 13 5))))
          (list (= a b) (= a different-imag) (= a different-real))))
 (check "zero? retains its operand across comparison allocations"
-       '(#f #f "=: not a number")
+       '(#f #f "The object \"not numeric\", passed as the first argument to integer-equal?, is not the correct type.")
        (list (zero? (/ 1 3))
              (zero? (make-rectangular 0 1))
              (guard (e ((error-object? e) (error-object-message e)))
@@ -1019,7 +1019,7 @@
            (list ((record-accessor q 'a) r) ((record-accessor q 'b) r)
                  (map (lambda (f) ((record-accessor q f) s)) '(a b c))))))
 (check "error objects survive collections"
-       '(("boom" (1 (2 3))) ("car: not a pair" ()) #t)
+       '(("boom" (1 (2 3))) ("The object (), passed as the first argument to car, is not the correct type." ()) #t)
        (let ((user (guard (e (#t e)) (error "boom" 1 (list 2 3))))
              (runtime (guard (e (#t e)) (car (list-tail (list 1) 1)))))
          (gc-flip)

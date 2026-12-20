@@ -167,7 +167,7 @@ its definition and source line; repeated frames of one procedure are folded
 into one line:
 
 ```
-Unhandled exception: car: not a pair
+Unhandled exception: The object (), passed as the first argument to car, is not the correct type.
   in (fact n) at fact.scm:1
   ... 3 more frames in (fact n)
   in <top-level> at fact.scm:2

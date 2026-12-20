@@ -5329,7 +5329,9 @@ TEST(vm_zero_tests_a_rational_numerator_after_validating_the_denominator)
 
     cell_set_cdr(rational, numerator);
     ASSERT_EQ(run_unary_opcode_on_const(OP_ZEROP, rational), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error, "VM error: =: not a number");
+    ASSERT_STR_EQ(ctx.last_error,
+                  "VM error: The object [invalid-number], passed as the first "
+                  "argument to integer-equal?, is not the correct type.");
     PASS();
 }
 

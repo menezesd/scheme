@@ -206,7 +206,7 @@ unsigned prim_cxr(unsigned prim_id, unsigned argc, unsigned *argv)
     unsigned x = argv[0];
     for (unsigned i = 0; i < level; i++, path >>= 1) {
         if (!IS_PAIR(x)) {
-            show_error("%s: not a pair", name);
+            error_wrong_type(argv[0], 1, name);
             return TOK_ERROR;
         }
         x = (path & 1) ? cdr(x) : car(x);
@@ -290,13 +290,14 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
                             bool assoc, const char *name)
 {
     kind = effective_match(kind, key);
+    unsigned list_arg = lst;
     unsigned checkpoint = lst;
     unsigned steps = 0, limit = 1;
     while (IS_PAIR(lst)) {
         unsigned x = car(lst);
         if (assoc) {
             if (!IS_PAIR(x)) {
-                show_error("%s: improper association list", name);
+                error_wrong_type(list_arg, 0, name);
                 return TOK_ERROR;
             }
             if (keys_match(kind, key, car(x)))
@@ -316,10 +317,7 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
         }
     }
     if (lst) {
-        if (assoc)
-            show_error("%s: improper association list", name);
-        else
-            show_error("%s: improper list", name);
+        error_wrong_type(list_arg, 0, name);
         return TOK_ERROR;
     }
     return CELL_ATOM_FALSE;
@@ -374,7 +372,7 @@ static bool list_index_arg(unsigned k, int64_t *small, const bignum **big,
         }
     }
     if (!valid)
-        show_error("%s: expected nonnegative integer", name);
+        error_wrong_type(k, 2, name);
     return valid;
 }
 
@@ -391,7 +389,9 @@ static unsigned list_tail_cell(unsigned lst, int64_t k, const bignum *big,
     int64_t taken = 0;
     while (big || taken < k) {
         if (!IS_PAIR(lst)) {
-            show_error("%s: index out of bounds", name);
+            // MIT reports the cdr that walked off the list.
+            (void)name;
+            error_wrong_type(lst, 1, "cdr");
             return TOK_ERROR;
         }
         lst = cdr(lst);
@@ -450,7 +450,7 @@ unsigned prim_list_ref(unsigned argc, unsigned *argv)
     if (tail == TOK_ERROR)
         return TOK_ERROR;
     if (!IS_PAIR(tail)) {
-        show_error("list-ref: index out of bounds");
+        error_wrong_type(tail, 1, "car"); // as MIT, which takes its car
         return TOK_ERROR;
     }
     return car(tail);

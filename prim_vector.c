@@ -7,18 +7,38 @@
 #include <limits.h>
 #include <string.h>
 
-static bool require_vector(unsigned value, const char *name)
+// argpos: the vector's position among the procedure's arguments, for MIT's
+// error message (0: "an argument").
+static bool require_vector_arg(unsigned value, unsigned argpos,
+                               const char *name)
 {
     if (IS_VECTOR(value) && vector_data_well_formed(GET_VECTOR_PTR(value)))
         return true;
-    show_error("%s: not a vector", name);
+    error_wrong_type(value, argpos, name);
     return false;
 }
 
+static bool require_vector(unsigned value, const char *name)
+{
+    return require_vector_arg(value, 1, name);
+}
+
+// The index argument of vector-ref and vector-set!, their second.
 static bool vector_index(unsigned value, unsigned vec, int64_t *idx,
                          const char *name)
 {
-    return expect_index(value, vector_len(vec), idx, name);
+    if (!exact_int64_value(value, idx)) {
+        if (IS_EXACT_INT(value))
+            error_bad_range(value, 2, name);
+        else
+            error_wrong_type(value, 2, name);
+        return false;
+    }
+    if (*idx < 0 || (uint64_t)*idx >= (uint64_t)vector_len(vec)) {
+        error_bad_range(value, 2, name);
+        return false;
+    }
+    return true;
 }
 
 static unsigned make_filled_vector(unsigned len_arg, unsigned fill,
@@ -73,9 +93,9 @@ static unsigned copy_vector_range(unsigned argc, unsigned *argv)
     const char *name = "vector-copy!";
     unsigned to = argv[0], from = argv[2];
     int64_t at, start, end;
-    if (!require_vector(from, name) ||
+    if (!require_vector_arg(from, 3, name) ||
         !vector_range(argc, argv, 3, from, &start, &end, name) ||
-        !require_vector(to, name) ||
+        !require_vector_arg(to, 1, name) ||
         !expect_nonneg_int64(argv[1], &at, name))
         return TOK_ERROR;
     int64_t count = end - start;

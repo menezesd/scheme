@@ -5024,7 +5024,10 @@ static bool emit_unary_arithmetic(compile_ctx *cctx, int64_t prim,
 {
     if (argc != 2)
         return false;
-    for (unsigned i = 0; i < 2; i++) {
+    // Only a constant second operand: the opcodes forget operand order,
+    // which MIT's error messages report ("passed as the second argument to
+    // integer-add"), so (+ 1 n) stays a general addition.
+    for (unsigned i = 1; i < 2; i++) {
         if (!args[i].is_const || !IS_NUM(args[i].value))
             continue;
         int64_t value = CELL_ID(args[i].value);

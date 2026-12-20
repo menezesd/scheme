@@ -507,10 +507,13 @@ static inline bool expect_exact_int64(unsigned val, int64_t *out,
         bignum *bn = get_bignum(val);
         if (bn && bn_to_int64(bn, out) == 0)
             return true;
-        show_error("%s: %s", name, bn ? "integer too large" : "invalid bignum");
+        if (bn)
+            error_bad_range(val, 0, name);
+        else
+            show_error("%s: invalid bignum", name);
         return false;
     }
-    show_error("%s: expected exact integer", name);
+    error_wrong_type(val, 0, name);
     return false;
 }
 
@@ -533,7 +536,7 @@ static inline bool expect_nonneg_int64(unsigned val, int64_t *out,
     if (!expect_exact_int64(val, out, name))
         return false;
     if (*out < 0) {
-        show_error("%s: expected non-negative integer", name);
+        error_bad_range(val, 0, name);
         return false;
     }
     return true;
@@ -564,12 +567,47 @@ static inline bool check_numeric_args(unsigned args, const char *name)
     return true;
 }
 
+// Report argv[i], not a number, as MIT does: by the binary operator the
+// generic arithmetic reduces to (integer-add for +, integer-less? for <, ...)
+// and the operand's position there. > and <= swap their operands.
+static inline void report_non_numeric_operand(unsigned argc, unsigned *argv,
+                                              unsigned i, const char *name)
+{
+    static const struct {
+        const char *name;
+        const char *op;
+        bool swapped;
+    } ops[] = {
+        {"+", "integer-add", false},       {"-", "integer-subtract", false},
+        {"*", "integer-multiply", false},  {"/", "/", false},
+        {"<", "integer-less?", false},     {">", "integer-less?", true},
+        {"<=", "integer-less?", true},     {">=", "integer-less?", false},
+        {"=", "integer-equal?", false},
+    };
+    for (size_t k = 0; k < sizeof(ops) / sizeof(*ops); k++) {
+        if (strcmp(name, ops[k].name) != 0)
+            continue;
+        if (argc == 1 && strcmp(name, "-") == 0) {
+            error_wrong_type(argv[i], 1, "integer-negate");
+            return;
+        }
+        // Later operands meet the running result as the second operand.
+        // MIT folds a longer argument list into the first operand.
+        bool second = i == 1;
+        if (ops[k].swapped && argc == 2)
+            second = !second;
+        error_wrong_type(argv[i], second ? 2 : 1, ops[k].op);
+        return;
+    }
+    error_wrong_type(argv[i], 0, name);
+}
+
 static inline bool check_numeric_argv(unsigned argc, unsigned *argv,
                                       const char *name)
 {
     for (unsigned i = 0; i < argc; i++) {
         if (!is_numeric(argv[i])) {
-            show_error("%s: not a number", name);
+            report_non_numeric_operand(argc, argv, i, name);
             return false;
         }
     }
@@ -579,7 +617,7 @@ static inline bool check_numeric_argv(unsigned argc, unsigned *argv,
 static inline bool index_in_bounds(int64_t idx, size_t len, const char *name)
 {
     if ((uint64_t)idx >= len) {
-        show_error("%s: index out of bounds", name);
+        error_bad_range_int(idx, 0, name);
         return false;
     }
     return true;
@@ -596,7 +634,7 @@ static inline bool require_number(unsigned x, const char *name)
 {
     if (is_numeric(x))
         return true;
-    show_error("%s: not a number", name);
+    error_wrong_type(x, 0, name);
     return false;
 }
 
@@ -604,14 +642,14 @@ static inline bool require_real(unsigned x, const char *name)
 {
     if (is_numeric(x) && !IS_COMPLEX(x))
         return true;
-    show_error("%s: not a real number", name);
+    error_not_real(x, name);
     return false;
 }
 
 static inline bool expect_char_value(unsigned val, int *out, const char *name)
 {
     if (!IS_CHAR(val)) {
-        show_error("%s: not a character", name);
+        error_wrong_type(val, 0, name);
         return false;
     }
     int64_t code = CELL_ID(val);
@@ -626,7 +664,7 @@ static inline bool expect_char_value(unsigned val, int *out, const char *name)
 static inline char *require_string_ptr(unsigned value, const char *name)
 {
     if (!IS_STRING(value)) {
-        show_error("%s: not a string", name);
+        error_wrong_type(value, 0, name);
         return NULL;
     }
     char *s = GET_STRING_PTR(value);

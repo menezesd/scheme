@@ -230,6 +230,10 @@ static unsigned char_transform(unsigned prim_id, unsigned arg, const char *name)
 
 static unsigned char_code_value(unsigned arg, const char *name)
 {
+    if (!IS_CHAR(arg)) {
+        error_wrong_type(arg, 1, name);
+        return TOK_ERROR;
+    }
     int c;
     if (!expect_char_value(arg, &c, name))
         return TOK_ERROR;

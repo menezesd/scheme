@@ -24,6 +24,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "context.h"
+#include "writer.h"
 #include "bignum.h"
 #include "bytecode.h"
 #include "compiled_pattern.h"
@@ -1087,7 +1088,7 @@ unsigned list_from_fixnum_progression(int64_t last, int64_t step, unsigned count
 unsigned list_reverse_copy(unsigned list)
 {
     unsigned count;
-    if (!list_length_checked(list, &count, "reverse"))
+    if (!list_argument_length(list, &count, 0, "reverse"))
         return TOK_ERROR;
     unsigned reversed = 0;
     unsigned cell = reserve_nursery_cells(count);
@@ -2094,7 +2095,7 @@ unsigned make_vector_from_argv(unsigned len, unsigned *argv)
 unsigned make_vector_from_list(unsigned list, const char *name)
 {
     unsigned len;
-    if (!list_length_checked(list, &len, name))
+    if (!list_argument_length(list, &len, 1, name))
         return TOK_ERROR;
     GC_GUARD;
     gc_protect(&list);
@@ -2795,6 +2796,19 @@ bool pair_chain_length_and_tail(unsigned lst, unsigned *len, unsigned *tail)
     return walk_pair_chain(lst, tail, len, NULL);
 }
 
+bool list_argument_length(unsigned lst, unsigned *len_out, unsigned argpos,
+                          const char *name)
+{
+    unsigned tail, len;
+    if (!walk_pair_chain(lst, &tail, &len, NULL) || tail) {
+        error_wrong_type(lst, argpos, name);
+        return false;
+    }
+    if (len_out)
+        *len_out = len;
+    return true;
+}
+
 bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
 {
     unsigned tail, len;
@@ -2814,7 +2828,7 @@ bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
 unsigned last_pair(unsigned list)
 {
     if (!IS_PAIR(list)) {
-        show_error("last-pair: not a pair");
+        error_wrong_type(list, 0, "last-pair");
         return TOK_ERROR;
     }
     unsigned last;
@@ -3241,7 +3255,7 @@ bool list_append_copy(unsigned *head, unsigned *tail, unsigned list,
                       const char *name)
 {
     unsigned count;
-    if (!list_length_checked(list, &count, name))
+    if (!list_argument_length(list, &count, 0, name))
         return false;
     if (count)
         copy_pair_spine(head, tail, list, count);

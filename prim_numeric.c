@@ -57,6 +57,24 @@ static unsigned exact_zero_times_complex(unsigned x)
     return store_complex(real_result, imag_result);
 }
 
+// Report whichever of an integer division's operands is not an exact
+// integer, as MIT does: by the integer operation it reduces to.
+static void report_integer_operands(unsigned xa, unsigned xb,
+                                    const char *name)
+{
+    const char *op = name;
+    if (strcmp(name, "quotient") == 0)
+        op = "integer-quotient";
+    else if (strcmp(name, "remainder") == 0 || strcmp(name, "modulo") == 0)
+        op = "integer-remainder";
+    bool first_bad = !(IS_EXACT_INT(xa) && is_numeric(xa));
+    unsigned bad = first_bad ? xa : xb;
+    if (is_numeric(bad) && !IS_COMPLEX(bad))
+        error_not_integer(bad, name);
+    else
+        error_wrong_type(bad, first_bad ? 1 : 2, op);
+}
+
 static bool require_exact_integer_pair(unsigned xa, unsigned xb,
                                        const char *name)
 {
@@ -64,7 +82,7 @@ static bool require_exact_integer_pair(unsigned xa, unsigned xb,
         is_numeric(xb))
         return true;
 
-    show_error("%s: expected exact integer", name);
+    report_integer_operands(xa, xb, name);
     return false;
 }
 
@@ -82,7 +100,7 @@ static bool bignum_division_operands(unsigned xa, unsigned xb, bignum **a_out,
     if (bn_is_zero(b)) {
         bn_free(a);
         bn_free(b);
-        show_error("%s: division by zero", name);
+        error_division_by_zero(name);
         return false;
     }
 
@@ -873,7 +891,7 @@ unsigned prim_div(unsigned argc, unsigned *argv)
                     if (!exact_int64_value(argv[j], &ignored))
                         goto slow_path;
                 }
-                ERROR_RETURN("/: division by zero");
+                ERROR_RETURN("Division by zero signalled by /.");
             }
             if (__builtin_mul_overflow(denom, d, &denom))
                 goto slow_path;
@@ -924,7 +942,7 @@ slow_path:;
             exact_int64_value(argv[0], &first) && first == 0) {
             unsigned divisor = argv[1];
             if (is_exact(divisor) && is_zero_number(divisor))
-                ERROR_RETURN("/: division by zero");
+                ERROR_RETURN("Division by zero signalled by /.");
             if (IS_INEXACT(divisor) && isnan(to_double(divisor)))
                 return store_inexact(to_double(divisor));
             return store(0);
@@ -987,7 +1005,7 @@ slow_path:;
                 RETURN_IF_ERROR(denom);
                 gc_protect(&denom);
                 if (is_zero_number(denom)) {
-                    ERROR_RETURN("/: division by zero");
+                    ERROR_RETURN("Division by zero signalled by /.");
                 }
                 unsigned new_real = binary_div(real_res, denom);
                 RETURN_IF_ERROR(new_real);
@@ -1026,7 +1044,7 @@ slow_path:;
                 RETURN_IF_ERROR(denom);
                 gc_protect(&denom);
                 if (is_zero_number(denom)) {
-                    ERROR_RETURN("/: division by zero");
+                    ERROR_RETURN("Division by zero signalled by /.");
                 }
                 unsigned num_real = binary_add(ac, bd);
                 RETURN_IF_ERROR(num_real);
@@ -1068,7 +1086,7 @@ slow_path:;
         gc_protect(&denom);
         if (argc == 1) {
             if (is_zero_cell(num))
-                ERROR_RETURN("/: division by zero");
+                ERROR_RETURN("Division by zero signalled by /.");
             return normalize_rational_cells(denom, num);
         }
         for (unsigned i = 1; i < argc; i++) {
@@ -1077,7 +1095,7 @@ slow_path:;
             gc_protect(&n);
             gc_protect(&d);
             if (is_zero_cell(n)) {
-                ERROR_RETURN("/: division by zero");
+                ERROR_RETURN("Division by zero signalled by /.");
             }
             num = multiply_cells(num, d);
             RETURN_IF_ERROR(num);
@@ -1110,7 +1128,7 @@ unsigned prim_divlike_inexact(unsigned (*fn)(unsigned, unsigned *),
         if (IS_INEXACT(conv[i])) {
             double d = to_double(conv[i]);
             if (!isfinite(d) || floor(d) != d) {
-                show_error("%s: expected integer", name);
+                error_not_integer(conv[i], name);
                 return TOK_ERROR;
             }
             unsigned v = prim_inexact_to_exact(conv[i]);
@@ -1174,7 +1192,7 @@ unsigned prim_modulo(unsigned argc, unsigned *argv)
     }
     int64_t a, b;
     if (!exact_int64_value(xa, &a) || !exact_int64_value(xb, &b)) {
-        show_error("modulo: expected exact integer");
+        report_integer_operands(xa, xb, "modulo");
         return TOK_ERROR;
     }
     CHECK_DIV_ZERO(b, "modulo");
@@ -1210,7 +1228,7 @@ unsigned prim_remainder(unsigned argc, unsigned *argv)
     }
     int64_t a, b;
     if (!exact_int64_value(xa, &a) || !exact_int64_value(xb, &b)) {
-        show_error("remainder: expected exact integer");
+        report_integer_operands(xa, xb, "remainder");
         return TOK_ERROR;
     }
     CHECK_DIV_ZERO(b, "remainder");
@@ -1243,7 +1261,7 @@ unsigned prim_quotient(unsigned argc, unsigned *argv)
     }
     int64_t a, b;
     if (!exact_int64_value(xa, &a) || !exact_int64_value(xb, &b)) {
-        show_error("quotient: expected exact integer");
+        report_integer_operands(xa, xb, "quotient");
         return TOK_ERROR;
     }
     CHECK_DIV_ZERO(b, "quotient");
@@ -1271,7 +1289,7 @@ unsigned prim_truncate_divrem(unsigned argc, unsigned *argv)
 
     int64_t a, b;
     if (!exact_int64_value(xa, &a) || !exact_int64_value(xb, &b)) {
-        show_error("truncate/: expected exact integer");
+        report_integer_operands(xa, xb, "truncate/");
         return TOK_ERROR;
     }
     CHECK_DIV_ZERO(b, "truncate/");
@@ -1309,7 +1327,7 @@ unsigned prim_floor_divrem(unsigned argc, unsigned *argv)
 
     int64_t a, b;
     if (!exact_int64_value(xa, &a) || !exact_int64_value(xb, &b)) {
-        show_error("floor/: expected exact integer");
+        report_integer_operands(xa, xb, "floor/");
         return TOK_ERROR;
     }
     CHECK_DIV_ZERO(b, "floor/");

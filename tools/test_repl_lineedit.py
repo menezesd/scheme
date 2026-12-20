@@ -404,7 +404,7 @@ def test_multiline(engine_args):
         repl.expect(r"unexpected reader token")
         repl.prompt()
         repl.send("(car '())\r")
-        repl.expect(r"car: not a pair")
+        repl.expect(r"passed as the first argument to car, is not the correct type")
         repl.prompt()
         repl.entry("(+ 1 1)\r", "2")
         # Bracketed paste: newlines are inserted, not submitted

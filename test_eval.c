@@ -5138,7 +5138,7 @@ TEST(compiled_vector_quasiquote_validates_splice_before_later_elements)
     ASSERT_EQ(compiled_eval_string(
                   "`#(,@(cons 1 2) ,(set! later-splice-element-ran? #t))", env),
               TOK_ERROR);
-    ASSERT(strstr(ctx.last_error, "append: improper list") != NULL);
+    ASSERT(strstr(ctx.last_error, "argument to append") != NULL);
     ASSERT_EQ(compiled_eval_string("later-splice-element-ran?", env),
               ctx.atom_false);
     PASS();
@@ -8197,7 +8197,7 @@ TEST(trmc_append_rejects_a_circular_operand)
     ASSERT(code != NULL);
     ASSERT(code_tree_has_opcode(code, OP_TRMC_SPLICE));
     ASSERT(compiled_eval_string(source, env) == TOK_ERROR);
-    ASSERT(strstr(ctx.last_error, "append: circular list") != NULL);
+    ASSERT(strstr(ctx.last_error, "argument to append") != NULL);
     PASS();
 }
 

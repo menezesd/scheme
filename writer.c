@@ -131,7 +131,8 @@ void format_object_repr(char *buf, size_t size, unsigned obj)
         snprintf(buf, size, "?");
         return;
     }
-    bool ok = write_simple_obj_port_checked(obj, mem);
+    // write labels cycles, so a circular list prints as #0=(1 2 . #0#).
+    bool ok = write_obj_port_checked(obj, mem);
     fclose(mem);
     if (!ok || !mem_buf)
         snprintf(buf, size, "%s", "#[object]");
@@ -174,6 +175,62 @@ void format_bad_range_message(char *buf, size_t size, unsigned obj,
 {
     format_bad_argument_message(buf, size, obj, argpos, who,
                                 "in the correct range");
+}
+
+void error_wrong_type(unsigned obj, unsigned argpos, const char *who)
+{
+    char buf[sizeof(ctx.last_error)];
+    format_wrong_type_message(buf, sizeof(buf), obj, argpos, who);
+    show_error("%s", buf);
+}
+
+void error_bad_range(unsigned obj, unsigned argpos, const char *who)
+{
+    char buf[sizeof(ctx.last_error)];
+    format_bad_range_message(buf, sizeof(buf), obj, argpos, who);
+    show_error("%s", buf);
+}
+
+void error_division_by_zero(const char *who)
+{
+    if (strcmp(who, "quotient") == 0) {
+        error_bad_range_int(0, 2, "integer-quotient");
+    } else if (strcmp(who, "remainder") == 0 || strcmp(who, "modulo") == 0) {
+        error_bad_range_int(0, 2, "integer-remainder");
+    } else {
+        show_error("Division by zero signalled by %s.", who);
+    }
+}
+
+void error_not_real(unsigned obj, const char *who)
+{
+    char buf[sizeof(ctx.last_error)];
+    format_bad_argument_message(buf, sizeof(buf), obj, 0, who,
+                                "a real number");
+    show_error("%s", buf);
+}
+
+void error_not_integer(unsigned obj, const char *who)
+{
+    char buf[sizeof(ctx.last_error)];
+    format_bad_argument_message(buf, sizeof(buf), obj, 0, who, "an integer");
+    show_error("%s", buf);
+}
+
+void error_bad_range_int(int64_t value, unsigned argpos, const char *who)
+{
+    char buf[sizeof(ctx.last_error)];
+    if (argpos >= 1 && argpos <= 10)
+        snprintf(buf, sizeof(buf),
+                 "The object %lld, passed as the %s argument to %s, is not "
+                 "in the correct range.",
+                 (long long)value, ordinal_word(argpos), who);
+    else
+        snprintf(buf, sizeof(buf),
+                 "The object %lld, passed as an argument to %s, is not in "
+                 "the correct range.",
+                 (long long)value, who);
+    show_error("%s", buf);
 }
 
 // ============================================================================

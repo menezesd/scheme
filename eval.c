@@ -1367,9 +1367,10 @@ void apply_function(unsigned fn, unsigned args, unsigned env, unsigned cont)
         return;
     }
 
-    char message[128];
-    snprintf(message, sizeof(message), "not a procedure, got %s",
-             type_name(fn));
+    char repr[160], message[256];
+    format_object_repr(repr, sizeof(repr), fn);
+    snprintf(message, sizeof(message), "The object %s is not applicable.",
+             repr);
     cps_signal_error(message, env, cont);
 }
 

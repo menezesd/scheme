@@ -133,6 +133,10 @@ unsigned list_from_fixnums(const int32_t *keys, unsigned count);
 // The caller ensures step and every generated value fit the fixnum range.
 unsigned list_from_fixnum_progression(int64_t last, int64_t step, unsigned count);
 unsigned list_reverse_copy(unsigned list);
+// The length of the proper list lst, an argument (at argpos, 0 if unknown) of
+// the procedure name; reports anything else as MIT's wrong-type error.
+bool list_argument_length(unsigned lst, unsigned *len_out, unsigned argpos,
+                          const char *name);
 
 // Shadow stack of GC roots: addresses of C variables holding cell indices,
 // which every collection updates in place. gc_protect pushes one, and

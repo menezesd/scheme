@@ -80,28 +80,43 @@ static const char *vm_primitive_error(unsigned prim_id, unsigned a, unsigned b)
     return "invalid operands";
 }
 
-static vector_data *vm_expect_vector_data(vm_state *vm, unsigned vec,
-                                          const char *msg)
+// MIT's wording for a bad operand of an inline opcode. Formatted only on the
+// error path, into a buffer that holds it until the error is signalled.
+static char vm_error_message[512];
+
+static const char *vm_wrong_type_message(unsigned obj, unsigned argpos,
+                                         const char *who)
 {
-    if (!IS_VECTOR(vec)) {
-        VM_ERROR(vm, msg);
-        return NULL;
-    }
-    vector_data *vd = GET_VECTOR_PTR(vec);
-    if (!vector_data_well_formed(vd)) {
-        VM_ERROR(vm, msg);
-        return NULL;
-    }
-    return vd;
+    format_wrong_type_message(vm_error_message, sizeof(vm_error_message),
+                              obj, argpos, who);
+    return vm_error_message;
 }
 
-static bool vm_expect_vector_index(vm_state *vm, unsigned vec, unsigned idx,
-                                   const char *not_vector_msg,
-                                   const char *not_integer_msg,
-                                   const char *out_of_bounds_msg,
-                                   vector_data **vd_out, unsigned *idx_out)
+static const char *vm_bad_range_message(unsigned obj, unsigned argpos,
+                                        const char *who)
 {
-    vector_data *vd = vm_expect_vector_data(vm, vec, not_vector_msg);
+    format_bad_range_message(vm_error_message, sizeof(vm_error_message), obj,
+                             argpos, who);
+    return vm_error_message;
+}
+
+static vector_data *vm_expect_vector_data(vm_state *vm, unsigned vec,
+                                          const char *who)
+{
+    if (!IS_VECTOR(vec) || !vector_data_well_formed(GET_VECTOR_PTR(vec))) {
+        VM_ERROR(vm, vm_wrong_type_message(vec, 1, who));
+        return NULL;
+    }
+    return GET_VECTOR_PTR(vec);
+}
+
+// The vector and index operands of vector-ref or vector-set! (who), checked
+// as the primitive does.
+static bool vm_expect_vector_index(vm_state *vm, unsigned vec, unsigned idx,
+                                   const char *who, vector_data **vd_out,
+                                   unsigned *idx_out)
+{
+    vector_data *vd = vm_expect_vector_data(vm, vec, who);
     if (!vd)
         return false;
 
@@ -111,12 +126,13 @@ static bool vm_expect_vector_index(vm_state *vm, unsigned vec, unsigned idx,
     } else if (IS_NUM(idx)) {
         i = CELL_ID(idx);
     } else {
-        VM_ERROR(vm, not_integer_msg);
+        VM_ERROR(vm, IS_EXACT_INT(idx) ? vm_bad_range_message(idx, 2, who)
+                                           : vm_wrong_type_message(idx, 2, who));
         return false;
     }
 
     if (i < 0 || (uint64_t)i >= vd->len) {
-        VM_ERROR(vm, out_of_bounds_msg);
+        VM_ERROR(vm, vm_bad_range_message(idx, 2, who));
         return false;
     }
 
@@ -354,12 +370,15 @@ static unsigned vm_numeq_zero(unsigned *n)
 }
 
 // Type check macro that breaks on failure (handles fixnums safely)
-#define VM_CHECK_PAIR(vm, val, msg)                                            \
+// val must be a pair; otherwise obj, the operation's first argument (val
+// itself, or the list a cadr-style accessor was walking), is reported as the
+// wrong type for who.
+#define VM_CHECK_PAIR(vm, val, obj, who)                                       \
     do {                                                                       \
         if ((vm)->error)                                                       \
             goto vm_dispatch_error;                                            \
         if (IS_FIXNUM(val) || !IS_PAIR(val))                                   \
-            VM_ERROR_BREAK(vm, msg);                                           \
+            VM_ERROR_BREAK(vm, vm_wrong_type_message(obj, 1, who));            \
     } while (0)
 
 // ============================================================================
@@ -2490,7 +2509,9 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         return;
     }
 
-    show_error("not a procedure, got %s", type_name(fn));
+    char repr[160];
+    format_object_repr(repr, sizeof(repr), fn);
+    show_error("The object %s is not applicable.", repr);
     VM_ERROR(vm, ctx.last_error[0] ? ctx.last_error : "not a procedure");
 }
 
@@ -3331,14 +3352,14 @@ static unsigned vm_dispatch(vm_state *vm)
         // Specialized opcodes for common operations
         case OP_CAR: {
             unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "car: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, "car");
             vm->stack[vm->sp++] = car(pair);
             break;
         }
 
         case OP_CDR: {
             unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "cdr: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, "cdr");
             vm->stack[vm->sp++] = cdr(pair);
             break;
         }
@@ -3550,7 +3571,7 @@ static unsigned vm_dispatch(vm_state *vm)
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int32_t va = FIXNUM_VALUE(a), vb = FIXNUM_VALUE(b);
                 if (vb == 0)
-                    VM_ERROR_BREAK(vm, "/: division by zero");
+                    VM_ERROR_BREAK(vm, "Division by zero signalled by /.");
                 if (va % vb == 0) {
                     int64_t q = (int64_t)va / (int64_t)vb;
                     vm_push_integer_result_in_freed_slot(vm, q);
@@ -3592,7 +3613,7 @@ static unsigned vm_dispatch(vm_state *vm)
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int32_t va = FIXNUM_VALUE(a), vb = FIXNUM_VALUE(b);
                 if (vb == 0)
-                    VM_ERROR_BREAK(vm, "modulo: division by zero");
+                    VM_ERROR_BREAK(vm, vm_primitive_error(PMOD, a, b));
                 int32_t r = va % vb;
                 if ((r > 0 && vb < 0) || (r < 0 && vb > 0))
                     r += vb;
@@ -3701,18 +3722,18 @@ static unsigned vm_dispatch(vm_state *vm)
         // More list operations
         case OP_CADR: {
             unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "cadr: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, "cadr");
             unsigned inner = cdr(pair);
-            VM_CHECK_PAIR(vm, inner, "cadr: not a pair");
+            VM_CHECK_PAIR(vm, inner, pair, "cadr");
             vm->stack[vm->sp++] = car(inner);
             break;
         }
 
         case OP_CDDR: {
             unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "cddr: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, "cddr");
             unsigned inner = cdr(pair);
-            VM_CHECK_PAIR(vm, inner, "cddr: not a pair");
+            VM_CHECK_PAIR(vm, inner, pair, "cddr");
             vm->stack[vm->sp++] = cdr(inner);
             break;
         }
@@ -3723,8 +3744,7 @@ static unsigned vm_dispatch(vm_state *vm)
             if (!vm_pop2(vm, &pair, &val))
                 break;
             bool set_car = op == OP_SETCAR;
-            VM_CHECK_PAIR(vm, pair, set_car ? "set-car!: not a pair"
-                                            : "set-cdr!: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, set_car ? "set-car!" : "set-cdr!");
             gc_protect(&pair);
             val = ensure_boxed(val);
             gc_unprotect(1);
@@ -3785,18 +3805,18 @@ static unsigned vm_dispatch(vm_state *vm)
         // Additional list accessors
         case OP_CAAR: {
             unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "caar: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, "caar");
             unsigned inner = car(pair);
-            VM_CHECK_PAIR(vm, inner, "caar: not a pair");
+            VM_CHECK_PAIR(vm, inner, pair, "caar");
             vm->stack[vm->sp++] = car(inner);
             break;
         }
 
         case OP_CDAR: {
             unsigned pair = vm_pop(vm);
-            VM_CHECK_PAIR(vm, pair, "cdar: not a pair");
+            VM_CHECK_PAIR(vm, pair, pair, "cdar");
             unsigned inner = car(pair);
-            VM_CHECK_PAIR(vm, inner, "cdar: not a pair");
+            VM_CHECK_PAIR(vm, inner, pair, "cdar");
             vm->stack[vm->sp++] = cdr(inner);
             break;
         }
@@ -3889,7 +3909,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 if (IS_PAIR(value) || IS_NIL(value)) {
                     unsigned length;
                     vm->sp--;
-                    if (!list_length_checked(value, &length, "length"))
+                    if (!list_argument_length(value, &length, 0, "length"))
                         VM_ERROR_BREAK(vm, ctx.last_error);
                     vm_push_integer_result_in_freed_slot(vm, length);
                     break;
@@ -3916,10 +3936,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 break;
             vector_data *vd;
             unsigned i;
-            if (!vm_expect_vector_index(
-                    vm, vec, idx, "vector-ref: not a vector",
-                    "vector-ref: expected exact integer",
-                    "vector-ref: index out of bounds", &vd, &i))
+            if (!vm_expect_vector_index(vm, vec, idx, "vector-ref", &vd, &i))
                 goto vm_dispatch_error;
             vm->stack[vm->sp++] = vd->data[i];
             break;
@@ -3933,10 +3950,7 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned idx = vm->stack[vm->sp + 1];
             unsigned val = vm->stack[vm->sp + 2];
             unsigned i;
-            if (!vm_expect_vector_index(
-                    vm, vec, idx, "vector-set!: not a vector",
-                    "vector-set!: expected exact integer",
-                    "vector-set!: index out of bounds", NULL, &i))
+            if (!vm_expect_vector_index(vm, vec, idx, "vector-set!", NULL, &i))
                 goto vm_dispatch_error;
             gc_protect(&vec);
             val = ensure_boxed(val);
@@ -3978,7 +3992,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 VM_ERROR_BREAK(vm, "stack underflow");
             unsigned vec = vm_pop(vm);
             vector_data *vd =
-                vm_expect_vector_data(vm, vec, "vector-length: not a vector");
+                vm_expect_vector_data(vm, vec, "vector-length");
             if (!vd)
                 goto vm_dispatch_error;
             vm_push_integer_result_in_freed_slot(vm, vd->len);

@@ -1110,14 +1110,18 @@ static inline bool cell_type_has_children(int t)
 
 #define CHECK_NUMERIC(val, name)                                               \
     do {                                                                       \
-        if (!is_numeric(val))                                                  \
-            ERROR_RETURNF("%s: not a number", name);                           \
+        if (!is_numeric(val)) {                                                \
+            error_wrong_type(val, 0, name);                                    \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
 #define CHECK_STRING(val, name)                                                \
     do {                                                                       \
-        if (!IS_STRING(val))                                                   \
-            ERROR_RETURNF("%s: not a string", name);                           \
+        if (!IS_STRING(val)) {                                                \
+            error_wrong_type(val, 0, name);                                    \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
 #define CHECK_SYMBOL(val, name)                                                \
@@ -1128,8 +1132,10 @@ static inline bool cell_type_has_children(int t)
 
 #define CHECK_DIV_ZERO(val, name)                                              \
     do {                                                                       \
-        if ((val) == 0)                                                        \
-            ERROR_RETURNF("%s: division by zero", name);                       \
+        if ((val) == 0) {                                                      \
+            error_division_by_zero(name);                                      \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
 // Check if either of two values is a bignum (requiring bignum arithmetic)
@@ -1139,7 +1145,10 @@ static inline bool cell_type_has_children(int t)
 #define CHECK_DIV_ZERO_DBL(val, name)                                          \
     do {                                                                       \
         if ((val) == 0.0)                                                      \
-            ERROR_RETURNF("%s: division by zero", name);                       \
+        {                                                                      \
+            error_division_by_zero(name);                                      \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
 #define CHECK_INDEX_BOUNDS(idx, limit, name)                                   \
@@ -1153,20 +1162,27 @@ static inline bool cell_type_has_children(int t)
 
 #define CHECK_CHAR(val, name)                                                  \
     do {                                                                       \
-        if (!IS_CHAR(val))                                                     \
-            ERROR_RETURNF("%s: not a character", name);                        \
+        if (!IS_CHAR(val)) {                                                \
+            error_wrong_type(val, 0, name);                                    \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
 #define CHECK_VECTOR(val, name)                                                \
     do {                                                                       \
-        if (!IS_VECTOR(val))                                                   \
-            ERROR_RETURNF("%s: not a vector", name);                           \
+        if (!IS_VECTOR(val)) {                                                \
+            error_wrong_type(val, 0, name);                                    \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
+// The pair is the procedure's first argument (car, cdr, set-car!, set-cdr!).
 #define CHECK_PAIR(val, name)                                                  \
     do {                                                                       \
-        if (!IS_PAIR(val))                                                     \
-            ERROR_RETURNF("%s: not a pair", name);                             \
+        if (!IS_PAIR(val)) {                                                   \
+            error_wrong_type(val, 1, name);                                    \
+            return TOK_ERROR;                                                  \
+        }                                                                      \
     } while (0)
 
 #define CHECK_INPUT_PORT(val, name)                                            \

@@ -2125,8 +2125,7 @@
         (list (length (flatten (iota 10000))) (flatten deep)
               (flatten 'atom) (flatten '()))))
 (test "flatten rejects dotted and circular structures"
-      '("flatten: expected proper list" "flatten: expected proper list"
-        "flatten: circular structure")
+      '("The object (a . b), passed as an argument to flatten, is not the correct type." "The object #0=(a . #0#), passed as an argument to flatten, is not the correct type." "flatten: circular structure")
       (list (guard (e (else (error-object-message e))) (flatten '(a . b)))
             (guard (e (else (error-object-message e)))
               (flatten (list (circular-list 'a))))
@@ -2381,7 +2380,7 @@
 (test "empty string length" 0 (string-length ""))
 (test "empty string->list" '() (string->list ""))
 (test "string->list validates empty multibyte ranges"
-      '(() () () "string->list: invalid indices")
+      '(() () () "The object 4, passed as an argument to string->list, is not in the correct range.")
       (let ((s "aλ雪"))
         (list (string->list s 0 0)
               (string->list s 2 2)
@@ -5093,7 +5092,7 @@
 (test "vectors cannot forge error objects" '(#f #f)
       (list (error-object? (vector 'error-object 'error "boom" '()))
             (file-error? (vector (list 'error-object) 'file "x" '()))))
-(test "condition/report-string" '("boom 1 \"two\" three" "car: not a pair")
+(test "condition/report-string" '("boom 1 \"two\" three" "The object (), passed as the first argument to car, is not the correct type.")
       (list (guard (e (#t (condition/report-string e)))
               (error "boom" 1 "two" 'three))
             (guard (e (#t (condition/report-string e))) (car (list-tail '(1) 1)))))
@@ -6729,23 +6728,20 @@
 (test "cxr through apply and map" '(2 (3) 3)
       (list (apply cadr '((1 2))) (car (map cddr '((1 2 3)))) (caddr '(1 2 3))))
 (test "cxr errors name the procedure"
-      '("cadr: not a pair" "cadr: not a pair" "caar: not a pair"
-        "cdar: not a pair" "cddr: not a pair" "caddr: not a pair"
-        "cdddr: not a pair" "cadddr: not a pair" "cddddr: not a pair"
-        "cadr: not a pair")
+      '("The object 5, passed as the first argument to cadr, is not the correct type." "The object (1), passed as the first argument to cadr, is not the correct type." "The object (1), passed as the first argument to caar, is not the correct type." "The object (), passed as the first argument to cdar, is not the correct type." "The object (1 . 2), passed as the first argument to cddr, is not the correct type." "The object (1 2), passed as the first argument to caddr, is not the correct type." "The object (1 2), passed as the first argument to cdddr, is not the correct type." "The object (1 2 3), passed as the first argument to cadddr, is not the correct type." "The object (1 2 3), passed as the first argument to cddddr, is not the correct type." "The object (1), passed as the first argument to cadr, is not the correct type.")
       (map cxr-test-message
            (list (lambda () (cadr 5)) (lambda () (cadr '(1)))
                  (lambda () (caar '(1))) (lambda () (cdar '()))
                  (lambda () (cddr '(1 . 2))) (lambda () (caddr '(1 2)))
                  (lambda () (cdddr '(1 2))) (lambda () (cadddr '(1 2 3)))
                  (lambda () (cddddr '(1 2 3))) (lambda () (apply cadr '((1)))))))
-(test "nested car/cdr report the step that failed" '("car: not a pair" "cdr: not a pair")
+(test "nested car/cdr report the step that failed" '("The object (), passed as the first argument to car, is not the correct type." "The object 5, passed as the first argument to cdr, is not the correct type.")
       (list (cxr-test-message (lambda () (car (cdr '(1)))))
             (cxr-test-message (lambda () (car (cdr 5))))))
 (test "cxr arity is checked" '(error error)
       (list (guard (e (#t 'error)) (cadr))
             (guard (e (#t 'error)) (apply caddr '((1 2 3) (4))))))
-(test "cxr in a standard-library environment" '(2 "cadr: not a pair" "car: not a pair" 3)
+(test "cxr in a standard-library environment" '(2 "The object (1), passed as the first argument to cadr, is not the correct type." "The object (), passed as the first argument to car, is not the correct type." 3)
       (list (eval '(cadr '(1 2)) (environment '(scheme base)))
             (cxr-test-message
              (lambda () (eval '(cadr '(1)) (environment '(scheme base)))))
@@ -6781,12 +6777,7 @@
       (list (memq 'a '()) (memv 1 '()) (member 1 '())
             (assq 'a '()) (assv 1 '()) (assoc 1 '())))
 (test "search errors"
-      '("memq: improper list" "memv: improper list" "member: improper list"
-        "assq: improper association list" "assv: improper association list"
-        "assoc: improper association list" "assq: improper association list"
-        "assoc: improper association list" "member: improper list"
-        "member: expected procedure" "member: too many arguments"
-        "assoc: improper association list")
+      '("The object (a . b), passed as an argument to memq, is not the correct type." "The object 5, passed as an argument to memv, is not the correct type." "The object (2 . 3), passed as an argument to member, is not the correct type." "The object 5, passed as an argument to assq, is not the correct type." "The object ((2 . 3) . 4), passed as an argument to assv, is not the correct type." "The object ((2 . 3) . 4), passed as an argument to assoc, is not the correct type." "The object ((2 . 3) 5), passed as an argument to assq, is not the correct type." "The object ((2 . 3) 5), passed as an argument to assoc, is not the correct type." "The object (2 . 3), passed as an argument to member, is not the correct type." "member: expected procedure" "member: too many arguments" "The object (5), passed as an argument to assoc, is not the correct type.")
       (map cxr-test-message
            (list (lambda () (memq 'x '(a . b))) (lambda () (memv 1 5))
                  (lambda () (member 1 '(2 . 3))) (lambda () (assq 1 5))
@@ -6843,10 +6834,7 @@
             (list-ref (circular-list 'a 'b 'c) 100)
             (list-ref (circular-list 'a 'b 'c) (+ (expt 10 30) 1))))
 (test "list-tail and list-ref errors"
-      '("list-tail: index out of bounds" "list-ref: index out of bounds"
-        "list-ref: index out of bounds" "list-tail: expected nonnegative integer"
-        "list-ref: expected nonnegative integer" "list-ref: expected nonnegative integer"
-        "list-tail: index out of bounds" "list-ref: expected nonnegative integer")
+      '("The object (), passed as the first argument to cdr, is not the correct type." "The object (), passed as the first argument to car, is not the correct type." "The object 3, passed as the first argument to car, is not the correct type." "The object -1, passed as the second argument to list-tail, is not the correct type." "The object 1.0, passed as the second argument to list-ref, is not the correct type." "The object x, passed as the second argument to list-ref, is not the correct type." "The object (), passed as the first argument to cdr, is not the correct type." "The object -1000000000000000000000000000000, passed as the second argument to list-ref, is not the correct type.")
       (map cxr-test-message
            (list (lambda () (list-tail '(1 2) 3)) (lambda () (list-ref '(1 2) 2))
                  (lambda () (list-ref '(1 2 . 3) 2)) (lambda () (list-tail '(1) -1))
@@ -8022,30 +8010,30 @@
 (define %op-bad 'a)
 (define %op-big (expt 10 30))
 
-(test "+ with a symbol" "+: not a number" (op-msg (lambda () (+ 1.5 %op-bad))))
-(test "- with a symbol" "-: not a number" (op-msg (lambda () (- 1 %op-bad))))
-(test "* with a symbol" "*: not a number" (op-msg (lambda () (* 2 %op-bad))))
-(test "/ with a symbol" "/: not a number" (op-msg (lambda () (/ 1 %op-bad))))
-(test "/ of a ratio by zero" "/: division by zero" (op-msg (lambda () (/ 1/2 0))))
-(test "/ of a bignum by zero" "/: division by zero" (op-msg (lambda () (/ %op-big 0))))
-(test "modulo with a symbol" "modulo: expected exact integer"
+(test "+ with a symbol" "The object a, passed as the second argument to integer-add, is not the correct type." (op-msg (lambda () (+ 1.5 %op-bad))))
+(test "- with a symbol" "The object a, passed as the second argument to integer-subtract, is not the correct type." (op-msg (lambda () (- 1 %op-bad))))
+(test "* with a symbol" "The object a, passed as the second argument to integer-multiply, is not the correct type." (op-msg (lambda () (* 2 %op-bad))))
+(test "/ with a symbol" "The object a, passed as the second argument to /, is not the correct type." (op-msg (lambda () (/ 1 %op-bad))))
+(test "/ of a ratio by zero" "Division by zero signalled by /." (op-msg (lambda () (/ 1/2 0))))
+(test "/ of a bignum by zero" "Division by zero signalled by /." (op-msg (lambda () (/ %op-big 0))))
+(test "modulo with a symbol" "The object a, passed as the second argument to integer-remainder, is not the correct type."
       (op-msg (lambda () (modulo 5 %op-bad))))
-(test "modulo of a flonum" "modulo: expected integer"
+(test "modulo of a flonum" "The object 5.5, passed as an argument to modulo, is not an integer."
       (op-msg (lambda () (modulo 5.5 2))))
-(test "< with a symbol" "<: not a number" (op-msg (lambda () (< 1 %op-bad))))
-(test ">= with a symbol" ">=: not a number" (op-msg (lambda () (>= 1 %op-bad))))
-(test "= with a symbol" "=: not a number" (op-msg (lambda () (= 1 %op-bad))))
-(test "zero? of a symbol" "=: not a number" (op-msg (lambda () (zero? %op-bad))))
+(test "< with a symbol" "The object a, passed as the second argument to integer-less?, is not the correct type." (op-msg (lambda () (< 1 %op-bad))))
+(test ">= with a symbol" "The object a, passed as the second argument to integer-less?, is not the correct type." (op-msg (lambda () (>= 1 %op-bad))))
+(test "= with a symbol" "The object a, passed as the second argument to integer-equal?, is not the correct type." (op-msg (lambda () (= 1 %op-bad))))
+(test "zero? of a symbol" "The object a, passed as the first argument to integer-equal?, is not the correct type." (op-msg (lambda () (zero? %op-bad))))
 (test "abs of a symbol" "abs: not a real number" (op-msg (lambda () (abs %op-bad))))
-(test "< in a test position" "<: not a number"
+(test "< in a test position" "The object a, passed as the first argument to integer-less?, is not the correct type."
       (op-msg (lambda () (if (< %op-bad 1) 1 2))))
-(test "= in a test position" "=: not a number"
+(test "= in a test position" "The object a, passed as the first argument to integer-equal?, is not the correct type."
       (op-msg (lambda () (if (= %op-bad 1) 1 2))))
-(test "zero? in a test position" "=: not a number"
+(test "zero? in a test position" "The object a, passed as the first argument to integer-equal?, is not the correct type."
       (op-msg (lambda () (if (zero? %op-bad) 1 2))))
-(test "vector-ref with a symbol index" "vector-ref: expected exact integer"
+(test "vector-ref with a symbol index" "The object x, passed as the second argument to vector-ref, is not the correct type."
       (op-msg (lambda () (vector-ref (vector 1) 'x))))
-(test "vector-set! with a flonum index" "vector-set!: expected exact integer"
+(test "vector-set! with a flonum index" "The object 0.0, passed as the second argument to vector-set!, is not the correct type."
       (op-msg (lambda () (vector-set! (vector 1) 0.0 'v))))
 (test "duplicate do variables" "lambda: invalid formals"
       (op-msg (lambda () (eval '(do ((k 1) (k 2)) (#t 0))

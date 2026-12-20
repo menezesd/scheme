@@ -453,7 +453,10 @@ static bool utf8_byte_offset_for_index(const char *s, size_t char_index,
     if (scheme_utf8_byte_offset_for_index(s, char_index, allow_end,
                                           byte_offset, &error_msg))
         return true;
-    show_error("%s: %s", name, error_msg);
+    if (error_msg && strcmp(error_msg, "index out of bounds") == 0)
+        error_bad_range_int((int64_t)char_index, 0, name);
+    else
+        show_error("%s: %s", name, error_msg);
     return false;
 }
 
@@ -463,7 +466,11 @@ static bool utf8_range_offsets_with_length(const char *s, size_t char_len,
                                            const char *name)
 {
     if (start < 0 || end < start || (uint64_t)end > char_len) {
-        show_error("%s: invalid indices", name);
+        // As MIT: the end when it is past the string, else the start.
+        if (end >= 0 && (uint64_t)end > char_len)
+            error_bad_range_int(end, 0, name);
+        else
+            error_bad_range_int(start, 0, name);
         return false;
     }
     if (start == 0)
@@ -918,7 +925,7 @@ static unsigned make_symbol_from_string(unsigned str, const char *name)
 static unsigned make_string_from_symbol(unsigned sym, const char *name)
 {
     if (!IS_SYMBOL(sym) || !atom_is_valid(sym)) {
-        show_error("%s: invalid symbol", name);
+        error_wrong_type(sym, 0, name);
         return TOK_ERROR;
     }
     char *copy = checked_string_copy(ctx.atom_table[CELL_ID(sym)]);
@@ -944,7 +951,7 @@ static unsigned length_value(unsigned value, const char *name)
     if (IS_VECTOR(value))
         return store(vector_len(value));
     unsigned len = 0;
-    if (!list_length_checked(value, &len, name))
+    if (!list_argument_length(value, &len, 0, name))
         return TOK_ERROR;
     return store(len);
 }
@@ -1104,7 +1111,7 @@ static unsigned string_set_value(unsigned str, unsigned index,
             string_view_data *view = (string_view_data *)CELL_PTR(root);
             if (absolute < 0 ||
                 (uint64_t)absolute >= view->end - view->start) {
-                show_error("%s: index out of bounds", name);
+                error_bad_range_int(idx, 0, name);
                 return TOK_ERROR;
             }
             absolute += (int64_t)view->start;
@@ -2762,7 +2769,7 @@ static bool parse_hash_table_initial_size(unsigned argc, unsigned *argv,
 static hash_table_data *require_hash_table(unsigned value, const char *name)
 {
     if (!IS_HASHTABLE(value)) {
-        show_error("%s: not a hash table", name);
+        error_wrong_type(value, 1, name);
         return NULL;
     }
     hash_table_data *ht = GET_HASHTABLE_PTR(value);
@@ -2863,7 +2870,7 @@ static unsigned hash_table_ref_value(unsigned argc, unsigned *argv,
         return (*slot)->value;
     if (argc == 3)
         return argv[2];
-    show_error("%s: key not found", name);
+    error_bad_range(argv[1], 0, name);
     return TOK_ERROR;
 }
 

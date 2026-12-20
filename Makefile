@@ -269,7 +269,7 @@ test-repl-exit: $(TARGET)
 		report=$$(printf '%s\n' '(error "boom" 1 "two")' '(car 5)' | \
 			./$(TARGET) $$mode 2>/dev/null | grep '^Unhandled exception:'); \
 		expected_report=$$(printf '%s\n' 'Unhandled exception: boom 1 "two"' \
-			'Unhandled exception: car: not a pair'); \
+			'Unhandled exception: The object 5, passed as the first argument to car, is not the correct type.'); \
 		[ "$$report" = "$$expected_report" ] || { echo "FAIL: unhandled error report (mode=$$mode): $$report"; exit 1; }; \
 		caught=$$(printf '%s\n' '(guard (e (#t 0)) (car 1))' \
 			'(guard (e (#t 0)) (string-ref "a" 5))' '(guard (e (#t 0)) (undefined-var))' \
@@ -278,7 +278,7 @@ test-repl-exit: $(TARGET)
 			'(guard (e (#t 0)) (load "/nonexistent/file.scm"))' | \
 			./$(TARGET) $$mode 2>&1 >/dev/null | grep -v '^; CPS interpreter mode'); \
 		[ -z "$$caught" ] || { echo "FAIL: caught errors wrote to stderr (mode=$$mode): $$caught"; exit 1; }; \
-		uncaught=$$(printf '%s\n' '(car 1)' | ./$(TARGET) $$mode 2>&1 | grep -c 'not a pair'); \
+		uncaught=$$(printf '%s\n' '(car 1)' | ./$(TARGET) $$mode 2>&1 | grep -c 'is not the correct type'); \
 		[ "$$uncaught" = 1 ] || { echo "FAIL: an unhandled error should be reported once (mode=$$mode)"; exit 1; }; \
 		value=$$(printf '%s\n' '(car 1)' | ./$(TARGET) $$mode 2>&1 | grep -c ';Value'); \
 		[ "$$value" = 0 ] || { echo "FAIL: REPL printed a value for an error (mode=$$mode)"; exit 1; }; \
@@ -295,7 +295,7 @@ test-backtrace: $(TARGET)
 		out=$$(./$(TARGET) $$mode tools/backtrace_fixture.scm 2>/dev/null); \
 		[ $$? -eq 1 ] || { echo "FAIL: unhandled error should exit 1 (mode=$$mode)"; exit 1; }; \
 		expected=$$(printf '%s\n' 'caught' '11' \
-			'Unhandled exception: car: not a pair' \
+			'Unhandled exception: The object 5, passed as the first argument to car, is not the correct type.' \
 			'  in (bt-leaf x) at tools/backtrace_fixture.scm:4' \
 			'  in (bt-middle x) at tools/backtrace_fixture.scm:5' \
 			'  in (bt-recur n) at tools/backtrace_fixture.scm:7' \

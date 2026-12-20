@@ -151,7 +151,7 @@ static char *string_range_copy(unsigned argc, unsigned *argv, const char *name,
     if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
         return NULL;
     if (end < start || end > (int64_t)char_len) {
-        show_error("%s: invalid indices", name);
+        error_bad_range_int(end > (int64_t)char_len ? end : start, 0, name);
         return NULL;
     }
     // A full slice is the original string, including when it is itself a

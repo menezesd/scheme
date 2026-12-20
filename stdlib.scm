@@ -1459,15 +1459,25 @@
 ;;; comparison procedure is given.
 ;;; ============================================================================
 
+; MIT's wording for a bad argument to the procedure named who (a string).
+(define (%wrong-type who object)
+  (error (string-append "The object " (write-to-string object)
+                        ", passed as an argument to " who
+                        ", is not the correct type.")))
+(define (%bad-range who object)
+  (error (string-append "The object " (write-to-string object)
+                        ", passed as an argument to " who
+                        ", is not in the correct range.")))
+
 (define (%require-proper-list who lst)
   (if (list? lst)
       lst
-      (error (string-append who ": expected proper list"))))
+      (%wrong-type who lst)))
 
 (define (%require-nonnegative-integer who k)
-  (if (and (integer? k) (exact? k) (>= k 0))
-      k
-      (error (string-append who ": expected nonnegative integer"))))
+  (cond ((and (integer? k) (exact? k) (>= k 0)) k)
+        ((and (integer? k) (exact? k)) (%bad-range who k))
+        (else (%wrong-type who k))))
 
 (define (%require-exact-integer who k)
   (if (and (integer? k) (exact? k))
@@ -1501,12 +1511,9 @@
   ; key in a circular list is still found, just as in the built-in searches.
   (let loop ((rest lst) (checkpoint lst) (steps 0) (limit 1))
     (cond ((null? rest) #f)
-          ((not (pair? rest))
-           (error (string-append who (if association?
-                                        ": improper association list"
-                                        ": improper list"))))
+          ((not (pair? rest)) (%wrong-type who lst))
           ((and association? (not (pair? (car rest))))
-           (error (string-append who ": improper association list")))
+           (%wrong-type who lst))
           ((compare obj (if association? (caar rest) (car rest)))
            (if association? (car rest) rest))
           (else
@@ -1570,7 +1577,7 @@
   (define (check value)
     (if (real? value)
         value
-        (error (string-append who ": expected real number") value)))
+        (%wrong-type who value)))
   (let loop ((best (check x)) (rest rest) (any-inexact? (inexact? x)))
     (if (null? rest)
         (if (and any-inexact? (exact? best)) (exact->inexact best) best)
@@ -1899,11 +1906,11 @@
 
 ; find - return first element satisfying predicate, or #f
 (define (find pred lst)
-  (let loop ((lst lst))
-    (cond ((null? lst) #f)
-          ((not (pair? lst)) (error "find: improper list"))
-          ((pred (car lst)) (car lst))
-          (else (loop (cdr lst))))))
+  (let loop ((rest lst))
+    (cond ((null? rest) #f)
+          ((not (pair? rest)) (%wrong-type "find" lst))
+          ((pred (car rest)) (car rest))
+          (else (loop (cdr rest))))))
 
 ; any - return the predicate's true value for the first element(s) that
 ; satisfy it (not a bare #t), stopping at the shortest of any number of
@@ -2277,8 +2284,7 @@
         (let ((lst (car lists)))
           (cond ((null? lst) #t)
                 ((not (pair? lst))
-                 (error (string-append who
-                                       ": expected list")))
+                 (%wrong-type who lst))
                 (else
                  (loop (cdr lists)
                        (and all-circular? (circular-list? lst)))))))))
@@ -2567,20 +2573,20 @@
 
 ; find-tail - return tail of list starting at first match
 (define (find-tail pred lst)
-  (let loop ((lst lst))
-    (cond ((null? lst) #f)
-          ((not (pair? lst)) (error "find-tail: improper list"))
-          ((pred (car lst)) lst)
-          (else (loop (cdr lst))))))
+  (let loop ((rest lst))
+    (cond ((null? rest) #f)
+          ((not (pair? rest)) (%wrong-type "find-tail" lst))
+          ((pred (car rest)) rest)
+          (else (loop (cdr rest))))))
 
 ; list-index - return index of first element satisfying pred
 (define (list-index pred lst . more-lists)
   (if (null? more-lists)
-      (let loop ((lst lst) (i 0))
-        (cond ((null? lst) #f)
-              ((not (pair? lst)) (error "list-index: improper list"))
-              ((pred (car lst)) i)
-              (else (loop (cdr lst) (+ i 1)))))
+      (let loop ((rest lst) (i 0))
+        (cond ((null? rest) #f)
+              ((not (pair? rest)) (%wrong-type "list-index" lst))
+              ((pred (car rest)) i)
+              (else (loop (cdr rest) (+ i 1)))))
       (let loop ((lists (cons lst more-lists)) (i 0))
         (if (%search-list-end? lists)
             #f
