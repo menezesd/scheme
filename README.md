@@ -119,6 +119,10 @@ hi
 ;No values
 ```
 
+At a terminal each report starts on a fresh line and is followed by a blank
+line, as in MIT's REPL; `fresh-line` gives programs the same tool, writing a
+newline only when the port is not already at the start of a line.
+
 As in MIT Scheme, expressions whose value is unspecified - a one-armed `if`
 whose test fails, `vector-set!`, `display`, `for-each` and the like - return
 the unspecific object, which prints as `#!unspecific` and can be read back

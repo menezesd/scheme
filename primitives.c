@@ -3534,6 +3534,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PWRITESHARED:
     case PWRITESIMPLE:
     case PNEWLINE:
+    case PFRESHLINE:
     case PREAD:
     case PREADCHAR:
     case PREADCHARNOHANG:

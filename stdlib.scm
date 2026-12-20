@@ -621,7 +621,8 @@
       (primitive-write-shared write-shared)
       (primitive-write-simple write-simple)
       (primitive-write-char write-char)
-      (primitive-newline newline))
+      (primitive-newline newline)
+      (primitive-fresh-line fresh-line))
   (define (write-byte-to-bytevector-port byte port)
     (if (bytevector-output-port-open? port)
         (%bvout-add-chunk! port (bytevector byte))
@@ -694,7 +695,24 @@
       (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
         (if (bytevector-output-port? port)
             (write-byte-to-bytevector-port 10 port)
-            (primitive-newline port))))))
+            (primitive-newline port)))))
+  ; The newest non-empty chunk holds the last byte written.
+  (define (bytevector-port-mid-line? port)
+    (let loop ((chunks (%bvout-chunks port)))
+      (cond ((null? chunks) #f)
+            ((= (bytevector-length (car chunks)) 0) (loop (cdr chunks)))
+            (else (not (= (bytevector-u8-ref (car chunks)
+                                             (- (bytevector-length (car chunks)) 1))
+                          10))))))
+  (set! fresh-line
+    (lambda opt-port
+      (if (> (length opt-port) 1)
+          (error "fresh-line: expected at most one port"))
+      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+        (if (bytevector-output-port? port)
+            (if (bytevector-port-mid-line? port)
+                (write-byte-to-bytevector-port 10 port))
+            (primitive-fresh-line port))))))
 
 ;;; ============================================================================
 ;;; Binary I/O helpers
@@ -1262,6 +1280,7 @@
 ;; handler to one argument, which means non-continuable; only
 ;; raise-continuable passes the flag.
 (define (*default-exception-handler* exn . continuable)
+  (fresh-line)
   (display "Unhandled exception: ")
   ;; An error object is reported by its contents, not printed as a record.
   (display (if (error-object? exn) (condition/report-string exn) exn))

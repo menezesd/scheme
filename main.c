@@ -285,34 +285,40 @@ static void print_usage(const char *prog)
 
 // Report a REPL result the way MIT does: ";Value: ..." for each value,
 // ";Unspecified return value" for the unspecific object and ";No values"
-// for (values).
-static void repl_report_value(unsigned x)
+// for (values). At a terminal the report starts on a fresh line and is
+// followed by a blank line, as in MIT's REPL; piped output keeps a blank
+// line before each report instead.
+static void repl_report_line(unsigned value)
 {
-    if (x == CELL_UNSPECIFIC) {
-        puts("\n;Unspecified return value");
-        return;
+    if (value == CELL_UNSPECIFIC) {
+        puts(";Unspecified return value");
+    } else {
+        printf(";Value: ");
+        write_obj(value);
+        puts("");
+    }
+}
+
+static void repl_report_value(unsigned x, bool terminal_layout)
+{
+    if (terminal_layout) {
+        if (port_mid_line(stdout))
+            putchar('\n');
+    } else {
+        putchar('\n');
     }
     if (IS_MULTIVAL(x) && proper_list_silent(CELL_CAR(x))) {
         unsigned vals = CELL_CAR(x);
-        if (!vals) {
-            puts("\n;No values");
-            return;
-        }
-        putchar('\n');
-        for (; vals; vals = cdr(vals)) {
-            if (car(vals) == CELL_UNSPECIFIC) {
-                puts(";Unspecified return value");
-            } else {
-                printf(";Value: ");
-                write_obj(car(vals));
-                puts("");
-            }
-        }
-        return;
+        if (!vals)
+            puts(";No values");
+        for (; vals; vals = cdr(vals))
+            repl_report_line(car(vals));
+    } else {
+        repl_report_line(x);
     }
-    printf("\n;Value: ");
-    write_obj(x);
-    puts("");
+    if (terminal_layout)
+        putchar('\n');
+    port_note_line_position(stdout, false);
 }
 
 int main(int argc, char **argv)
@@ -435,6 +441,10 @@ int main(int argc, char **argv)
     // REPL with error recovery
     reader_set_filename("<stdin>");
     bool interactive = isatty(fileno(stdin));
+    // Both ends on a terminal: the entry's newline is echoed where the
+    // output goes, and reports take MIT's terminal layout.
+    static bool terminal_layout;
+    terminal_layout = interactive && isatty(fileno(stdout));
 
     // On a terminal (both ends) the REPL reads through the line editor:
     // a stream that delivers whole edited entries, so the reader sees the
@@ -510,6 +520,9 @@ int main(int argc, char **argv)
         }
         if (is_eof_object(expr))
             break;
+        // The terminal echoed the entry's newline.
+        if (terminal_layout)
+            port_note_line_position(stdout, false);
         if (expr == TOK_ERROR) {
             flush_error_diagnostic();
             had_error = true;
@@ -527,10 +540,15 @@ int main(int argc, char **argv)
         flush_error_diagnostic();
         if (x == TOK_ERROR) {
             // Already reported, as "Unhandled exception: ..." or by the
-            // diagnostic just printed.
+            // diagnostic just printed. At a terminal a blank line follows,
+            // as after a value.
             had_error = true;
+            if (terminal_layout) {
+                putchar('\n');
+                port_note_line_position(stdout, false);
+            }
         } else {
-            repl_report_value(x);
+            repl_report_value(x, terminal_layout);
         }
         env = gc(env);
     }

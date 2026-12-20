@@ -872,6 +872,7 @@ enum primitive_id {
     PBYTEVECPREPENDCHUNKS,
     PCONCATENATE,
     PSTRINGCONCATENATE,
+    PFRESHLINE,
     PRIM_COUNT // Total number of primitives
 };
 

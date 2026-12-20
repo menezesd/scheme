@@ -9387,6 +9387,20 @@
       (let ((x (/ 0. 0.)))
         (list (eqv? x (- x)) (eqv? x x) (eqv? 0. -0.))))
 
+(test "fresh-line starts a new line only when needed"
+      "a\nb\n"
+      (call-with-output-string
+       (lambda (p)
+         (fresh-line p) (display "a" p) (fresh-line p) (fresh-line p)
+         (write-string "b\n" p) (fresh-line p))))
+(test "fresh-line on a bytevector port"
+      #u8(97 10)
+      (let ((p (open-output-bytevector)))
+        (fresh-line p) (display "a" p) (fresh-line p) (fresh-line p)
+        (get-output-bytevector p)))
+(test "fresh-line returns unspecific" #!unspecific
+      (fresh-line (open-output-string)))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

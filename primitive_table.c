@@ -474,6 +474,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
 
     // Introspection
     [PPROCARITY] = PRIM("procedure-arity", 1, 1, 0),
+
+    [PFRESHLINE] = PRIM("fresh-line", 0, 1, UNSPEC),
 };
 
 const primitive_alias primitive_aliases[] = {

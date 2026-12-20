@@ -37,6 +37,74 @@
 // raise instead of silently producing partial output.
 typedef bool (*object_writer)(unsigned, FILE *);
 
+// ============================================================================
+// Line position of file output, for fresh-line
+// ============================================================================
+//
+// Whether the last character written to a FILE* was other than a newline,
+// for the few files a program writes to. A string port answers the same
+// question from its buffer. An untracked file - just opened, or evicted
+// from the table - counts as at the start of a line.
+
+#define TRACKED_FILES 16
+static struct {
+    FILE *file;
+    bool mid_line;
+} tracked_files[TRACKED_FILES];
+static unsigned tracked_files_next;
+
+void port_note_line_position(FILE *file, bool mid_line)
+{
+    for (unsigned i = 0; i < TRACKED_FILES; i++) {
+        if (tracked_files[i].file == file) {
+            tracked_files[i].mid_line = mid_line;
+            return;
+        }
+    }
+    if (!mid_line)
+        return; // the default for an untracked file
+    unsigned slot = tracked_files_next++ % TRACKED_FILES;
+    tracked_files[slot].file = file;
+    tracked_files[slot].mid_line = true;
+}
+
+bool port_mid_line(FILE *file)
+{
+    for (unsigned i = 0; i < TRACKED_FILES; i++)
+        if (tracked_files[i].file == file)
+            return tracked_files[i].mid_line;
+    return false;
+}
+
+static bool text_ends_line(const char *s, size_t len)
+{
+    return len > 0 && s[len - 1] == '\n';
+}
+
+// Record where writing arg (with display or write) left fport. Only a
+// displayed string, character or symbol can end in a newline; anything
+// written with write ends in a delimiter or a digit. Empty text leaves the
+// position as it was.
+static void note_object_output(FILE *fport, unsigned arg, bool displayed)
+{
+    const char *text = NULL;
+    if (displayed && IS_STRING(arg))
+        text = GET_STRING_PTR(arg);
+    else if (displayed && IS_SYMBOL(arg) && atom_is_valid(arg))
+        text = ctx.atom_table[CELL_ID(arg)];
+    if (text) {
+        size_t len = strlen(text);
+        if (len > 0)
+            port_note_line_position(fport, !text_ends_line(text, len));
+        return;
+    }
+    if (displayed && IS_CHAR(arg)) {
+        port_note_line_position(fport, CELL_ID(arg) != '\n');
+        return;
+    }
+    port_note_line_position(fport, true);
+}
+
 static bool display_checked(unsigned arg, FILE *fp)
 {
     if (IS_STRING(arg)) {
@@ -119,6 +187,7 @@ static bool write_newline_to_file_port(FILE *fport)
     fprintf(fport, "\n");
     if (ctx.transcript && fport == ctx.current_output)
         fprintf(ctx.transcript, "\n");
+    port_note_line_position(fport, false);
     return flush_output_and_transcript(fport, "newline");
 }
 
@@ -183,6 +252,7 @@ static bool write_char_to_file_port(FILE *fport, int c, const char *name)
         show_error("%s: write failed", name);
         return false;
     }
+    port_note_line_position(fport, c != '\n');
     return true;
 }
 
@@ -343,6 +413,7 @@ static unsigned write_object_with_optional_port(unsigned argc, unsigned *argv,
         return write_arg_to_string_port(arg, sport, name, writer);
     if (!write_arg_to_file_port(arg, fport, name, writer))
         return TOK_ERROR;
+    note_object_output(fport, arg, writer == display_checked);
     return arg;
 }
 
@@ -739,6 +810,9 @@ static unsigned write_string_value(unsigned argc, unsigned *argv,
             show_error("%s: write failed", name);
             return TOK_ERROR;
         }
+        if (slice_len > 0)
+            port_note_line_position(
+                fport, !text_ends_line(str + start_byte, slice_len));
     }
     return 0;
 }
@@ -761,6 +835,23 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
     case PWRITESIMPLE: {
         return write_object_with_optional_port(argc, argv, "write-simple",
                                                write_simple_obj_port_checked);
+    }
+    case PFRESHLINE: {
+        // A newline unless the port is at the start of a line (MIT).
+        FILE *port;
+        string_port *sport;
+        int ptype = extract_optional_port(argc, argv, 1, PORT_OUTPUT, &port,
+                                          &sport, "fresh-line");
+        if (ptype == -1)
+            return TOK_ERROR;
+        if (ptype == 1) {
+            if (sport->len > 0 && sport->data[sport->len - 1] != '\n' &&
+                !write_char_to_string_port(sport, '\n', "fresh-line"))
+                return TOK_ERROR;
+        } else if (port_mid_line(port) && !write_newline_to_file_port(port)) {
+            return TOK_ERROR;
+        }
+        return 0;
     }
     case PNEWLINE: {
         FILE *port;

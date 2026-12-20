@@ -747,6 +747,9 @@ static inline unsigned open_file_port(const char *filename, const char *mode,
         note_error_kind("file");
         return TOK_ERROR;
     }
+    // A new file starts at the start of a line, whatever an earlier FILE at
+    // this address left behind.
+    port_note_line_position(f, false);
     unsigned port = make_file_port_cell(f, strchr(mode, 'b') != NULL,
                                         type == BT_INPORT, true, type, name);
     // The name is only for printing the port; without memory it goes unnamed.
