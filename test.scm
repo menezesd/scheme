@@ -11182,6 +11182,55 @@
       (list integ-define-car integ-define-null integ-define-not
             integ-define-vr))
 
+;; The stdlib's own macros name primitives too: dynamic-wind's unless calls
+;; not, and the case in access-condition, record-constructor, import and pp
+;; calls memv. Where the stdlib expands them it keeps the primitives, in the
+;; compiler (whose expansion reaches them through aliases of the system
+;; bindings) as in the interpreter.
+(define-record-type integ-point (make-integ-point x y) integ-point?
+  (x integ-point-x) (y integ-point-y))
+(eval '(define integ-saved-sys-not not) system-global-environment)
+(eval '(define integ-saved-sys-memv memv) system-global-environment)
+(eval '(set! not (lambda (x) x)) system-global-environment)
+(eval '(set! memv (lambda (k l) #f)) system-global-environment)
+(define integ-macro-result
+  (let* ((out '())
+         (wind (call/cc
+                (lambda (k)
+                  (dynamic-wind (lambda () (set! out (cons 'in out)))
+                                (lambda () (k 'esc))
+                                (lambda () (set! out (cons 'out out)))))))
+         (message (call/cc
+                   (lambda (k)
+                     (with-exception-handler
+                      (lambda (e) (k (access-condition e 'message)))
+                      (lambda () (error "boom" 1))))))
+         (point ((record-constructor integ-point) 1 2))
+         (imported (let () (import (only (scheme base) caar)) (caar '((5)))))
+         (printed (with-output-to-string (lambda () (pp ''a)))))
+    (list wind (reverse out) message (integ-point-y point) imported printed)))
+(eval '(set! not integ-saved-sys-not) system-global-environment)
+(eval '(set! memv integ-saved-sys-memv) system-global-environment)
+(test "set! of not and memv does not reach the stdlib's unless and case"
+      '(esc (in out) "boom" 2 5 "'a\n")
+      integ-macro-result)
+
+;; set! reports a variable it cannot assign as the interpreter does, from
+;; compiled code too.
+(define (integ-set-report thunk)
+  (call/cc
+   (lambda (k)
+     (with-exception-handler (lambda (c) (k (condition/report-string c)))
+                             thunk))))
+(define integ-immutable-env (environment '(scheme base)))
+(define integ-set-car (eval '(lambda (v) (set! car v)) integ-immutable-env))
+(test "set! of an unbound variable or an immutable binding reports it"
+      '("Unbound variable: integ-never-defined"
+        "set!: environment is immutable")
+      (list (integ-set-report
+             (lambda () (set! integ-never-defined 1)))
+            (integ-set-report (lambda () (integ-set-car 1)))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

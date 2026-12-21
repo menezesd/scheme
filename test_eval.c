@@ -7528,6 +7528,25 @@ TEST(stdlib_calls_integrated_primitives)
     ASSERT(!env_reference_integrated(intern("not"), sys));
     ASSERT(!env_reference_integrated(intern("lib-head"), sys));
 
+    // A macro defined there names null? through an alias of the system
+    // binding (compile.c, emit_syntax_gensym_aliases): code there that
+    // expands it is as unguarded as code that names null? itself, and user
+    // code that expands it is guarded.
+    ASSERT(compiled_eval_string("(define-syntax lib-empty? "
+                                "  (syntax-rules () ((_ x) (null? x))))",
+                                sys) != TOK_ERROR);
+    const char *empty = "(lambda (l) (lib-empty? l))";
+    code = trmc_compile(empty, sys);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_GUARD_PRIMITIVE), 0);
+    code = trmc_compile(empty, user);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_GUARD_PRIMITIVE), 1);
+    ASSERT(compiled_eval_string("(define (lib-empty-vm l) (lib-empty? l))",
+                                sys) != TOK_ERROR);
+    ASSERT(eval_string("(define (lib-empty-int l) (lib-empty? l))", sys) !=
+           TOK_ERROR);
+
     ASSERT(eval_string("(define (lib-pair l) (list (car l) (cdr l) car))",
                        sys) != TOK_ERROR);
     ASSERT(compiled_eval_string(
@@ -7535,6 +7554,7 @@ TEST(stdlib_calls_integrated_primitives)
            TOK_ERROR);
     ASSERT(eval_string("(set! car (lambda (x) 'z))", user) != TOK_ERROR);
     ASSERT(eval_string("(set! cdr (lambda (x) 'w))", user) != TOK_ERROR);
+    ASSERT(eval_string("(set! null? (lambda (x) 'n))", user) != TOK_ERROR);
     for (int compiled = 0; compiled < 2; compiled++) {
         // The library's code keeps the primitives, its car value included.
         ASSERT(integration_case("(let ((r (lib-pair '(1 2)))) "
@@ -7543,9 +7563,14 @@ TEST(stdlib_calls_integrated_primitives)
         ASSERT(integration_case("(let ((r (lib-pair-vm '(1 2)))) "
                                 "  (list (car r) (cadr r) ((caddr r) '(3))))",
                                 sys, compiled, "(1 (2) 3)"));
+        // So does the library's code that expands the library's macro.
+        ASSERT(integration_case("(list (lib-empty-vm '()) (lib-empty-int '())"
+                                "      (lib-empty? '()))",
+                                sys, compiled, "(#t #t #t)"));
         // Code that reaches the frame through the other link sees the set!.
         ASSERT(integration_case("(list (car '(1)) (cdr '(1)))", user,
                                 compiled, "(z w)"));
+        ASSERT(integration_case("(lib-empty? '())", user, compiled, "n"));
         // Every integrated reference is the one primitive object.
         ASSERT(integration_case("(eq? (car (list car)) car)", sys, compiled,
                                 "#t"));

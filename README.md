@@ -418,7 +418,16 @@ integrated, vesper's library refers to them as they were when it loaded, so
 ```
 
 The library procedures that call a name the library itself defines, such as
-`display` or `call-with-current-continuation`, follow a `set!` of it. After a
+`display` or `call-with-current-continuation`, follow a `set!` of it. The
+same holds where the library expands one of its own macros: `dynamic-wind`'s
+`unless` keeps the primitive `not`, `record-constructor`'s `case` the
+primitive `memv`. A library macro used in user code is user code, though,
+and its expansion calls what the user's names hold: after a user `set!` of
+`memv`, `not` or `cons`, `case`, `assert` and `cons-stream` call the user's
+procedure. MIT's expansions differ in which procedures they call (its
+`case` tests with `eq?` and `eqv?`, which a user `set!` of those reaches,
+rather than `memv`; its `guard` does not call `apply`), so a `set!` of one
+of them is seen by different forms. After a
 top-level `define` of `else` or
 `=>`, `cond`, `case` and `guard` still take them as keywords, as in MIT,
 while a local binding still shadows them; likewise a library macro's literal

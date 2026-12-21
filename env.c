@@ -488,10 +488,11 @@ static bool env_frame_is_large(unsigned vars);
 static bool env_frame_is_user(unsigned frame);
 static bool env_find_in_frame(int64_t var, unsigned vars, unsigned vals,
                               unsigned *val_cell_out, unsigned *value_out);
-// The system and user frames plus room for an (environment ...) or
-// scheme-report-environment copy or two. Every frame lookup scans the slots,
+// The system, user and integrated-primitives frames, which are pinned
+// (env_index_pinned), plus three in rotation for an (environment ...) copy
+// or a large frame of the program's own. Every frame lookup scans the slots,
 // so more of them costs the interpreter: 8 made it 1-2% slower.
-#define ENV_INDEX_FRAMES 4
+#define ENV_INDEX_FRAMES 6
 
 typedef struct {
     unsigned frame; // frame this table describes; 0 when unused
@@ -505,6 +506,23 @@ typedef struct {
 
 static env_frame_index env_indexes[ENV_INDEX_FRAMES];
 static unsigned env_index_next; // round-robin eviction
+// One bit per indexed frame, hashed: most lookups are in small frames that
+// are never indexed, and this answers them without scanning the slots.
+static uint64_t env_index_filter;
+
+static inline uint64_t env_index_filter_bit(unsigned frame)
+{
+    return 1ull << (((uint64_t)frame * 0x9E3779B97F4A7C15ull) >> 58);
+}
+
+static void env_index_refilter(void)
+{
+    uint64_t filter = 0;
+    for (unsigned i = 0; i < ENV_INDEX_FRAMES; i++)
+        if (env_indexes[i].frame)
+            filter |= env_index_filter_bit(env_indexes[i].frame);
+    env_index_filter = filter;
+}
 
 static unsigned env_index_hash(int64_t id, unsigned mask)
 {
@@ -522,6 +540,7 @@ static void env_index_release(env_frame_index *ix)
     ix->frame = 0;
     ix->mask = 0;
     ix->used = 0;
+    env_index_refilter();
 }
 
 // Insert, keeping the first binding seen for a name: that is the one
@@ -560,7 +579,7 @@ static unsigned env_index_probe(const env_frame_index *ix, int64_t id)
 
 static env_frame_index *env_index_for(unsigned frame)
 {
-    if (!frame)
+    if (!frame || !(env_index_filter & env_index_filter_bit(frame)))
         return NULL;
     for (unsigned i = 0; i < ENV_INDEX_FRAMES; i++) {
         if (env_indexes[i].frame == frame)
@@ -569,7 +588,23 @@ static env_frame_index *env_index_for(unsigned frame)
     return NULL;
 }
 
-// Build a table for `frame`, taking over the next slot in rotation.
+// The top-level frames every program goes through - the system frame, the
+// user frame and the integrated primitives' (env.h) - keep their tables:
+// rotating them out with a program's own large frames made every call that
+// crossed both rebuild a table of some 1500 bindings.
+static bool env_index_pinned(unsigned frame)
+{
+    if (!frame)
+        return false;
+    unsigned roots[] = {ctx.global_environment, ctx.user_environment,
+                        ctx.integrated_environment};
+    for (unsigned i = 0; i < sizeof(roots) / sizeof(*roots); i++)
+        if (IS_PAIR(roots[i]) && car(roots[i]) == frame)
+            return true;
+    return false;
+}
+
+// Build a table for `frame`, taking over the next unpinned slot in rotation.
 static env_frame_index *env_index_build(unsigned frame)
 {
     if (!IS_PAIR(frame))
@@ -589,8 +624,15 @@ static env_frame_index *env_index_build(unsigned frame)
         cap *= 2;
     }
 
-    env_frame_index *ix = &env_indexes[env_index_next];
-    env_index_next = (env_index_next + 1) % ENV_INDEX_FRAMES;
+    env_frame_index *ix = NULL;
+    for (unsigned tries = 0; tries < ENV_INDEX_FRAMES && !ix; tries++) {
+        env_frame_index *slot = &env_indexes[env_index_next];
+        env_index_next = (env_index_next + 1) % ENV_INDEX_FRAMES;
+        if (!env_index_pinned(slot->frame))
+            ix = slot;
+    }
+    if (!ix)
+        return NULL;
     env_index_release(ix);
 
     ix->keys = malloc(cap * sizeof(int64_t));
@@ -618,6 +660,7 @@ static env_frame_index *env_index_build(unsigned frame)
         env_index_insert(ix, CELL_ID(vars), vals, false);
 
     ix->frame = frame;
+    env_index_filter |= env_index_filter_bit(frame);
     return ix;
 }
 
@@ -668,6 +711,7 @@ void env_index_gc_update(unsigned (*collector)(unsigned))
                 ix->cells[j] = collector(ix->cells[j]);
         }
     }
+    env_index_refilter();
 }
 
 // The scan behind env_find_in_frame, which gives up once it has passed
@@ -1004,6 +1048,8 @@ unsigned env_assign_binding_cell(int64_t var, unsigned val_cell,
     return set_binding_value(val_cell, aval);
 }
 
+static void show_variable_error(const char *what, int64_t var);
+
 unsigned setvar(int64_t var, unsigned aval, unsigned env)
 {
     if (!env_chain_acyclic(env))
@@ -1056,16 +1102,48 @@ static unsigned integrated_value(int64_t var)
     return value;
 }
 
+// The integrated primitive a system binding cell denotes, if cell holds an
+// alias of an integrated name's own system binding, or TOK_ERROR. The
+// compiler expands a stdlib macro's free identifiers into such aliases,
+// bound in the system frame where the macro is defined (compile.c
+// emit_syntax_gensym_aliases): unless's not, case's memv. Stdlib code that
+// uses the macro denotes the primitive through the alias as it would by
+// name. Allocates nothing.
+static unsigned integrated_alias_value(unsigned cell)
+{
+    unsigned ref = car(cell);
+    if (!IS_BINDING_REF(ref) || !IS_ATOM(CELL_CDR(ref)))
+        return TOK_ERROR;
+    int64_t target = CELL_ID(CELL_CDR(ref));
+    unsigned frame = 0, next = 0, target_cell = 0;
+    if (!name_integrated(target) ||
+        !env_frame(ctx.global_environment, &frame, &next) ||
+        !env_find_in_frame_indexed(frame, target, car(frame), cdr(frame),
+                                   &target_cell, NULL) ||
+        target_cell != CELL_CAR(ref))
+        return TOK_ERROR;
+    return integrated_value(target);
+}
+
 bool env_reference_integrated(int64_t var, unsigned env)
 {
-    if (!name_integrated(var) || !env_chain_acyclic(env))
+    if (!integrated_marks || !env_chain_acyclic(env))
+        return false;
+    // Only an integrated name, or a macro alias of one, can be integrated:
+    // anything else need not walk the chain.
+    bool named = name_integrated(var);
+    if (!named && !name_integrated(macros_identifier_origin(var)))
         return false;
     while (env) {
+        unsigned frame = 0, next = 0, cell = 0;
+        if (!env_frame(env, &frame, &next))
+            return false;
         if (env == ctx.global_environment)
-            return true;
-        unsigned frame = 0, next = 0;
-        if (!env_frame(env, &frame, &next) ||
-            env_find_in_frame_indexed(frame, var, car(frame), cdr(frame), NULL,
+            return named ||
+                   (env_find_in_frame_indexed(frame, var, car(frame),
+                                              cdr(frame), &cell, NULL) &&
+                    integrated_alias_value(cell) != TOK_ERROR);
+        if (env_find_in_frame_indexed(frame, var, car(frame), cdr(frame), NULL,
                                       NULL))
             return false;
         env = next;
@@ -1390,7 +1468,15 @@ static unsigned lookup_internal(int64_t var, unsigned env)
         unsigned val_cell = 0;
         if (env_find_in_frame_indexed(frame, var, car(frame), cdr(frame),
                                       &val_cell, &value)) {
-            (void)val_cell;
+            // A stdlib macro's alias of an integrated name (see
+            // integrated_alias_value), reached the stdlib's way.
+            if (__builtin_expect(env == ctx.global_environment &&
+                                     IS_BINDING_REF(car(val_cell)),
+                                 0)) {
+                unsigned integrated = integrated_alias_value(val_cell);
+                if (integrated != TOK_ERROR)
+                    return integrated;
+            }
             return value;
         }
         env = next;

@@ -2767,6 +2767,8 @@ static unsigned vm_dispatch(vm_state *vm)
             // it only afterwards (see ic_set).
             val = ensure_boxed(val);
             unsigned old = ic_set(vm->code, cache_word, sym_id, vm->env, val);
+            // setvar's message, as the interpreter reports it: an unbound
+            // variable, or a binding in an immutable environment.
             if (old == TOK_ERROR)
                 VM_ERROR_BREAK(vm, ctx.last_error[0] ? ctx.last_error
                                                   : "unbound variable in set!");

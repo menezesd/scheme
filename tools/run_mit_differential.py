@@ -1734,6 +1734,21 @@ PROGRAMS = [
 (set! vector-ref saved-vector-ref)
 (%emit (lambda () r))
 """,
+    # The runtime's own macros are integrated too: a user set! of not does
+    # not reach the unless in dynamic-wind's unwinding, nor one of memv the
+    # case in access-condition, record-constructor and pp.
+    """(define-record-type point (make-point x y) point? (x point-x) (y point-y))
+(define saved-not not)
+(define saved-memv memv)
+(define out '())
+(set! not (lambda (x) x))
+(set! memv (lambda (k l) #f))
+(define r (list (call/cc (lambda (k) (dynamic-wind (lambda () (set! out (cons 'in out))) (lambda () (k 'esc)) (lambda () (set! out (cons 'out out)))))) (call/cc (lambda (k) (with-exception-handler (lambda (e) (k (access-condition e 'message))) (lambda () (error "boom" 1))))) (point-y ((record-constructor point) 1 2)) (with-output-to-string (lambda () (pp ''a)))))
+(set! not saved-not)
+(set! memv saved-memv)
+(%emit (lambda () (list (reverse out) r)))
+(%emit (lambda () (call/cc (lambda (k) (with-exception-handler (lambda (c) (k (condition/report-string c))) (lambda () (set! never-bound-xyz 1)))))))
+""",
 ]
 
 
