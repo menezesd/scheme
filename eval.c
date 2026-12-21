@@ -641,7 +641,7 @@ static unsigned cps_bt_identify(unsigned env, unsigned data,
     *activation = env;
     *binding = 0;
     for (unsigned level = 0, e = env; level < 64 && IS_PAIR(e) &&
-                                      IS_PAIR(cdr(e));
+                                      !env_is_toplevel(e);
          level++, e = cdr(e)) {
         unsigned frame = car(e);
         if (!IS_PAIR(frame))
@@ -741,7 +741,7 @@ cps_capture_backtrace(unsigned handler, unsigned env, unsigned cont)
                                : NULL;
         if (!name && proc && IS_ATOM(binding) && atom_is_valid(binding))
             name = ctx.atom_table[CELL_ID(binding)];
-        if (!proc && !IS_PAIR(cdr(kenv)))
+        if (!proc && env_is_toplevel(kenv))
             continue; // top level
         if (backtrace_hides(name, located ? info.file : NULL))
             continue;
@@ -1137,11 +1137,11 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
 
     // Special handling for interaction-environment
     if (prim_id == PINTERACTIONENV) {
-        // The interaction environment is the top-level environment, not
-        // a lexical frame around the call site.  In standalone harnesses
-        // ctx.global_environment is unset, so exception_state_env falls
-        // back to the current environment.
-        tramp_apply(exception_state_env(env), cont);
+        // The interaction environment is the user's top-level environment,
+        // not a lexical frame around the call site. In standalone harnesses
+        // neither top-level environment is set, so interaction_environment
+        // falls back to the current environment.
+        tramp_apply(interaction_environment(env), cont);
         return;
     }
 

@@ -3441,7 +3441,10 @@ static unsigned apply_environment_primitive(unsigned prim_id, unsigned argc,
             show_error("import: invalid binding name");
             return TOK_ERROR;
         }
-        unsigned target = env_find_binding_cell(CELL_ID(argv[0]), ctx.global_environment);
+        // import's expansion names user define-library bindings, which
+        // live in the user environment, as well as stdlib ones beneath it.
+        unsigned target = env_find_binding_cell(
+            CELL_ID(argv[0]), interaction_environment(ctx.global_environment));
         if (!target) {
             show_error("import: unbound source binding");
             return TOK_ERROR;

@@ -417,20 +417,27 @@ static unsigned vm_numeq_zero(unsigned *n)
 //   - Once the name has been defined in a nested frame, the frames of this
 //     environment that the validated one does not share are searched for it
 //     as well - which is what every hit used to do for every frame.
-//   - A binding found in the outermost frame, for a name never defined in a
-//     nested frame (`outer`), is the answer from every environment, with no
-//     walk at all. Every activation of a code object ends in the same
-//     outermost frame - the one its top-level unit ran in (see below) - so
-//     the binding frame is the same frame, at the same depth. The frames in
-//     between come from the same lambdas and bodies, hold only the names
-//     they were created with plus what defvar added since, and neither can
-//     be this name: the former because the filling lookup passed over the
-//     same lambdas' frames without finding it, the latter because a define
-//     in a nested frame flags the name and so changes its stamp. Defining
-//     the name afresh in the outermost frame is impossible while it is bound
-//     there (defvar assigns in place), assignment is seen through the cell,
-//     and a collection changes the stamp. This is where most lookups of a
-//     global procedure from inside another procedure land.
+//   - A binding found in a top-level frame (env_is_toplevel: the outermost
+//     frame, or the user environment's frame in front of the system one),
+//     for a name never defined in a nested frame (`outer`), is the answer
+//     from every environment, with no walk at all. Every activation of a
+//     code object ends in the same chain of top-level frames - the one its
+//     top-level unit ran in (see below) - and each of those is a single
+//     object, never a per-activation copy, so the binding frame is the same
+//     frame, at the same depth. The frames in between come from the same
+//     lambdas and bodies, hold only the names they were created with plus
+//     what defvar added since, and neither can be this name: the former
+//     because the filling lookup passed over the same lambdas' frames
+//     without finding it, the latter because a define in a nested frame
+//     flags the name and so changes its stamp. A top-level frame between
+//     the instruction and the binding (the user frame, for a stdlib name) is
+//     shared by every activation too, so a define of the name there - the
+//     user shadowing a stdlib procedure - changes the stamp like any new
+//     binding, and the entry is refilled. Defining the name afresh in the
+//     binding frame itself is impossible while it is bound there (defvar
+//     assigns in place), assignment is seen through the cell, and a
+//     collection changes the stamp. This is where most lookups of a global
+//     procedure from inside another procedure land.
 //
 // Anything else falls back to the full lookup, which refills the entry. An
 // entry belongs to the instruction whose cache word indexes it (`word`),
@@ -597,7 +604,7 @@ static unsigned ic_resolve(int64_t symbol, unsigned env,
             site->cell = cell;
             site->depth = depth;
             site->offset = offset;
-            site->outer = next == 0;
+            site->outer = env_is_toplevel(e);
             return value;
         case IC_BAD:
             *cacheable = false;
@@ -2192,7 +2199,7 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         vm_handle_eval(vm, argc, argv);
         return true;
     case PINTERACTIONENV:
-        vm_push(vm, exception_state_env(vm->env));
+        vm_push(vm, interaction_environment(vm->env));
         return true;
     case PLOAD:
         vm_handle_load(vm, argc, argv);

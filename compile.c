@@ -206,10 +206,11 @@ static bool form_is_core(unsigned expr, int64_t kw, unsigned env)
            builtin_keyword_unbound(CELL_ID(car(expr)), env);
 }
 
-// True if target_cell is reachable through the persistent top-level global
-// environment (the outermost frame of cctx->env). Only bindings satisfying
+// True if target_cell is reachable through the persistent top-level
+// environment env is nested in (env_toplevel: the user environment or an
+// outermost frame, and whatever lies beyond it). Only bindings satisfying
 // this are safe to embed as a compile-time cell reference (OP_DEFINE_ALIAS_REF):
-// the global frame is a single object that lives for the whole program, so a
+// a top-level frame is a single object that lives for the whole program, so a
 // cell found there now is the same cell OP_DEFINE will mutate later. Any
 // other frame - an internal-define placeholder from scan_internal_defines,
 // or a let/lambda body's frame - is a compile-time-only bookkeeping object;
@@ -221,15 +222,14 @@ static bool binding_cell_in_global_frame(unsigned env, int64_t var_id,
 {
     if (!IS_PAIR(env) || !target_cell)
         return false;
-    while (IS_PAIR(env) && cdr(env))
-        env = cdr(env);
-    return env_find_binding_cell(var_id, env) == target_cell;
+    return env_find_binding_cell(var_id, env_toplevel(env)) == target_cell;
 }
 
-// The interaction and standard-library environments are program-lifetime
-// objects too. A macro defined there (case-lambda, say) and used inside an
-// (environment ...) that lacks its helpers must still reach the helpers it
-// was defined against, not look them up by name in the use-site environment.
+// The user, standard-library and r7rs template environments are
+// program-lifetime objects too. A macro defined there (case-lambda, say) and
+// used inside an (environment ...) that lacks its helpers must still reach
+// the helpers it was defined against, not look them up by name in the
+// use-site environment.
 static bool binding_cell_is_stable_global(compile_ctx *cctx, int64_t var_id,
                                           unsigned target_cell)
 {
@@ -237,6 +237,8 @@ static bool binding_cell_is_stable_global(compile_ctx *cctx, int64_t var_id,
            binding_cell_in_global_frame(ctx.global_environment, var_id,
                                         target_cell) ||
            binding_cell_in_global_frame(ctx.r7rs_environment, var_id,
+                                        target_cell) ||
+           binding_cell_in_global_frame(ctx.user_environment, var_id,
                                         target_cell);
 }
 

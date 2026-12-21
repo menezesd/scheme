@@ -10894,6 +10894,159 @@
                  (lambda () (close-input-port 5)))))
 
 ;;; ============================================================================
+;;; User and system environments
+;;; ============================================================================
+
+;; As in MIT, user code runs in user-initial-environment, a child of the
+;; standard library's system-global-environment. A user define of a name
+;; the library uses shadows it for user code only; the library keeps its own.
+;; Each test restores what it shadowed with set!, which now changes only the
+;; user's binding.
+(section "User and system environments")
+
+(define envsep-saved-filter filter)
+(define envsep-saved-any any)
+(define envsep-saved-every every)
+(define (filter seq pred)
+  (cond ((null? seq) '())
+        ((pred (car seq)) (cons (car seq) (filter (cdr seq) pred)))
+        (else (filter (cdr seq) pred))))
+(define (any x) x)
+(define (every x) x)
+(test "a user define of filter, any and every leaves the stdlib alone"
+      '((1 4) ((b . 2)) (b a) (2) 7)
+      (list (delete 3 '(1 3 4)) (del-assq 'a '((a . 1) (b . 2)))
+            (lset-union eq? '(a) '(b)) (filter '(1 2 3) even?) (any 7)))
+(set! filter envsep-saved-filter)
+(set! any envsep-saved-any)
+(set! every envsep-saved-every)
+
+(define envsep-saved-car car)
+(define (car x) 'mine)
+(define envsep-car-result
+  (list (car '(1 2)) (assq 'b '((a 1) (b 2))) (list-tail '(1 2 3) 1)
+        (map cadr '((1 2) (3 4)))))
+(set! car envsep-saved-car)
+(test "a user define of car leaves assq, list-tail and cadr alone"
+      '(mine (b 2) (2 3) (2 4)) envsep-car-result)
+
+(define (not x) 'user-not)
+(define (list . x) 'user-list)
+(define envsep-list-result
+  (vector (vector-map + #(1 2) #(10 20))
+          (let ((p (make-parameter 1))) (parameterize ((p 2)) (p)))
+          (call-with-output-string (lambda (port) (write 'ok port)))))
+(define (list . x) x)
+(define (not x) (if x #f #t))
+(test "a user define of list and not leaves parameterize and ports alone"
+      '#(#(11 22) 2 "ok") envsep-list-result)
+
+(define *current-exception-handler* (lambda (e) 'hijacked))
+(define *wind-stack* 'hijacked)
+(test "a user define of the exception state leaves errors and dynamic-wind alone"
+      '("boom: 1" (in out))
+      (list (guard (e (#t (condition/report-string e))) (error "boom:" 1))
+            (let ((trace '()))
+              (dynamic-wind (lambda () (set! trace (cons 'in trace)))
+                            (lambda () 'body)
+                            (lambda () (set! trace (cons 'out trace))))
+              (reverse trace))))
+
+(test "user-initial-environment is the interaction environment, below the system one"
+      '(#t #f #f)
+      (list (eq? user-initial-environment (interaction-environment))
+            (eq? user-initial-environment system-global-environment)
+            (eq? system-global-environment (interaction-environment))))
+
+(define envsep-user-only 5)
+(test "a user definition is not visible in system-global-environment"
+      "Unbound variable: envsep-user-only"
+      (guard (e (#t (condition/report-string e)))
+        (eval 'envsep-user-only system-global-environment)))
+
+(eval '(define envsep-sys-y 42) system-global-environment)
+(define envsep-before envsep-sys-y)
+(define envsep-sys-y 'mine)
+(test "a system definition is visible to user code until the user shadows it"
+      '(42 mine 42)
+      (list envsep-before envsep-sys-y
+            (eval 'envsep-sys-y system-global-environment)))
+
+(define envsep-saved-ca char-ascii?)
+(set! char-ascii? (lambda (c) 'assigned))
+(define envsep-assigned
+  (list (char-ascii? #\a) (eval '(char-ascii? #\a) system-global-environment)))
+(set! char-ascii? envsep-saved-ca)
+(test "set! of a stdlib name the user has not defined reaches the stdlib"
+      '(assigned assigned #t)
+      (append envsep-assigned (list (char-ascii? #\a))))
+
+(define envsep-saved-li list-index)
+(define (list-index . args) 'user-list-index)
+(set! list-index (lambda args 'user-set))
+(test "set! after a user define changes only the user's binding"
+      '(user-set 1)
+      (list (list-index 1)
+            (eval '(list-index even? '(1 2)) system-global-environment)))
+(set! list-index envsep-saved-li)
+
+(define else #f)
+(define => #f)
+(test "else and => stay keywords after a top-level define of them"
+      '(b b caught 6 b)
+      (list (case 3 ((1) 'a) (else 'b))
+            (cond (#f 'a) (else 'b))
+            (guard (e (else 'caught)) (raise 'x))
+            (case 2 ((2) => (lambda (x) (* x 3))) (else 0))
+            (eval '(cond (#f 'a) (else 'b)) (interaction-environment))))
+(test "a local binding of else still shadows the keyword"
+      (if #f #f)
+      (let ((else #f)) (cond (#f 'a) (else 'b))))
+
+(define-syntax envsep-pm (er-macro-transformer (lambda (f r c) (envsep-helper (cadr f)))))
+(define (envsep-helper x) (list 'quote (list 'helped x)))
+(test "an er transformer calls a helper defined in the user environment"
+      '(helped 1) (envsep-pm 1))
+
+(define envsep-g 'global)
+(define-syntax envsep-ref (er-macro-transformer (lambda (f r c) (r 'envsep-g))))
+(define-syntax envsep-sc (sc-macro-transformer (lambda (f e) 'envsep-g)))
+(test "er and sc macros rename a user global past a local shadow"
+      '(global global)
+      (let ((envsep-g 'local)) (list (envsep-ref) (envsep-sc))))
+
+;; Unlike MIT, whose syntaxer looks a system macro's free names up where the
+;; macro is used, a stdlib macro's expansion keeps naming the stdlib's
+;; bindings however the user shadows them.
+(define envsep-saved-mlp %make-lazy-promise)
+(define (%make-lazy-promise . args) 'mine)
+(test "a stdlib macro's expansion keeps the stdlib's bindings"
+      3 (force (delay 3)))
+(set! %make-lazy-promise envsep-saved-mlp)
+
+;; The same source compiled in each top-level environment finds that
+;; environment's bindings, through the VM's lookup caches as well.
+(define envsep-src '(define (envsep-probe) (list envsep-v (length '(1 2)))))
+(eval '(define envsep-v 'sys) system-global-environment)
+(define envsep-v 'user)
+(eval envsep-src system-global-environment)
+(eval envsep-src user-initial-environment)
+(define envsep-r7rs (scheme-report-environment 5))
+(eval '(define envsep-v 'r7rs) envsep-r7rs)
+(eval envsep-src envsep-r7rs)
+(test "the same source runs against each top-level environment's bindings"
+      '((sys 2) (user 2) (r7rs 2) (sys 2) (user 2) (r7rs 2))
+      (let loop ((i 0) (acc '()))
+        (if (= i 2)
+            (reverse acc)
+            (loop (+ i 1)
+                  (append (reverse
+                           (list (eval '(envsep-probe) system-global-environment)
+                                 (envsep-probe)
+                                 (eval '(envsep-probe) envsep-r7rs)))
+                          acc)))))
+
+;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================
 

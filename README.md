@@ -377,6 +377,42 @@ ignored. MIT's 1D and 2D association tables (`make-1d-table`, `2d-put!`, ...),
 `association-procedure`, `promise-forced?`, `promise-value`,
 `make-unforced-promise` and `within-continuation` are provided too.
 
+### Top-level environments
+
+As in MIT Scheme, there are two top-level environments. The standard library
+is loaded into `system-global-environment`. User code - the REPL, a script
+file, files loaded from their top level, and `eval` in
+`(interaction-environment)` - runs in `user-initial-environment`, a child of
+it that starts empty:
+
+```scheme
+(eq? user-initial-environment (interaction-environment)) ; => #t
+(eq? user-initial-environment system-global-environment) ; => #f
+```
+
+A user definition binds in the user environment, so redefining a name the
+library uses shadows it for user code only. The library's procedures keep
+their own helpers:
+
+```scheme
+(define (filter seq pred) 'mine)       ; argument order of another Scheme
+(delete 3 '(1 3 4))                    ; => (1 4), still the stdlib's filter
+(define *current-exception-handler* 0) ; errors are still reported
+```
+
+A user definition is not visible from `system-global-environment`, while one
+made there with `(eval '(define x 1) system-global-environment)` is visible
+to user code until the user defines `x` too. `set!` of a library name the
+user has not defined assigns the library's binding, and so changes what
+library procedures that call it do (MIT's compiled runtime integrates many
+such calls and would not notice). After a top-level `define` of `else` or
+`=>`, `cond`, `case` and `guard` still take them as keywords, as in MIT,
+while a local binding still shadows them. One deliberate difference: the expansion of a library
+macro such as `delay` or `parameterize` refers to the library's bindings,
+where MIT's would use a user redefinition of the names it expands into.
+`scheme-report-environment`, `null-environment` and `environment` start from
+a copy of the library environment made before any user code ran.
+
 ### MIT-style structures and libraries
 
 `define-structure` builds on the record implementation. It supports positional
@@ -394,7 +430,7 @@ Slot defaults are evaluated when needed in the structure definition's lexical
 environment. Unsupported structure options, including alternative list or
 vector representations and custom printers, raise an error.
 
-`define-library` definitions currently share the global environment; they do
+`define-library` definitions currently share the user environment; they do
 not provide separate namespaces. Imports of user-defined libraries support
 `only`, `except`, `prefix`, and `rename`, including macro aliases. Renamed
 value imports and exports follow the original binding when it changes. The

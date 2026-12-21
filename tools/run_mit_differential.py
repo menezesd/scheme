@@ -10,6 +10,7 @@ Skips cleanly (exit 0) when mit-scheme is not installed, so `make test-diff`
 stays usable on machines without it.
 """
 
+import contextlib
 import itertools
 import math
 import os
@@ -1557,7 +1558,8 @@ def build_source(probes):
 
 
 # Whole programs, for what a probe cannot do in its shared top level: each
-# runs on its own, printing one line per %emit, in all three systems. A core
+# runs on its own, printing one line per %emit, in all three systems - once
+# loaded as a file and once typed into the REPL. A core
 # keyword redefined at top level reaches code written afterwards, and a user
 # macro defined before (it shares the frame), but not procedures written
 # before nor the standard library's macros.
@@ -1623,10 +1625,56 @@ PROGRAMS = [
           (loop ,(close init '())))))))
 (%emit (lambda () (let ((loop 5)) (pm-loop-until i 0 (> i 10) (* i loop) (+ i 1)))))
 """,
+    # User code runs in user-initial-environment, a child of
+    # system-global-environment: a user define of a name the standard library
+    # uses shadows it for user code only.
+    """(define (filter seq pred) (cond ((null? seq) '()) ((pred (car seq)) (cons (car seq) (filter (cdr seq) pred))) (else (filter (cdr seq) pred))))
+(define (any x) x) (define (every x) x)
+(%emit (lambda () (list (delete 3 '(1 3 4)) (del-assq 'a '((a . 1) (b . 2))) (lset-union eq? '(a) '(b)))))
+(define saved-car car)
+(define (car x) 'mine)
+(%emit (lambda () (list (car '(1 2)) (assq 'b '((a 1) (b 2))) (list-tail '(1 2 3) 1) (map cadr '((1 2) (3 4))))))
+(set! car saved-car)
+(define *current-exception-handler* (lambda (e) 'hijacked))
+(%emit (lambda () (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error "boom:" 1)))))))
+(define (not x) 'user-not)
+(%emit (lambda () (vector-map + #(1 2) #(10 20))))
+(define (not x) (if x #f #t))
+(%emit (lambda () (call-with-output-string (lambda (p) (write 'ok p)))))
+""",
+    """(%emit (lambda () (list (eq? user-initial-environment (interaction-environment)) (eq? user-initial-environment system-global-environment) (eq? system-global-environment (interaction-environment)))))
+(define user-only 5)
+(%emit (lambda () (eval 'user-only system-global-environment)))
+(eval '(define sys-y 42) system-global-environment)
+(%emit (lambda () sys-y))
+(define sys-y 'mine)
+(%emit (lambda () (list sys-y (eval 'sys-y system-global-environment))))
+(define saved-ca char-ascii?)
+(set! char-ascii? (lambda (c) 'set-ca))
+(%emit (lambda () (list (char-ascii? #\\a) (eval '(char-ascii? #\\a) system-global-environment))))
+(set! char-ascii? saved-ca)
+(define (list-index . args) 'user-list-index)
+(set! list-index (lambda args 'user-set))
+(%emit (lambda () (list (list-index 1) (eval '(list-index even? '(1 2)) system-global-environment))))
+(define else #f)
+(%emit (lambda () (list (case 3 ((1) 'a) (else 'b)) (cond (#f 'a) (else 'b)) (guard (e (else 'caught)) (raise 'x)))))
+(%emit (lambda () (let ((else #f)) (cond (#f 'a) (else 'b)))))
+(define pm-g 'global)
+(define-syntax pm-ref (er-macro-transformer (lambda (f r c) (r 'pm-g))))
+(define-syntax pm-sc (sc-macro-transformer (lambda (f e) 'pm-g)))
+(%emit (lambda () (let ((pm-g 'local)) (list (pm-ref) (pm-sc)))))
+""",
 ]
 
 
-def run_scheme(argv_for, source, timeout=600):
+def run_scheme(argv_for, source, timeout=600, repl=False):
+    """Run source as a file, or with repl=True typed into the REPL.
+
+    In the REPL each form is read and evaluated in turn in the user's
+    environment, where the file path loads the whole file: both have to agree
+    with MIT. A REPL transcript's value reports (";Value: ...") and the blank
+    lines around them are not part of the result.
+    """
     handle, path = tempfile.mkstemp(suffix=".scm")
     try:
         with os.fdopen(handle, "w") as f:
@@ -1634,9 +1682,12 @@ def run_scheme(argv_for, source, timeout=600):
         try:
             # stdin must be closed: mit-scheme drops into its REPL after
             # --load and would otherwise wait on an inherited stdin forever.
-            done = subprocess.run(argv_for(path), capture_output=True,
-                                  text=True, timeout=timeout,
-                                  stdin=subprocess.DEVNULL)
+            with open(path) if repl else contextlib.nullcontext() as stdin:
+                done = subprocess.run(argv_for(None if repl else path),
+                                      capture_output=True, text=True,
+                                      timeout=timeout,
+                                      stdin=stdin if repl
+                                      else subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"timed out after {timeout}s") from None
         if done.returncode != 0:
@@ -1647,7 +1698,8 @@ def run_scheme(argv_for, source, timeout=600):
         out = done.stdout
         # vesper's --interpreter banner is not part of the result
         return "\n".join(line for line in out.split("\n")
-                         if not line.startswith("; CPS interpreter"))
+                         if not line.startswith("; CPS interpreter")
+                         and not (repl and (not line or line.startswith(";"))))
     finally:
         os.unlink(path)
 
@@ -1700,17 +1752,22 @@ def main():
         elif not equivalent(vm, ref):
             failures.append((probe, "vesper and MIT disagree", vm, cps, ref))
 
-    for program in PROGRAMS:
+    repl_engines = [
+        ("vm", lambda _: [VESPER]),
+        ("cps", lambda _: [VESPER, "--interpreter"]),
+        ("mit", lambda _: [mit, "--quiet"]),
+    ]
+    for program, repl in itertools.product(PROGRAMS, (False, True)):
         outputs = {}
-        for name, argv_for in engines:
+        for name, argv_for in repl_engines if repl else engines:
             try:
                 # A program that loops forever is the failure this catches.
                 outputs[name] = run_scheme(argv_for, PRELUDE + program,
-                                           timeout=60)
+                                           timeout=60, repl=repl)
             except (OSError, RuntimeError) as error:
                 outputs[name] = f"<{error}>"
         vm, cps, ref = (normalize(outputs[n]) for n in ("vm", "cps", "mit"))
-        label = program.strip().replace("\n", " ")
+        label = ("[repl] " if repl else "") + program.strip().replace("\n", " ")
         if not equivalent(vm, cps):
             failures.append((label, "VM and CPS interpreter disagree", vm, cps, ref))
         elif not equivalent(vm, ref):
@@ -1727,7 +1784,8 @@ def main():
     for probe in unused:
         print("FAIL: expected deviation is not a probe: %s" % probe)
 
-    print("%d probes, %d programs, %d failures (%d expected deviations skipped)"
+    print("%d probes, %d programs (as files and at the REPL), %d failures "
+          "(%d expected deviations skipped)"
           % (len(PROBES), len(PROGRAMS), len(failures) + len(unused), deviations))
     return 1 if failures or unused else 0
 

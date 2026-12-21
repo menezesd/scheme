@@ -40,14 +40,22 @@ static void reset_console_ports(void)
     ctx.current_error_cell = 0;
 }
 
-// Restore the baseline exception, dynamic-wind and port state of the
-// interaction environment after a top-level form ended abnormally.
-static void reset_toplevel_dynamic_state(unsigned env)
+// Restore the baseline exception, dynamic-wind and console-port state after
+// a top-level form ended abnormally. The exception state lives in the system
+// global environment, where the stdlib reads it (exception_state_env), not
+// in the user environment the form ran in: a user define of *wind-stack*
+// there would otherwise take the reset.
+static void reset_toplevel_dynamic_state(void)
 {
-    unsigned dflt = lookup_silent(intern("*default-exception-handler*"), env);
+    // Read afresh for each call: setvar may collect, which moves it.
+    if (!exception_state_env(0))
+        return;
+    unsigned dflt = lookup_silent(intern("*default-exception-handler*"),
+                                  exception_state_env(0));
     if (dflt != TOK_ERROR)
-        setvar(intern("*current-exception-handler*"), dflt, env);
-    setvar(intern("*wind-stack*"), 0, env);
+        setvar(intern("*current-exception-handler*"), dflt,
+               exception_state_env(0));
+    setvar(intern("*wind-stack*"), 0, exception_state_env(0));
     reset_console_ports();
 }
 
@@ -85,7 +93,7 @@ static unsigned eval_expr(unsigned expr, unsigned env)
     // handler, leftover *wind-stack* frames. Restore the baseline so the next
     // REPL expression starts clean.
     if (result == TOK_ERROR)
-        reset_toplevel_dynamic_state(env);
+        reset_toplevel_dynamic_state();
     return result;
 }
 
@@ -413,6 +421,20 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    // User code runs in a child of the stdlib's environment, as in MIT:
+    // user-initial-environment under system-global-environment (env.h). A
+    // user define then shadows a stdlib name for user code only. The r7rs
+    // template above was cloned from the system frame, so (environment ...)
+    // and scheme-report-environment see none of this.
+    {
+        unsigned sys = env;
+        gc_protect(&sys);
+        env = extend_env_empty(env);
+        ctx.user_environment = env;
+        setvar(intern("user-initial-environment"), env, sys);
+        gc_unprotect(1);
+    }
+
     if (!use_bytecode) {
         fprintf(
             stderr,
@@ -494,7 +516,7 @@ int main(int argc, char **argv)
         env = gc(env);
         // Also puts the console ports back: the abandoned form's
         // dynamic-wind and parameterize frames never ran their after thunks.
-        reset_toplevel_dynamic_state(env);
+        reset_toplevel_dynamic_state();
         recovering = false;
     }
 

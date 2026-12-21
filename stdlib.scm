@@ -1273,8 +1273,11 @@
                 (and (pair? fields) (accessor-name (car (last-pair fields))))
                 (if (null? descriptor-options) (join "rtd:" text) descriptor))))))))
 
-;; MIT names for the top-level environment. Evaluating in them is evaluating
-;; in the interaction environment.
+;; MIT names for the two top-level environments. The standard library is
+;; loaded into system-global-environment; while it loads, that is what
+;; interaction-environment returns. Once it has loaded, main.c makes the user
+;; environment, a child of this one where the REPL and script files run, and
+;; rebinds user-initial-environment to it.
 (define system-global-environment (interaction-environment))
 (define user-initial-environment system-global-environment)
 

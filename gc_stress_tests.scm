@@ -1493,6 +1493,24 @@
              (i (make-rectangular 0 1.0)))
          (list (real? (* 1 n i)) (real? (* 1 i n)))))
 
+;; User code runs in a frame of its own in front of the stdlib's. Both
+;; environments, and the frame index kept for the user frame, move with
+;; every collection; lookups and assignments through the VM's caches have
+;; to keep finding the right frame's binding.
+(define gs-saved-any any)
+(define (any x) (list 'user-any x))
+(define gs-counter 0)
+(check "user shadowing and assignment of stdlib names under collection"
+       '((user-any 1) (b a) 200 sys)
+       (begin
+         (eval '(define gs-sys-only 'sys) system-global-environment)
+         (do ((i 0 (+ i 1))) ((= i 200))
+           (set! gs-counter (+ gs-counter 1))
+           (set! char-ascii? char-ascii?)
+           (list-copy '(1 2 3)))
+         (list (any 1) (lset-union eq? '(a) '(b)) gs-counter gs-sys-only)))
+(set! any gs-saved-any)
+
 (newline)
 (display "GC stress tests: ")
 (display (if (= failures 0) "all passed" "FAILURES"))

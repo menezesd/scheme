@@ -80,7 +80,8 @@ static bool frame_unseen_by_cache(unsigned bucket, unsigned frame)
 // A binding for var has just been added to an existing frame. Every cached
 // resolution of var may now be shadowed by it, so change var's stamp.
 //
-// A frame that is not the outermost of its environment (nested) can stand
+// A frame that is not top level (nested: neither the outermost frame of its
+// environment nor the user environment's, see env_is_toplevel) can stand
 // between a use of var and a binding further out. Once one such frame has
 // gained var, other activations of the same code may differ in whether
 // theirs has, so from then on (env_binding_dynamic) the cache searches every
@@ -299,6 +300,23 @@ unsigned exception_state_env(unsigned fallback)
     return ctx.global_environment ? ctx.global_environment : fallback;
 }
 
+unsigned interaction_environment(unsigned fallback)
+{
+    return ctx.user_environment ? ctx.user_environment
+                                : exception_state_env(fallback);
+}
+
+unsigned env_toplevel(unsigned env)
+{
+    unsigned e = env;
+    for (unsigned hops = 0; IS_PAIR(e) && hops < 1000000; hops++) {
+        if (env_is_toplevel(e))
+            return e;
+        e = cdr(e);
+    }
+    return env;
+}
+
 bool env_chain_acyclic(unsigned env)
 {
     unsigned slow = env;
@@ -401,8 +419,12 @@ bool env_binding_list_acyclic(unsigned vars)
 #define ENV_INDEX_MIN_BINDINGS 64
 
 static bool env_frame_is_large(unsigned vars);
+static bool env_frame_is_user(unsigned frame);
 static bool env_find_in_frame(int64_t var, unsigned vars, unsigned vals,
                               unsigned *val_cell_out, unsigned *value_out);
+// The system and user frames plus room for an (environment ...) or
+// scheme-report-environment copy or two. Every frame lookup scans the slots,
+// so more of them costs the interpreter: 8 made it 1-2% slower.
 #define ENV_INDEX_FRAMES 4
 
 typedef struct {
@@ -557,7 +579,8 @@ bool env_frame_index_lookup(unsigned frame, int64_t var, unsigned *cell_out)
 {
     env_frame_index *ix = env_index_for(frame);
     if (!ix) {
-        if (!frame || !IS_PAIR(frame) || !env_frame_is_large(car(frame)))
+        if (!frame || !IS_PAIR(frame) ||
+            !(env_frame_is_large(car(frame)) || env_frame_is_user(frame)))
             return false;
         ix = env_index_build(frame);
         if (!ix)
@@ -645,6 +668,16 @@ static bool env_frame_is_large(unsigned vars)
     return n >= ENV_INDEX_MIN_BINDINGS;
 }
 
+// The user environment's frame is indexed whatever its size: every lookup of
+// a stdlib name from user code crosses it on the way to the system frame, and
+// the interpreter, which has no lookup cache, would otherwise walk it each
+// time.
+static bool env_frame_is_user(unsigned frame)
+{
+    return frame && ctx.user_environment &&
+           frame == car(ctx.user_environment);
+}
+
 // Frame lookup that consults the index, building one the first time a frame
 // turns out to be large - at the point where the linear scan would have been
 // paid for anyway. The scan itself finds out: one that gets past
@@ -657,6 +690,8 @@ static bool env_find_in_frame_indexed(unsigned frame, int64_t var,
                                       unsigned *value_out)
 {
     env_frame_index *ix = env_index_for(frame);
+    if (!ix && env_frame_is_user(frame))
+        ix = env_index_build(frame);
     if (!ix) {
         if (!frame)
             return env_find_in_frame(var, vars, vals, val_cell_out,
@@ -726,7 +761,9 @@ static unsigned define_variable(unsigned var, unsigned aval, unsigned env,
     }
     if (!guards_noted)
         note_primitive_rebinding(CELL_ID(var));
-    bool nested = next != 0;
+    // The user environment's frame holds top-level definitions, like the
+    // outermost frame, although it is not outermost (see env_is_toplevel).
+    bool nested = !env_is_toplevel(env);
 
     // Invalidate lookup cache - new binding may shadow outer variables
     bump_acyclic_epoch();

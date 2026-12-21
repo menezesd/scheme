@@ -1665,6 +1665,37 @@ static unsigned hygiene_binding_cell(int64_t id, unsigned env)
     return hygiene_import_target(cell);
 }
 
+// MIT's syntaxer takes every top-level binding for a free identifier when it
+// compares identifiers, so after (define else #f) at the REPL, case, cond
+// and guard still recognise else - while (let ((else #f)) ...) does not.
+// With the user environment in front of the system one, the user's else is
+// a binding the stdlib's macros and the core forms never saw. So for
+// comparison only (literals, er-macro compare, core keywords), a cell in the
+// user frame that shadows a name the system level knows - binds, or has as
+// a core keyword - stands for what that name means in the system global
+// environment. A user-only name keeps its own cell, so that import aliases
+// of it still compare equal to it. Renaming (hygiene_binding_cell) never
+// does this: a stdlib macro's free identifiers keep naming the stdlib's
+// bindings however the user shadows them.
+static unsigned toplevel_compare_cell(int64_t id, unsigned cell)
+{
+    unsigned user = ctx.user_environment;
+    unsigned sys = ctx.global_environment;
+    if (!cell || !IS_PAIR(user) || !IS_PAIR(sys))
+        return cell;
+    if (env_find_binding_cell(id, user) != cell)
+        return cell; // not the user frame's binding
+    unsigned sys_cell = env_find_binding_cell(id, sys);
+    if (sys_cell == cell || (!sys_cell && atom_core_form(id) == CF_NONE))
+        return cell;
+    return hygiene_import_target(sys_cell);
+}
+
+static unsigned hygiene_compare_cell(int64_t id, unsigned env)
+{
+    return toplevel_compare_cell(id, hygiene_binding_cell(id, env));
+}
+
 // Bound at all, for the use-site-only rename in apply_syntax, with the same
 // view of top-level placeholders as hygiene_binding_cell.
 static bool bound_for_hygiene(int64_t id, unsigned env)
@@ -1692,15 +1723,15 @@ bool macros_identifier_is_core(unsigned atom, unsigned env, int core_form)
 {
     if (!IS_ATOM(atom))
         return false;
-    unsigned cell = env_find_binding_cell(CELL_ID(atom), env);
-    return hygiene_core_identity(CELL_ID(atom), hygiene_import_target(cell)) ==
+    int64_t id = CELL_ID(atom);
+    return hygiene_core_identity(id, hygiene_compare_cell(id, env)) ==
            core_form;
 }
 
 bool macros_same_binding(int64_t id, unsigned env_a, unsigned env_b)
 {
-    unsigned cell_a = hygiene_binding_cell(id, env_a);
-    unsigned cell_b = hygiene_binding_cell(id, env_b);
+    unsigned cell_a = hygiene_compare_cell(id, env_a);
+    unsigned cell_b = hygiene_compare_cell(id, env_b);
     if (cell_a == cell_b)
         return true;
     int core_a = hygiene_core_identity(id, cell_a);
@@ -1710,8 +1741,8 @@ bool macros_same_binding(int64_t id, unsigned env_a, unsigned env_b)
 bool macros_same_bound_identifiers(int64_t id_a, unsigned env_a,
                                    int64_t id_b, unsigned env_b)
 {
-    unsigned cell_a = hygiene_binding_cell(id_a, env_a);
-    unsigned cell_b = hygiene_binding_cell(id_b, env_b);
+    unsigned cell_a = hygiene_compare_cell(id_a, env_a);
+    unsigned cell_b = hygiene_compare_cell(id_b, env_b);
     if (cell_a && cell_a == cell_b)
         return true;
     int core_a = hygiene_core_identity(id_a, cell_a);
@@ -1720,7 +1751,7 @@ bool macros_same_bound_identifiers(int64_t id_a, unsigned env_a,
 
 bool macros_binding_is_core(int64_t id, unsigned env)
 {
-    return hygiene_binding_cell(id, env) == 0;
+    return hygiene_compare_cell(id, env) == 0;
 }
 
 bool template_case_form(unsigned tmpl)
@@ -4853,15 +4884,12 @@ static bool procedure_value(unsigned x)
     return IS_FUNCTION(x) || IS_BUILTIN(x) || is_bytecode_closure_object(x);
 }
 
-// The outermost frame of env's chain: the environment top-level code there
-// runs in.
+// The top-level environment of env's chain (env_toplevel): the environment
+// top-level code there runs in - the user environment for user code, where
+// a procedural macro's helpers are defined.
 static unsigned toplevel_env_of(unsigned env)
 {
-    unsigned e = env;
-    for (unsigned hops = 0; IS_PAIR(e) && IS_PAIR(cdr(e)) && hops < 1000000;
-         hops++)
-        e = cdr(e);
-    return IS_PAIR(e) ? e : env;
+    return env_toplevel(env);
 }
 
 // ---------------------------------------------------------------------------
@@ -5133,8 +5161,8 @@ static bool identifier_denotation(const proc_expansion *st, unsigned x,
 static bool same_identifier_binding(int64_t id_a, unsigned env_a,
                                     int64_t id_b, unsigned env_b)
 {
-    unsigned cell_a = hygiene_binding_cell(id_a, env_a);
-    unsigned cell_b = hygiene_binding_cell(id_b, env_b);
+    unsigned cell_a = hygiene_compare_cell(id_a, env_a);
+    unsigned cell_b = hygiene_compare_cell(id_b, env_b);
     if (macros_same_bound_identifiers(id_a, env_a, id_b, env_b))
         return true;
     if (cell_a || cell_b)

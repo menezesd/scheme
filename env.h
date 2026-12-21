@@ -226,10 +226,42 @@ bool env_binding_is_immutable(int64_t var, unsigned env);
 // with-exception-handler is a stdlib closure that set!s them there. So
 // reading them from wherever the error happened is wrong whenever that is a
 // different environment: a scheme-report-environment clone carries its own
-// stale copies, an (environment ...) import set carries none. Returns the
-// interaction environment when there is one, else FALLBACK (the C test
+// stale copies, an (environment ...) import set carries none - and so is
+// the user environment, where a user define of *current-exception-handler*
+// would otherwise take over error reporting (MIT ignores one too). Returns
+// the system global environment when there is one, else FALLBACK (the C test
 // harnesses run without main.c and bind what they need themselves).
 unsigned exception_state_env(unsigned fallback);
+
+// The two top-level environments, as in MIT. The standard library is loaded
+// into the system global environment (ctx.global_environment,
+// system-global-environment). User code - the REPL, script files, what they
+// load, interaction-environment, user-initial-environment - runs in the user
+// environment (ctx.user_environment), a child of it holding nothing but user
+// definitions. A user define of a stdlib name (filter, car,
+// *wind-stack*, ...) therefore shadows it for user code only: stdlib
+// procedures were closed over the system frame and keep their helpers.
+//
+// interaction_environment returns the user environment, or, before main.c
+// has made one (while the stdlib loads, and in the C test harnesses), what
+// exception_state_env(fallback) does.
+unsigned interaction_environment(unsigned fallback);
+
+// Is env a top-level environment - one whose first frame holds top-level
+// definitions rather than a procedure's or binding form's variables? True
+// for the outermost frame of any environment (the system global
+// environment, an (environment ...) or scheme-report-environment copy) and
+// for the user environment, which is not outermost. Every check for "top
+// level" goes through here, not through cdr(env) == 0.
+static inline bool env_is_toplevel(unsigned env)
+{
+    return (IS_PAIR(env) && !IS_PAIR(cdr(env))) ||
+           (env && env == ctx.user_environment);
+}
+
+// The top-level environment env is nested in: the first link of env's chain
+// for which env_is_toplevel holds. env itself if it is not a pair.
+unsigned env_toplevel(unsigned env);
 
 // GC support: the frame index holds cell indices, which move.
 void env_index_gc_update(unsigned (*collector)(unsigned));

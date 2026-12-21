@@ -7867,6 +7867,56 @@ TEST(gc_sweep_frees_record_payload_and_hash_number)
     PASS();
 }
 
+TEST(user_environment_is_top_level_though_not_outermost)
+{
+    GC_GUARD;
+    unsigned saved_sys = ctx.global_environment;
+    unsigned saved_user = ctx.user_environment;
+    gc_protect(&saved_sys);
+    gc_protect(&saved_user);
+    unsigned sys = empty_environment();
+    gc_protect(&sys);
+    unsigned user = extend_env_empty(sys);
+    gc_protect(&user);
+    unsigned local = extend_env_empty(user);
+    gc_protect(&local);
+    unsigned var = test_symbol("envsep-c-name");
+    gc_protect(&var);
+
+    // Before main.c sets them, both fall back.
+    ctx.global_environment = 0;
+    ctx.user_environment = 0;
+    ASSERT_EQ(interaction_environment(local), local);
+    ASSERT(!env_is_toplevel(user));
+    ASSERT_EQ(env_toplevel(local), sys);
+
+    ctx.global_environment = sys;
+    ctx.user_environment = user;
+    ASSERT_EQ(interaction_environment(local), user);
+    ASSERT_EQ(exception_state_env(local), sys);
+    ASSERT(env_is_toplevel(sys));
+    ASSERT(env_is_toplevel(user));
+    ASSERT(!env_is_toplevel(local));
+    ASSERT_EQ(env_toplevel(local), user);
+    ASSERT_EQ(env_toplevel(user), user);
+    ASSERT_EQ(env_toplevel(sys), sys);
+
+    // A define in the system frame, then one shadowing it in the user frame:
+    // the user's is found from the user side only, and as a top-level define
+    // it does not make the name dynamic for the lookup caches.
+    ASSERT(defvar(var, store(1), sys) != TOK_ERROR);
+    uint64_t stamp = env_binding_stamp(CELL_ID(var));
+    ASSERT(defvar(var, store(2), user) != TOK_ERROR);
+    ASSERT(env_binding_stamp(CELL_ID(var)) != stamp);
+    ASSERT(!env_binding_dynamic(CELL_ID(var)));
+    ASSERT_EQ(lookup_silent(CELL_ID(var), local), store(2));
+    ASSERT_EQ(lookup_silent(CELL_ID(var), sys), store(1));
+
+    ctx.global_environment = saved_sys;
+    ctx.user_environment = saved_user;
+    PASS();
+}
+
 TEST(vm_raise_passes_the_original_stack_argument)
 {
     GC_GUARD;
@@ -8974,6 +9024,7 @@ int main(void)
     RUN_TEST(gc_sweep_frees_record_payload_and_hash_number);
     RUN_TEST(make_error_object_needs_a_condition_type);
     RUN_TEST(vm_does_not_call_the_error_handler_without_its_argument);
+    RUN_TEST(user_environment_is_top_level_though_not_outermost);
     RUN_TEST(vm_raise_passes_the_original_stack_argument);
     RUN_TEST(equal_compares_char_sets_by_contents);
     RUN_TEST(gc_stress_many_allocations);

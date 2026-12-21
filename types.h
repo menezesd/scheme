@@ -472,12 +472,19 @@ typedef struct {
     unsigned current_error_cell;  // Current error port cell (0 = use FILE*)
     // Immutable template used to construct isolated R7RS import environments.
     unsigned r7rs_environment;
-    // The interaction environment: where the standard library was loaded and
-    // therefore where its dynamic state lives. with-exception-handler is a
-    // stdlib closure, so its set! of *current-exception-handler* always lands
-    // here, whatever environment the code that raised was evaluated in. Zero
-    // until main.c has one (the C test harnesses never set it).
+    // The system global environment (MIT's system-global-environment): where
+    // the standard library was loaded and therefore where its dynamic state
+    // lives. with-exception-handler is a stdlib closure, so its set! of
+    // *current-exception-handler* always lands here, whatever environment
+    // the code that raised was evaluated in. Zero until main.c has one (the C
+    // test harnesses never set it).
     unsigned global_environment;
+    // The user environment (MIT's user-initial-environment): a child of
+    // global_environment, made by main.c once the stdlib has loaded, that
+    // the REPL, script files and interaction-environment use. A user define
+    // binds here, so it shadows a stdlib name for user code only. Zero while
+    // the stdlib loads and in the C test harnesses.
+    unsigned user_environment;
     FILE *transcript;             // NULL if not recording
     // Last error message for better error reporting
     char last_error[256];
