@@ -1030,6 +1030,42 @@ PROBES.extend([
     "(let () (define-record-type rp (make-rp x) rp? (x rp-x set-rp-x!)) (let* ((a (write-to-string rp-x)) (b (write-to-string set-rp-x!)) (c (string-search-forward \" rp-x]\" a 0)) (d (string-search-forward \" set-rp-x!]\" b 0))) (list (number? c) (number? d))))",
     "(let () (define-record-type rp (make-rp x) rp? (x rp-x)) (let ((e (call/cc (lambda (k) (with-exception-handler k (lambda () (rp-x 'a))))))) (string=? (condition/report-string e) (string-append \"The object a, passed as an argument to \" (write-to-string rp-x) \", is not the correct type.\"))))",
     "(map (lambda (form) (eval form system-global-environment)) '((define-structure ds-ship x y) (define-structure (ds-s1 (predicate nil)) x) (define-structure (ds-s4 (conc-name nil) (copier cp-ds-s4)) x) (define-structure (ds-s8 (constructor nil) (predicate nil) (copier nil)))))",
+# MIT 12's hash-table API: SRFI 69 and SRFI 125 forms, equivalence-keyed
+# constructors and string tables. Iteration order differs from MIT, so these
+# compare sorted keys, and let* fixes the order of effects (MIT evaluates
+# operands right to left).
+HT_SORTED = "(lambda (t) (sort (hash-table->alist t) (lambda (a b) (< (car a) (car b)))))"
+PROBES.extend([
+    "(let ((t (alist->hash-table '((1 . 2) (3 . 4))))) (list (hash-table-fold t (lambda (k v acc) (+ k v acc)) 0) (hash-table-fold (lambda (k v acc) (+ k v acc)) 0 t)))",
+    "(map (lambda (equiv) (hash-table? (make-hash-table equiv))) (list eq? eqv? equal? string=? string-ci=? int:=))",
+    "(make-hash-table 'foo)",
+    "(make-hash-table string=? #f)",
+    "(let ((t (make-hash-table string=?))) (hash-table-set! t (string #\\a) 1) (list (hash-table-ref/default t \"a\" #f) (eq? (hash-table-equivalence-function t) string=?)))",
+    "(let ((t (make-hash-table string-ci=? string-ci-hash))) (hash-table-set! t \"Ab\" 1) (list (hash-table-ref/default t \"aB\" #f) (hash-table-keys t)))",
+    "(let* ((t (make-string-ci-hash-table)) (a (hash-table-set! t \"Ab\" 1)) (b (hash-table-set! t \"AB\" 2))) (list (hash-table-ref/default t \"aB\" #f) (hash-table-keys t) (eq? (hash-table-equivalence-function t) string-ci=?)))",
+    "(let ((t (make-string-ci-hash-table))) (hash-table-set! t \"Straße\" 1) (hash-table-ref/default t \"STRASSE\" #f))",
+    "(hash-table-set! (make-string-hash-table) 'a 1)",
+    "(hash-table-ref/default (make-string-ci-hash-table) 1 #f)",
+    "(list (hash-table-ref/default (alist->hash-table '((\"a\" . 1)) string=?) \"a\" #f) (hash-table-ref/default (alist->hash-table '((\"a\" . 1)) string=? string-hash) \"a\" #f))",
+    "(map (lambda (make) (let ((e (hash-table-equivalence-function (make)))) (cond ((eq? e eq?) 'eq) ((eq? e eqv?) 'eqv) (else 'other)))) (list make-key-weak-eqv-hash-table make-key-weak-eq-hash-table make-datum-weak-eqv-hash-table make-datum-weak-eq-hash-table make-key-ephemeral-eqv-hash-table make-key-ephemeral-eq-hash-table make-symbol-hash-table))",
+    "(hash-table? (make-key-weak-eqv-hash-table 10))",
+    f"(let ((t (make-equal-hash-table))) (hash-table-set! t 1 2 3 4 5 6) ({HT_SORTED} t))",
+    "(hash-table-set! (make-equal-hash-table) 1 2 3)",
+    f"(let* ((t (make-equal-hash-table)) (a (hash-table-set! t 1 2 3 4)) (n (hash-table-delete! t 1 5 1))) (list n (hash-table-delete! t) ({HT_SORTED} t)))",
+    f"(let* ((t (alist->hash-table '((1 . 2)))) (c (hash-table-copy t #t)) (a (hash-table-set! c 5 6))) (list ({HT_SORTED} c) ({HT_SORTED} t) (hash-table-mutable? c)))",
+    "(hash-table-copy (make-equal-hash-table) #f)",
+    "(hash-table-update! (make-equal-hash-table) 1 (lambda (x) x))",
+    f"({HT_SORTED} (hash-table equal? 1 2 3 4))",
+    f"({HT_SORTED} (hash-table-unfold (lambda (i) (> i 3)) (lambda (i) (values i (* i i))) (lambda (i) (+ i 1)) 0 eqv?))",
+    "(hash-table-unfold (lambda (i) #t) values values 0 eqv? 'ignored)",
+    "(let ((t (alist->hash-table '((1 . 2) (3 . 4))))) (list (hash-table-count (lambda (k v) (> k 2)) t) (call-with-values (lambda () (hash-table-entries (hash-table eqv? 1 2))) list)))",
+    "(let* ((t (hash-table eqv? 1 2)) (popped (call-with-values (lambda () (hash-table-pop! t)) list))) (list popped (hash-table-size t)))",
+    "(hash-table-pop! (make-equal-hash-table))",
+    "(let ((e (hash-table-empty-copy (alist->hash-table '((1 . 2)) eqv?)))) (list (hash-table-size e) (eq? (hash-table-equivalence-function e) eqv?)))",
+    "(let ((a (alist->hash-table '((1 . 10) (2 . 20))))) (list (hash-table-every (lambda (k v) (> v k)) a) (hash-table-every (lambda (k v) (> v 15)) a) (hash-table-every (lambda (k v) #f) (make-equal-hash-table))))",
+    f"(let ((mk (lambda () (alist->hash-table '((1 . a) (2 . b))))) (other (alist->hash-table '((2 . x) (3 . y))))) (map {HT_SORTED} (list (hash-table-union! (mk) other) (hash-table-intersection! (mk) other) (hash-table-difference! (mk) other) (hash-table-xor! (mk) other))))",
+    f"(let ((m (alist->hash-table '((1 . 10) (2 . 20))))) (hash-table-map! (lambda (k v) (+ k v)) m) ({HT_SORTED} m))",
+    f"(let* ((t (make-equal-hash-table)) (a (hash-table/intern! t 1 (lambda () 'a))) (b (hash-table/intern! t 1 (lambda () 'b))) (found (hash-table/lookup t 1 list (lambda () 'missing))) (missing (hash-table/lookup t 9 list (lambda () 'missing))) (m1 (hash-table/modify! t 1 0 list)) (m2 (hash-table/modify! t 5 0 list))) (list a b found missing m1 m2 ({HT_SORTED} t)))",
 ])
 
 PROBES.extend(mit_library_probes())

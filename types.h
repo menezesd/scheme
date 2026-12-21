@@ -266,6 +266,8 @@ typedef enum {
     HASH_EQ,
     HASH_EQV,
     HASH_EQUAL,
+    HASH_STRING,    // string=? on string keys
+    HASH_STRING_CI, // string-ci=? on string keys; the original key is kept
 } hash_equiv;
 
 // Hash table bucket entry. Keys and values are Scheme cell IDs.
@@ -895,6 +897,8 @@ enum primitive_id {
     PFRESHLINE,
     PSORTSTRINGS,
     PMAXMIN,
+    PMAKESTRINGHASHTABLE,
+    PMAKESTRINGCIHASHTABLE,
     PRIM_COUNT // Total number of primitives
 };
 

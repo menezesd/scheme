@@ -7890,7 +7890,7 @@
         "quotient: too few arguments (expected 2, got 1)"
         "exact->inexact: too many arguments (expected at most 1)"
         "open-input-string: too many arguments (expected at most 3)"
-        "hash-table-set!: too few arguments (expected 3, got 2)"
+        "hash-table-exists?: too few arguments (expected 2, got 1)"
         "bytevector-copy!: too many arguments (expected at most 5)"
         "pair?: too many arguments (expected at most 1)"
         "list-tail: too few arguments (expected 2, got 1)"
@@ -7910,7 +7910,7 @@
                  (lambda () (quotient 7))
                  (lambda () (exact->inexact 1 2))
                  (lambda () (open-input-string "a" 0 1 2))
-                 (lambda () (hash-table-set! (make-equal-hash-table) 1))
+                 (lambda () (hash-table-exists? (make-equal-hash-table)))
                  (lambda () (bytevector-copy! (bytevector 1) 0 (bytevector 2)
                                               0 1 9))
                  (lambda () (pair? 1 2))
@@ -10169,6 +10169,127 @@
       (let ()
         (define (inner-named . v) (if (pair? v) (let ((t 1)) t) 2))
         (number? (string-search-forward " inner-named]" (write-to-string inner-named) 0))))
+
+;;; MIT 12 hash-table API
+(define (ht-sorted table)
+  (sort (hash-table->alist table) (lambda (a b) (< (car a) (car b)))))
+(define (ht-report thunk)
+  (call/cc (lambda (k) (with-exception-handler
+                        (lambda (e) (k (condition/report-string e))) thunk))))
+(test "hash-table-fold takes SRFI 69 and SRFI 125 argument orders" '(10 10)
+      (let ((t (alist->hash-table '((1 . 2) (3 . 4)))))
+        (list (hash-table-fold t (lambda (k v acc) (+ k v acc)) 0)
+              (hash-table-fold (lambda (k v acc) (+ k v acc)) 0 t))))
+(test "make-hash-table takes an equivalence and optional hash"
+      '(1 2 3 4 5 #t)
+      (let ((s (make-hash-table string=?)) (e (make-hash-table equal? equal-hash))
+            (q (make-hash-table eq?)) (v (make-hash-table eqv?)) (i (make-hash-table int:=)))
+        (hash-table-set! s (string #\a) 1)
+        (hash-table-set! e (list 1) 2)
+        (hash-table-set! q 'x 3)
+        (hash-table-set! v 1.5 4)
+        (hash-table-set! i 7 5)
+        (list (hash-table-ref s "a") (hash-table-ref e '(1)) (hash-table-ref q 'x)
+              (hash-table-ref v 1.5) (hash-table-ref i 7)
+              (hash-table? (make-hash-table 10)))))
+(test "make-hash-table rejects other equivalences"
+      '("The object foo, passed as an argument to make-hash-table, is not in the correct range."
+        "The object (#f), passed as an argument to make-hash-table, is not the correct type.")
+      (list (ht-report (lambda () (make-hash-table 'foo)))
+            (ht-report (lambda () (make-hash-table string=? #f)))))
+(test "string tables report their equivalence"
+      (list string=? string-ci=? eqv? eq?)
+      (map hash-table-equivalence-function
+           (list (make-string-hash-table) (make-string-ci-hash-table)
+                 (make-key-weak-eqv-hash-table) (make-symbol-hash-table))))
+(test "string-ci table keeps the original key and folds lookups"
+      '(2 ("Ab") 1 1 0 #t)
+      (let ((t (make-string-ci-hash-table)) (u (make-hash-table string-ci=? string-ci-hash)))
+        (hash-table-set! t "Ab" 1)
+        (hash-table-set! t "AB" 2)
+        (hash-table-set! u "Straße" 1)
+        (list (hash-table-ref/default t "aB" #f) (hash-table-keys t)
+              (hash-table-ref/default u "STRASSE" #f)
+              (hash-table-delete! t "ab") (hash-table-size t)
+              (= ((hash-table-hash-function t) "Ab") ((hash-table-hash-function t) "aB")))))
+(test "string tables reject non-string keys"
+      '("The object a, passed as the second argument to hash-table-set!, is not the correct type."
+        "The object 1, passed as the second argument to hash-table-ref, is not the correct type.")
+      (list (ht-report (lambda () (hash-table-set! (make-string-hash-table) 'a 1)))
+            (ht-report (lambda () (hash-table-ref/default (make-string-ci-hash-table) 1 #f)))))
+(test "alist->hash-table takes string=? and string-ci=? with a hash"
+      '(1 2)
+      (list (hash-table-ref/default (alist->hash-table '(("a" . 1)) string=? string-hash) "a" #f)
+            (hash-table-ref/default (alist->hash-table '(("A" . 2)) string-ci=?) "a" #f)))
+(test "variadic hash-table-set! and hash-table-delete!"
+      '(((1 . 2) (3 . 4) (5 . 6)) 2 1 0 ((3 . 4))
+        "The object (7), passed as an argument to hash-table-set!, is not in the correct range.")
+      (let ((t (make-equal-hash-table)))
+        (hash-table-set! t 1 2 3 4 5 6)
+        (let ((before (ht-sorted t)))
+          (list before (hash-table-delete! t 1 5 9) (hash-table-delete! t 3 3)
+                (begin (hash-table-set! t 3 4) (hash-table-delete! t))
+                (ht-sorted t)
+                (ht-report (lambda () (hash-table-set! t 7)))))))
+(test "hash-table-copy takes a mutable? flag"
+      '(((1 . 2) (5 . 6)) ((1 . 2)) "Immutable hash tables not supported.")
+      (let* ((t (alist->hash-table '((1 . 2)))) (c (hash-table-copy t #t)))
+        (hash-table-set! c 5 6)
+        (list (ht-sorted c) (ht-sorted t) (ht-report (lambda () (hash-table-copy t #f))))))
+(test "a missing key is hash-table-ref's bad-range error"
+      '("The object 1, passed as an argument to hash-table-ref, is not in the correct range."
+        "The object 1, passed as an argument to hash-table-ref, is not in the correct range.")
+      (list (ht-report (lambda () (hash-table-ref (make-equal-hash-table) 1)))
+            (ht-report (lambda () (hash-table-update! (make-equal-hash-table) 1 list)))))
+(test "SRFI 125 constructors and queries"
+      '(((1 . 2) (3 . 4)) ((0 . 0) (1 . 1) (2 . 4)) 1 ((1) (2)) #t 0 #t (1 2 0))
+      (let ((t (hash-table equal? 1 2 3 4)))
+        (list (ht-sorted t)
+              (ht-sorted (hash-table-unfold (lambda (i) (> i 2)) (lambda (i) (values i (* i i)))
+                                            (lambda (i) (+ i 1)) 0 eqv?))
+              (hash-table-count (lambda (k v) (> k 2)) t)
+              (call-with-values (lambda () (hash-table-entries (hash-table eqv? 1 2))) list)
+              (hash-table-mutable? t)
+              (hash-table-size (hash-table-empty-copy t))
+              (eq? eqv? (hash-table-equivalence-function
+                         (hash-table-empty-copy (make-strong-eqv-hash-table))))
+              (let ((p (hash-table eqv? 1 2)))
+                (call-with-values (lambda () (hash-table-pop! p))
+                  (lambda (k v) (list k v (hash-table-size p))))))))
+(test "hash-table-pop! on an empty table"
+      "The object #<hash-table>, passed as an argument to hash-table-pop!, is not in the correct range."
+      (ht-report (lambda () (hash-table-pop! (make-equal-hash-table)))))
+(test "hash-table-every and hash-table=?" '(#t #f 22 #t #t #f #f)
+      (let ((a (alist->hash-table '((1 . 10) (2 . 20)))))
+        (list (hash-table-every (lambda (k v) (> v k)) a)
+              (hash-table-every (lambda (k v) (> v 15)) a)
+              (hash-table-every (lambda (k v) (if (= k 2) 22 #t)) (alist->hash-table '((2 . 0))))
+              (hash-table-every (lambda (k v) #f) (make-equal-hash-table))
+              (hash-table=? equal? a (alist->hash-table '((2 . 20) (1 . 10))))
+              (hash-table=? equal? a (alist->hash-table '((1 . 10) (2 . 21))))
+              (hash-table=? equal? a (alist->hash-table '((1 . 10)))))))
+(test "hash-table set operations and map!"
+      '(((1 . a) (2 . b) (3 . y)) ((2 . b)) ((1 . a)) ((1 . a) (3 . y)) ((1 . 11) (2 . 22)))
+      (let ((mk (lambda () (alist->hash-table '((1 . a) (2 . b)))))
+            (other (alist->hash-table '((2 . x) (3 . y))))
+            (m (alist->hash-table '((1 . 10) (2 . 20)))))
+        (hash-table-map! (lambda (k v) (+ k v)) m)
+        (list (ht-sorted (hash-table-union! (mk) other))
+              (ht-sorted (hash-table-intersection! (mk) other))
+              (ht-sorted (hash-table-difference! (mk) other))
+              (ht-sorted (hash-table-xor! (mk) other))
+              (ht-sorted m))))
+(test "MIT hash-table/intern!, /lookup and /modify!"
+      '(a a (found 2) missing 102 100 ((1 . 102) (5 . 100)))
+      (let* ((t (make-equal-hash-table))
+             (first (hash-table/intern! t 'k (lambda () 'a)))
+             (second (hash-table/intern! t 'k (lambda () 'b)))
+             (u (alist->hash-table '((1 . 2)))))
+        (let* ((found (hash-table/lookup u 1 (lambda (v) (list 'found v)) (lambda () 'missing)))
+               (missing (hash-table/lookup u 9 (lambda (v) (list 'found v)) (lambda () 'missing)))
+               (m1 (hash-table/modify! u 1 0 (lambda (v) (+ v 100))))
+               (m2 (hash-table/modify! u 5 0 (lambda (v) (+ v 100)))))
+          (list first second found missing m1 m2 (ht-sorted u)))))
 
 ;;; ============================================================================
 ;;; Summary

@@ -538,9 +538,6 @@
 (define (hash-table-empty? table)
   (= (hash-table-size table) 0))
 
-(define (make-string-hash-table . initial-size)
-  (apply make-equal-hash-table initial-size))
-
 ;; R7RS binary I/O
 
 ;; Bytevector ports are records of these two types, so they are disjoint from
@@ -5510,16 +5507,37 @@
                 (fail)
                 (%hash-table-ref-primitive table key))))))
 
-; Select a built-in equality mode; arbitrary hash procedures are not supported.
+(define %make-hash-table-primitive make-hash-table)
+
+; The constructor for a table keyed by the equivalence procedure equiv, which
+; MIT 12 accepts in make-hash-table and the SRFI 69/125 constructors. MIT's
+; int:= is = here. rest holds the optional hash function: it must be a
+; procedure, but each equivalence brings its own hash, so it is not used.
+(define (%hash-table-maker who equiv rest)
+  (if (pair? rest)
+      (if (or (pair? (cdr rest)) (not (procedure? (car rest))))
+          (error:wrong-type-argument rest who)))
+  (cond ((eq? equiv equal?) make-equal-hash-table)
+        ((eq? equiv eqv?) make-strong-eqv-hash-table)
+        ((eq? equiv eq?) make-strong-eq-hash-table)
+        ((eq? equiv string=?) make-string-hash-table)
+        ((eq? equiv string-ci=?) make-string-ci-hash-table)
+        ((eq? equiv =) make-strong-eqv-hash-table)
+        (else (error:bad-range-argument equiv who))))
+
+; (make-hash-table [key=? [hash-function]]), as in MIT 12. An initial size
+; (or #f) in place of key=? still makes an equal? table.
+(define (make-hash-table . args)
+  (if (or (null? args) (not (car args)) (exact-integer? (car args)))
+      (apply %make-hash-table-primitive args)
+      ((%hash-table-maker 'make-hash-table (car args) (cdr args)))))
+
 (define (alist->hash-table alist . args)
-  (if (> (length args) 1)
-      (error "alist->hash-table: custom hash functions are unsupported"))
   (%require-proper-list "alist->hash-table" alist)
-  (let* ((equiv (if (null? args) equal? (car args)))
-         (table (cond ((eq? equiv eq?) (make-eq-hash-table))
-                      ((eq? equiv eqv?) (make-eqv-hash-table))
-                      ((eq? equiv equal?) (make-equal-hash-table))
-                      (else (error "alist->hash-table: unsupported equivalence function" equiv)))))
+  (let ((table (if (null? args)
+                   (make-equal-hash-table)
+                   ((%hash-table-maker 'alist->hash-table (car args)
+                                       (cdr args))))))
     (for-each
      (lambda (entry)
        (if (not (pair? entry))
@@ -5549,13 +5567,12 @@
       (error "hash-table-update!: too many arguments"))
   ; The optional 4th argument is a THUNK invoked to produce the default
   ; when key is absent (SRFI-69/R7RS-large convention, matches MIT), not
-  ; a literal default value.
+  ; a literal default value. Without it a missing key is hash-table-ref's
+  ; bad-range error, as in MIT.
   (let ((current
-          (if (hash-table-exists? table key)
-              (hash-table-ref table key)
-              (if (null? maybe-get-default)
-                  (error "hash-table-update!: key not found" key)
-                  ((car maybe-get-default))))))
+          (if (or (null? maybe-get-default) (hash-table-exists? table key))
+              (%hash-table-ref-primitive table key)
+              ((car maybe-get-default)))))
     (hash-table-set! table key (proc current))))
 
 (define (hash-table-walk table proc)
@@ -5572,7 +5589,7 @@
 (define (hash-table-for-each proc table)
   (hash-table-walk table proc))
 
-(define (hash-table-fold table proc init)
+(define (%hash-table-fold table proc init)
   (let loop ((entries (hash-table->alist table)) (acc init))
     (if (null? entries)
         acc
@@ -5580,11 +5597,144 @@
           (loop (cdr entries)
                 (proc (car entry) (cdr entry) acc))))))
 
+; MIT takes both the SRFI 69 order (table kons knil) and SRFI 125's
+; (kons knil table).
+(define (hash-table-fold first second third)
+  (if (hash-table? first)
+      (%hash-table-fold first second third)
+      (%hash-table-fold third first second)))
+
 (define (hash-table-map proc table)
   (if (not (procedure? proc))
       (error "hash-table-map: expected procedure"))
   (map (lambda (entry) (proc (car entry) (cdr entry)))
        (hash-table->alist table)))
+
+;; SRFI 125 operations and constructors present in MIT 12.
+
+; Vesper has no weak or ephemeral references, so MIT's weak and ephemeral
+; tables are strong ones with the same equivalence.
+(define make-key-weak-eqv-hash-table make-strong-eqv-hash-table)
+(define make-key-weak-eq-hash-table make-strong-eq-hash-table)
+(define make-datum-weak-eqv-hash-table make-strong-eqv-hash-table)
+(define make-datum-weak-eq-hash-table make-strong-eq-hash-table)
+(define make-key-ephemeral-eqv-hash-table make-strong-eqv-hash-table)
+(define make-key-ephemeral-eq-hash-table make-strong-eq-hash-table)
+(define make-symbol-hash-table make-strong-eq-hash-table)
+
+; (hash-table key=? key value ...). MIT also takes a comparator, which vesper
+; does not have.
+(define (hash-table key=? . keys-and-values)
+  (let ((table ((%hash-table-maker 'hash-table key=? '()))))
+    (apply hash-table-set! table keys-and-values)
+    table))
+
+(define (hash-table-unfold stop? mapper successor seed key=? . hash)
+  (let ((table ((%hash-table-maker 'hash-table-unfold key=? hash))))
+    (let loop ((seed seed))
+      (if (stop? seed)
+          table
+          (call-with-values (lambda () (mapper seed))
+            (lambda (key value)
+              (hash-table-set! table key value)
+              (loop (successor seed))))))))
+
+(define (hash-table-empty-copy table)
+  ((%hash-table-maker 'hash-table-empty-copy
+                      (hash-table-equivalence-function table) '())))
+
+(define (hash-table-mutable? table)
+  (if (not (hash-table? table))
+      (error:wrong-type-argument table 'hash-table-mutable?))
+  #t)
+
+(define (hash-table-count pred table)
+  (%hash-table-fold table
+                    (lambda (key value count)
+                      (if (pred key value) (+ count 1) count))
+                    0))
+
+; True when pred holds for every entry: the last pred value, or #t if empty.
+(define (hash-table-every pred table)
+  (let loop ((entries (hash-table->alist table)) (result #t))
+    (if (null? entries)
+        result
+        (let ((value (pred (caar entries) (cdar entries))))
+          (and value (loop (cdr entries) value))))))
+
+(define (hash-table-entries table)
+  (let ((entries (hash-table->alist table)))
+    (values (map car entries) (map cdr entries))))
+
+(define (hash-table-pop! table)
+  (let ((entries (hash-table->alist table)))
+    (if (null? entries)
+        (error:bad-range-argument table 'hash-table-pop!))
+    (hash-table-delete! table (caar entries))
+    (values (caar entries) (cdar entries))))
+
+(define (hash-table-map! proc table)
+  (hash-table-walk table
+                   (lambda (key value)
+                     (hash-table-set! table key (proc key value)))))
+
+; Vesper has no comparators, so the value comparison is an equality
+; procedure.
+(define (hash-table=? value=? table1 table2)
+  (if (not (procedure? value=?))
+      (error:wrong-type-argument value=? 'hash-table=?))
+  (and (= (hash-table-size table1) (hash-table-size table2))
+       (hash-table-every
+        (lambda (key value)
+          (and (hash-table-contains? table2 key)
+               (value=? value (%hash-table-ref-primitive table2 key))))
+        table1)
+       #t))
+
+; The set operations keep table1's value for a key in both tables.
+(define (hash-table-union! table1 table2)
+  (hash-table-walk table2
+                   (lambda (key value)
+                     (if (not (hash-table-contains? table1 key))
+                         (hash-table-set! table1 key value))))
+  table1)
+
+(define (hash-table-intersection! table1 table2)
+  (for-each (lambda (key)
+              (if (not (hash-table-contains? table2 key))
+                  (hash-table-delete! table1 key)))
+            (hash-table-keys table1))
+  table1)
+
+(define (hash-table-difference! table1 table2)
+  (for-each (lambda (key)
+              (if (hash-table-contains? table2 key)
+                  (hash-table-delete! table1 key)))
+            (hash-table-keys table1))
+  table1)
+
+(define (hash-table-xor! table1 table2)
+  (hash-table-walk table2
+                   (lambda (key value)
+                     (if (hash-table-contains? table1 key)
+                         (hash-table-delete! table1 key)
+                         (hash-table-set! table1 key value))))
+  table1)
+
+(define %hash-table-missing (list 'missing))
+
+(define (hash-table/lookup table key if-found if-not-found)
+  (let ((value (%hash-table-ref-primitive table key %hash-table-missing)))
+    (if (eq? value %hash-table-missing)
+        (if-not-found)
+        (if-found value))))
+
+; MIT's (hash-table/modify! table key default procedure): store and return
+; (procedure value), where value is default when key is absent.
+(define (hash-table/modify! table key default procedure)
+  (let ((value (procedure (%hash-table-ref-primitive table key default))))
+    (hash-table-set! table key value)
+    value))
 
 ;;; ============================================================================
 ;;; Vector and string library additions
@@ -8409,6 +8559,7 @@
       (let ((value (get-default)))
         (hash-table-set! table key value)
         value)))
+(define hash-table/intern! hash-table-intern!)
 (define (hash-table-prune! predicate table)
   (for-each (lambda (key)
               (if (predicate key (hash-table-ref table key))
@@ -8489,6 +8640,14 @@
                                            (symbol->string operand))
                             "")
                         ", is not in the correct range.")))
+
+(define (error:wrong-type-argument object operand)
+  (error (string-append "The object " (write-to-string object)
+                        (if (symbol? operand)
+                            (string-append ", passed as an argument to "
+                                           (symbol->string operand))
+                            "")
+                        ", is not the correct type.")))
 
 ; MIT fixnum, integer and flonum operator families, as aliases of the generic ones.
 (define fix:+ +)

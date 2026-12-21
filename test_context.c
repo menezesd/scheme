@@ -384,6 +384,35 @@ TEST(nonblocking_file_character_readiness_waits_for_utf8)
     PASS();
 }
 
+// A string-ci table hashes folded code points without allocating, keeps the
+// original key, and still finds it after a collection moves the key.
+TEST(string_ci_hash_table_folds_keys_across_gc)
+{
+    GC_GUARD;
+    unsigned table = 0, key = 0, probe = 0;
+    gc_protect(&table);
+    gc_protect(&key);
+    gc_protect(&probe);
+    table = apply_primitive_argv(PMAKESTRINGCIHASHTABLE, 0, NULL);
+    ASSERT(IS_HASHTABLE(table));
+    key = make_string_copy("Straße");
+    unsigned args[] = {table, key, MAKE_FIXNUM(7)};
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+    gc(0);
+    probe = make_string_copy("STRASSE");
+    args[0] = table;
+    args[1] = probe;
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(7));
+    probe = make_string_copy("strasse!");
+    args[0] = table;
+    args[1] = probe;
+    args[2] = MAKE_FIXNUM(0);
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 3, args), MAKE_FIXNUM(0));
+    args[0] = table;
+    unsigned keys = apply_primitive_argv(PHASHTABLEKEYS, 1, args);
+    ASSERT(IS_PAIR(keys) && car(keys) == key && cdr(keys) == 0);
+}
+
 TEST(equivalent_procedure_cells_work_as_hash_keys)
 {
     GC_GUARD;
@@ -420,7 +449,11 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
         args[0] = table;
         args[1] = second;
         ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, args), MAKE_FIXNUM(123));
-        ASSERT_EQ(apply_primitive_argv(PHASHTABLEDELETE, 2, args), store(1));
+        int64_t deleted;
+        ASSERT(exact_int64_value(apply_primitive_argv(PHASHTABLEDELETE, 2, args),
+                                 &deleted));
+        ASSERT_EQ(deleted, 1);
+        args[0] = table;
         unsigned size = apply_primitive_argv(PHASHTABLESIZE, 1, args);
         ASSERT(IS_NUM(size) && CELL_ID(size) == 0);
     }
@@ -8586,6 +8619,7 @@ int main(void)
     RUN_TEST(out_of_range_value_is_not_a_cell);
     RUN_TEST(equal_hash_table_handles_cyclic_numeric_payload);
     RUN_TEST(nonblocking_file_character_readiness_waits_for_utf8);
+    RUN_TEST(string_ci_hash_table_folds_keys_across_gc);
     RUN_TEST(equivalent_procedure_cells_work_as_hash_keys);
     RUN_TEST(string_slice_set_survives_an_exhausted_nursery);
     RUN_TEST(string_set_of_existing_scalar_keeps_buffers_registered);

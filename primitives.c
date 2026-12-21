@@ -2685,8 +2685,88 @@ static uint64_t hash_key_bounded(unsigned key, unsigned *remaining)
     }
 }
 
+// A string's case-folded code points, one at a time, for string-ci tables.
+// Folding incrementally instead of building a folded copy keeps lookups
+// allocation-free, so a lookup never triggers a collection (which could
+// rehash the very chain being searched).
+typedef struct {
+    const char *s;
+    size_t len;
+    size_t offset;
+    const uint32_t *pending;
+    size_t pending_len;
+    uint32_t single;
+} fold_cursor;
+
+static void fold_cursor_init(fold_cursor *c, unsigned string)
+{
+    const char *s = GET_STRING_PTR(string);
+    if (s && !string_cell_is_view(string) && !string_is_registered(s))
+        s = NULL;
+    c->s = s ? s : "";
+    c->len = strlen(c->s);
+    c->offset = 0;
+    c->pending = NULL;
+    c->pending_len = 0;
+    c->single = 0;
+}
+
+// The next folded code point, or -1 at the end of the string.
+static int64_t fold_cursor_next(fold_cursor *c)
+{
+    if (c->pending_len == 0) {
+        uint32_t codepoint;
+        if (c->offset >= c->len ||
+            !scheme_utf8_decode_next(c->s, c->len, &c->offset, &codepoint,
+                                     NULL))
+            return -1;
+        const uint32_t *mapping;
+        size_t length;
+        if (unicode_full_foldcase(codepoint, &mapping, &length) &&
+            length > 0) {
+            c->pending = mapping;
+            c->pending_len = length;
+        } else {
+            c->single = codepoint;
+            c->pending = &c->single;
+            c->pending_len = 1;
+        }
+    }
+    c->pending_len--;
+    return *c->pending++;
+}
+
+static uint64_t hash_string_ci(unsigned key)
+{
+    fold_cursor c;
+    fold_cursor_init(&c, key);
+    uint64_t h = PRIM_FNV_OFFSET_BASIS;
+    for (int64_t cp; (cp = fold_cursor_next(&c)) >= 0;) {
+        h ^= (uint64_t)cp;
+        h *= PRIM_FNV_PRIME;
+    }
+    return h;
+}
+
+static bool string_ci_equal(unsigned a, unsigned b)
+{
+    fold_cursor ca, cb;
+    fold_cursor_init(&ca, a);
+    fold_cursor_init(&cb, b);
+    for (;;) {
+        int64_t x = fold_cursor_next(&ca);
+        int64_t y = fold_cursor_next(&cb);
+        if (x != y)
+            return false;
+        if (x < 0)
+            return true;
+    }
+}
+
 static uint64_t hash_key_for_table(hash_table_data *ht, unsigned key)
 {
+    if (ht->equiv == HASH_STRING_CI && IS_STRING(key))
+        return hash_string_ci(key);
     if (ht->equiv == HASH_EQ)
         return eq_compares_payload(key)
                    ? scheme_hash(key)
@@ -2712,8 +2792,27 @@ static bool hash_key_equal(hash_table_data *ht, unsigned a, unsigned b)
             return deep_equal(a, b);
         return values_eq(a, b);
     case HASH_EQUAL:
+    case HASH_STRING:
+        return deep_equal(a, b);
+    case HASH_STRING_CI:
+        if (IS_STRING(a) && IS_STRING(b))
+            return string_ci_equal(a, b);
         return deep_equal(a, b);
     }
+    return false;
+}
+
+// String tables take only string keys, as in MIT, where hashing any other
+// key fails.
+static bool hash_table_key_ok(hash_table_data *ht, unsigned key,
+                              const char *name)
+{
+    if ((ht->equiv != HASH_STRING && ht->equiv != HASH_STRING_CI) ||
+        IS_STRING(key))
+        return true;
+    char message[256];
+    format_wrong_type_message(message, sizeof(message), key, 2, name);
+    show_error("%s", message);
     return false;
 }
 
@@ -2888,7 +2987,7 @@ static unsigned hash_table_ref_value(unsigned argc, unsigned *argv,
                                      const char *name)
 {
     hash_table_data *ht = require_hash_table(argv[0], name);
-    if (!ht)
+    if (!ht || !hash_table_key_ok(ht, argv[1], name))
         return TOK_ERROR;
     hash_entry **slot = hash_entry_slot(ht, argv[1]);
     if (*slot)
@@ -2903,7 +3002,7 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
                                      unsigned value, const char *name)
 {
     hash_table_data *ht = require_hash_table(table_arg, name);
-    if (!ht)
+    if (!ht || !hash_table_key_ok(ht, key, name))
         return TOK_ERROR;
     uint64_t hash = hash_key_for_table(ht, key);
     hash_entry **slot = hash_entry_slot_with_hash(ht, key, hash);
@@ -2934,28 +3033,57 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
     return 0;
 }
 
-static unsigned hash_table_delete_value(unsigned table_arg, unsigned key,
-                                        const char *name)
+// (hash-table-set! table key value ...) stores each pair in turn, as MIT 12
+// does.
+static unsigned hash_table_set_pairs(unsigned argc, unsigned *argv,
+                                     const char *name)
 {
-    hash_table_data *ht = require_hash_table(table_arg, name);
-    if (!ht)
+    if (argc % 2 == 0) {
+        // MIT reports the unpaired trailing key as a one-element list.
+        if (!require_hash_table(argv[0], name))
+            return TOK_ERROR;
+        unsigned rest = alloc_cons(argv[argc - 1], 0);
+        char message[256];
+        format_bad_range_message(message, sizeof(message), rest, 0, name);
+        show_error("%s", message);
         return TOK_ERROR;
-    hash_entry **slot = hash_entry_slot(ht, key);
-    if (*slot) {
-        hash_entry *entry = *slot;
-        *slot = entry->next;
-        free(entry);
-        ht->size--;
-        return store(1); // the number of entries deleted, as in MIT
+    }
+    for (unsigned i = 1; i < argc; i += 2) {
+        if (hash_table_set_value(argv[0], argv[i], argv[i + 1], name) ==
+            TOK_ERROR)
+            return TOK_ERROR;
     }
     return store(0);
+}
+
+// (hash-table-delete! table key ...) returns how many keys were present.
+static unsigned hash_table_delete_keys(unsigned argc, unsigned *argv,
+                                       const char *name)
+{
+    hash_table_data *ht = require_hash_table(argv[0], name);
+    if (!ht)
+        return TOK_ERROR;
+    unsigned deleted = 0;
+    for (unsigned i = 1; i < argc; i++) {
+        if (!hash_table_key_ok(ht, argv[i], name))
+            return TOK_ERROR;
+        hash_entry **slot = hash_entry_slot(ht, argv[i]);
+        if (*slot) {
+            hash_entry *entry = *slot;
+            *slot = entry->next;
+            free(entry);
+            ht->size--;
+            deleted++;
+        }
+    }
+    return store(deleted);
 }
 
 static unsigned hash_table_exists_value(unsigned table_arg, unsigned key,
                                         const char *name)
 {
     hash_table_data *ht = require_hash_table(table_arg, name);
-    if (!ht)
+    if (!ht || !hash_table_key_ok(ht, key, name))
         return TOK_ERROR;
     return scheme_bool(*hash_entry_slot(ht, key) != NULL);
 }
@@ -3029,11 +3157,18 @@ static unsigned hash_table_entries_list(unsigned table_arg, const char *name,
     return result;
 }
 
-static unsigned hash_table_copy_value(unsigned table_arg, const char *name)
+static unsigned hash_table_copy_value(unsigned argc, unsigned *argv,
+                                      const char *name)
 {
+    unsigned table_arg = argv[0];
     hash_table_data *source = require_hash_table(table_arg, name);
     if (!source)
         return TOK_ERROR;
+    // SRFI 125's optional mutable? flag. MIT 12 has no immutable tables.
+    if (argc == 2 && IS_FALSE(argv[1])) {
+        show_error("Immutable hash tables not supported.");
+        return TOK_ERROR;
+    }
     GC_GUARD;
     gc_protect(&table_arg);
     unsigned copy = allocate_hash_table(source->equiv,
@@ -3057,7 +3192,7 @@ static unsigned hash_table_hash_value(unsigned argc, unsigned *argv,
                                       const char *name)
 {
     hash_table_data *ht = require_hash_table(argv[0], name);
-    if (!ht)
+    if (!ht || !hash_table_key_ok(ht, argv[1], name))
         return TOK_ERROR;
     uint64_t bound = INT64_MAX;
     if (argc == 3) {
@@ -3363,16 +3498,20 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
     case PMAKEEQUALHASHTABLE:
         return make_hash_table_value(HASH_EQUAL, argc, argv,
                                      "make-equal-hash-table");
+    case PMAKESTRINGHASHTABLE:
+        return make_hash_table_value(HASH_STRING, argc, argv,
+                                     "make-string-hash-table");
+    case PMAKESTRINGCIHASHTABLE:
+        return make_hash_table_value(HASH_STRING_CI, argc, argv,
+                                     "make-string-ci-hash-table");
     case PHASHTABLEP:
         return scheme_bool(IS_HASHTABLE(argv[0]));
     case PHASHTABLEREF:
         return hash_table_ref_value(argc, argv, "hash-table-ref");
     case PHASHTABLESET:
-        return hash_table_set_value(argv[0], argv[1], argv[2],
-                                    "hash-table-set!");
+        return hash_table_set_pairs(argc, argv, "hash-table-set!");
     case PHASHTABLEDELETE:
-        return hash_table_delete_value(argv[0], argv[1],
-                                       "hash-table-delete!");
+        return hash_table_delete_keys(argc, argv, "hash-table-delete!");
     case PHASHTABLEEXISTS:
         return hash_table_exists_value(argv[0], argv[1],
                                        "hash-table-exists?");
@@ -3389,7 +3528,7 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
     case PHASHTABLEALIST:
         return hash_table_entries_list(argv[0], "hash-table->alist", 2);
     case PHASHTABLECOPY:
-        return hash_table_copy_value(argv[0], "hash-table-copy");
+        return hash_table_copy_value(argc, argv, "hash-table-copy");
     case PHASHTABLEEQUIV: {
         hash_table_data *ht =
             require_hash_table(argv[0], "hash-table-equivalence-function");
@@ -3402,6 +3541,10 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
             return mk_primop(PEQV);
         case HASH_EQUAL:
             return mk_primop(PEQUALP);
+        case HASH_STRING:
+            return mk_primop(PSTREQ);
+        case HASH_STRING_CI:
+            return mk_primop(PSTREQI);
         }
         show_error("hash-table-equivalence-function: invalid equivalence");
         return TOK_ERROR;
@@ -3799,6 +3942,8 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PMAKESTRONGEQVHASHTABLE:
     case PMAKEEQVHASHTABLE:
     case PMAKEEQUALHASHTABLE:
+    case PMAKESTRINGHASHTABLE:
+    case PMAKESTRINGCIHASHTABLE:
     case PHASHTABLEP:
     case PHASHTABLEREF:
     case PHASHTABLESET:

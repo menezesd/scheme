@@ -1454,7 +1454,8 @@ bool hash_table_data_well_formed(const hash_table_data *ht)
 {
     return hash_table_is_registered(ht) && ht->capacity > 0 && ht->buckets &&
            (ht->equiv == HASH_EQ || ht->equiv == HASH_EQV ||
-            ht->equiv == HASH_EQUAL) &&
+            ht->equiv == HASH_EQUAL || ht->equiv == HASH_STRING ||
+            ht->equiv == HASH_STRING_CI) &&
            ht->size <= ht->capacity;
 }
 
