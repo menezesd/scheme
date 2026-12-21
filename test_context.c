@@ -737,7 +737,7 @@ TEST(string_set_width_change_splices_and_keeps_cached_count)
     uint64_t epoch = string_buffer_epoch;
 
     unsigned args[] = {source, MAKE_FIXNUM(1), make_char(0x03BB)};
-    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), CELL_UNSPECIFIC);
     char *buffer = GET_STRING_PTR(source);
     ASSERT_STR_EQ(buffer, "aλcd");
     ASSERT(string_is_registered(buffer));
@@ -760,7 +760,7 @@ TEST(string_set_width_change_splices_and_keeps_cached_count)
     // Narrowing back keeps the count; offsets follow the new bytes.
     args[0] = source;
     args[2] = make_char('b');
-    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), CELL_UNSPECIFIC);
     buffer = GET_STRING_PTR(source);
     ASSERT_STR_EQ(buffer, "abcd");
     ASSERT(string_is_registered(buffer));
