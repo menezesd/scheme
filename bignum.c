@@ -29,7 +29,6 @@
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1664,30 +1663,12 @@ bool bn_add_ip_checked(bignum *a, const bignum *b)
     }
 }
 
-void bn_add_ip(bignum *a, const bignum *b)
-{
-    if (bn_add_ip_checked(a, b))
-        return;
-    fflush(stdout);
-    fprintf(stderr, "bignum: capacity allocation failed\n");
-    abort();
-}
-
 bool bn_sub_ip_checked(bignum *a, const bignum *b)
 {
     // a - b = a + (-b)
     bignum neg_b = *b;
     neg_b.sign = !b->sign;
     return bn_add_ip_checked(a, &neg_b);
-}
-
-void bn_sub_ip(bignum *a, const bignum *b)
-{
-    if (bn_sub_ip_checked(a, b))
-        return;
-    fflush(stdout);
-    fprintf(stderr, "bignum: capacity allocation failed\n");
-    abort();
 }
 
 // In-place multiplication by a single limb
@@ -1715,15 +1696,6 @@ bool bn_mul_limb_ip_checked(bignum *a, limb_t b)
         a->limbs[a->len++] = (limb_t)carry;
     }
     return true;
-}
-
-void bn_mul_limb_ip(bignum *a, limb_t b)
-{
-    if (bn_mul_limb_ip_checked(a, b))
-        return;
-    fflush(stdout);
-    fprintf(stderr, "bignum: capacity allocation failed\n");
-    abort();
 }
 
 // In-place add a single limb
@@ -1774,15 +1746,6 @@ bool bn_add_limb_ip_checked(bignum *a, limb_t b)
         a->limbs[a->len++] = (limb_t)carry;
     }
     return true;
-}
-
-void bn_add_limb_ip(bignum *a, limb_t b)
-{
-    if (bn_add_limb_ip_checked(a, b))
-        return;
-    fflush(stdout);
-    fprintf(stderr, "bignum: capacity allocation failed\n");
-    abort();
 }
 
 // In-place negate

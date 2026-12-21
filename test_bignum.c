@@ -454,7 +454,7 @@ TEST(bn_add_ip_simple)
 {
     bignum *a = bn_from_int(100);
     bignum *b = bn_from_int(200);
-    bn_add_ip(a, b);
+    ASSERT(bn_add_ip_checked(a, b));
 
     bignum *expected = bn_from_int(300);
     ASSERT_EQ(bn_cmp(a, expected), 0);
@@ -469,7 +469,7 @@ TEST(bn_add_ip_negative)
 {
     bignum *a = bn_from_int(100);
     bignum *b = bn_from_int(-150);
-    bn_add_ip(a, b);
+    ASSERT(bn_add_ip_checked(a, b));
 
     bignum *expected = bn_from_int(-50);
     ASSERT_EQ(bn_cmp(a, expected), 0);
@@ -484,7 +484,7 @@ TEST(bn_sub_ip_simple)
 {
     bignum *a = bn_from_int(300);
     bignum *b = bn_from_int(100);
-    bn_sub_ip(a, b);
+    ASSERT(bn_sub_ip_checked(a, b));
 
     bignum *expected = bn_from_int(200);
     ASSERT_EQ(bn_cmp(a, expected), 0);
@@ -498,7 +498,7 @@ TEST(bn_sub_ip_simple)
 TEST(bn_mul_limb_ip_test)
 {
     bignum *a = bn_from_int(12345);
-    bn_mul_limb_ip(a, 100);
+    ASSERT(bn_mul_limb_ip_checked(a, 100));
 
     bignum *expected = bn_from_int(1234500);
     ASSERT_EQ(bn_cmp(a, expected), 0);
@@ -511,7 +511,7 @@ TEST(bn_mul_limb_ip_test)
 TEST(bn_add_limb_ip_test)
 {
     bignum *a = bn_from_int(999);
-    bn_add_limb_ip(a, 1);
+    ASSERT(bn_add_limb_ip_checked(a, 1));
 
     bignum *expected = bn_from_int(1000);
     ASSERT_EQ(bn_cmp(a, expected), 0);
@@ -539,7 +539,7 @@ TEST(bn_add_ip_large)
     // Test with numbers that span multiple limbs
     bignum *a = bn_from_string("10000000000000000000", 10);
     bignum *b = bn_from_string("20000000000000000000", 10);
-    bn_add_ip(a, b);
+    ASSERT(bn_add_ip_checked(a, b));
 
     bignum *expected = bn_from_string("30000000000000000000", 10);
     ASSERT_EQ(bn_cmp(a, expected), 0);
