@@ -1696,6 +1696,25 @@ static unsigned hygiene_compare_cell(int64_t id, unsigned env)
     return toplevel_compare_cell(id, hygiene_binding_cell(id, env));
 }
 
+// MIT takes an identifier free in one top-level environment and bound at
+// top level in another as the same: a literal of a macro defined in
+// system-global-environment that nothing there binds (cut's <>,
+// define-library's export, or one of the user's) still matches after a
+// top-level user define of the name, as it did in the single global
+// environment. cell is what hygiene_compare_cell gave for id: the user
+// frame's own binding of a name the system level neither binds nor has as
+// a core keyword (toplevel_compare_cell leaves those alone, so that import
+// aliases of the name still compare equal to it). A local binding is never
+// one, so (let ((<> 1)) ...) still shadows the literal.
+static bool user_only_toplevel_cell(int64_t id, unsigned cell)
+{
+    unsigned user = ctx.user_environment;
+    unsigned sys = ctx.global_environment;
+    return cell && IS_PAIR(user) && IS_PAIR(sys) &&
+           env_find_binding_cell(id, user) == cell &&
+           !env_find_binding_cell(id, sys) && atom_core_form(id) == CF_NONE;
+}
+
 // Bound at all, for the use-site-only rename in apply_syntax, with the same
 // view of top-level placeholders as hygiene_binding_cell.
 static bool bound_for_hygiene(int64_t id, unsigned env)
@@ -1733,6 +1752,9 @@ bool macros_same_binding(int64_t id, unsigned env_a, unsigned env_b)
     unsigned cell_a = hygiene_compare_cell(id, env_a);
     unsigned cell_b = hygiene_compare_cell(id, env_b);
     if (cell_a == cell_b)
+        return true;
+    if ((!cell_a && user_only_toplevel_cell(id, cell_b)) ||
+        (!cell_b && user_only_toplevel_cell(id, cell_a)))
         return true;
     int core_a = hygiene_core_identity(id, cell_a);
     return core_a != CF_NONE && core_a == hygiene_core_identity(id, cell_b);
@@ -5165,6 +5187,10 @@ static bool same_identifier_binding(int64_t id_a, unsigned env_a,
     unsigned cell_b = hygiene_compare_cell(id_b, env_b);
     if (macros_same_bound_identifiers(id_a, env_a, id_b, env_b))
         return true;
+    if (!cell_a && user_only_toplevel_cell(id_b, cell_b))
+        return kw_canon(identifier_origin(id_a)) == kw_canon(id_b);
+    if (!cell_b && user_only_toplevel_cell(id_a, cell_a))
+        return kw_canon(identifier_origin(id_b)) == kw_canon(id_a);
     if (cell_a || cell_b)
         return cell_a == cell_b;
     return kw_canon(identifier_origin(id_a)) ==

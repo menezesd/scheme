@@ -65,6 +65,15 @@ unsigned make_binding_ref_cell(unsigned target_var, unsigned target_val_cell);
 // Find the value cell for a variable in an environment, or 0 if absent
 unsigned env_find_binding_cell(int64_t var, unsigned env);
 
+// alias_id is a macro's private name, about to be bound in the user frame,
+// for a free identifier of a macro defined in the user environment that
+// reaches its binding in the system frame. To the macro, as in MIT, the
+// identifier names the user environment's variable, not the stdlib's: when
+// a later top-level define gives the user frame a binding of that name, the
+// alias is moved to it (define_variable), as the single global cell of a
+// one-frame environment would have been updated in place.
+void env_note_user_toplevel_alias(int64_t alias_id);
+
 // Reject cyclic environment parent chains before traversing them.
 bool env_chain_acyclic(unsigned env);
 

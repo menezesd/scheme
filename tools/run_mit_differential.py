@@ -1664,6 +1664,36 @@ PROGRAMS = [
 (define-syntax pm-sc (sc-macro-transformer (lambda (f e) 'pm-g)))
 (%emit (lambda () (let ((pm-g 'local)) (list (pm-ref) (pm-sc)))))
 """,
+    # A user macro's free names are the user environment's variables: a
+    # stdlib binding they reach when the macro is defined gives way to a
+    # later top-level user define, while a use-site local still cannot
+    # capture them. A system macro's literal that nothing there binds still
+    # matches after the user defines it at top level, but not a local one.
+    """(define-syntax um-car (syntax-rules () ((_ x) (car x))))
+(define (um-use) (um-car '(1 2)))
+(%emit (lambda () (list (um-car '(1 2)) (um-use))))
+(define saved-car car)
+(define (car x) 'mine)
+(%emit (lambda () (list (um-car '(1 2)) (um-use) (let ((car cdr)) (um-car '(1 2))))))
+(set! car saved-car)
+(define-syntax um-add1 (syntax-rules () ((_ x) (+ x 1))))
+(define (+ a b) (- a b))
+(%emit (lambda () (um-add1 5)))
+(define-syntax um-keep (syntax-rules () ((_ s p) (filter s p))))
+(define (filter seq pred) (cond ((null? seq) '()) ((pred (car seq)) (cons (car seq) (filter (cdr seq) pred))) (else (filter (cdr seq) pred))))
+(%emit (lambda () (um-keep '(1 2 3 4) even?)))
+(define-syntax um-check (syntax-rules () ((_ e) (if e 'ok (error "check failed")))))
+(define (error . args) 'user-error)
+(%emit (lambda () (um-check #f)))
+(define (um-inner) (define-syntax m (syntax-rules () ((_ x) (cddr x)))) (m '(1 2 3)))
+(%emit (lambda () (um-inner)))
+(define (cddr x) 'my-cddr)
+(%emit (lambda () (um-inner)))
+(eval '(define-syntax um-sysm (syntax-rules (um-lit) ((_ um-lit) 'matched) ((_ x) 'nope))) system-global-environment)
+(%emit (lambda () (eval '(um-sysm um-lit) user-initial-environment)))
+(define um-lit 1)
+(%emit (lambda () (list (eval '(um-sysm um-lit) user-initial-environment) (eval '(let ((um-lit 2)) (um-sysm um-lit)) user-initial-environment))))
+""",
 ]
 
 

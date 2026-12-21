@@ -356,7 +356,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PNULLENV] = PRIM("null-environment", 1, 1, 0),
     [PR7RSENV] = PRIM("%r7rs-environment", 0, 1, 0),
     [PR7RSEXPORTS] = PRIM("%r7rs-library-binding-names", 1, 1, 0),
-    [PIMPORTBINDINGREF] = PRIM("%import-binding-reference", 1, 1, 0),
+    [PIMPORTBINDINGREF] = PRIM("%import-binding-reference", 1, 2, 0),
     [PINTERACTIONENV] = PRIM("interaction-environment", 0, 0, SPECIAL),
 
     // String ports

@@ -1511,6 +1511,23 @@
          (list (any 1) (lset-union eq? '(a) '(b)) gs-counter gs-sys-only)))
 (set! any gs-saved-any)
 
+;; A user macro's alias of a stdlib name is moved, in place, onto the binding
+;; a later top-level define gives the user frame. The alias is old by then
+;; and the new binding young, so the move has to reach the collector's
+;; remembered set, or the next minor collection loses the binding.
+(define-syntax gs-xc (syntax-rules () ((_ a) (xcons a 'tail))))
+(define (gs-use-xc) (gs-xc 1))
+(define gs-xc-before (gs-use-xc))
+(do ((i 0 (+ i 1))) ((= i 200)) (list-copy '(1 2 3 4 5 6 7 8)))
+(define gs-saved-xcons xcons)
+(define (xcons a b) (list 'user-xcons a b))
+(check "a user macro's alias follows a shadowing define under collection"
+       '((tail . 1) (user-xcons 1 tail) (user-xcons 2 tail))
+       (begin
+         (do ((i 0 (+ i 1))) ((= i 200)) (list-copy '(1 2 3 4 5 6 7 8)))
+         (list gs-xc-before (gs-use-xc) (gs-xc 2))))
+(set! xcons gs-saved-xcons)
+
 (newline)
 (display "GC stress tests: ")
 (display (if (= failures 0) "all passed" "FAILURES"))

@@ -11046,6 +11046,70 @@
                                  (eval '(envsep-probe) envsep-r7rs)))
                           acc)))))
 
+;; A user macro's free names are the user environment's variables. One that
+;; reaches a stdlib binding when the macro is defined follows a later
+;; top-level user define of the name - in expansions written before it too -
+;; as in MIT, while a local at the use site still cannot capture it.
+(define-syntax envsep-xc (syntax-rules () ((_ x) (xcons x 'tail))))
+(define (envsep-use-xc) (envsep-xc 1))
+(define envsep-xc-before
+  (list (envsep-xc 1) (envsep-use-xc) (let ((xcons list)) (envsep-xc 1))))
+(define envsep-saved-xcons xcons)
+(define (xcons a b) 'user-xcons)
+(test "a user macro's free name follows a later top-level user define"
+      '((tail . 1) (tail . 1) (tail . 1) user-xcons user-xcons user-xcons)
+      (append envsep-xc-before
+              (list (envsep-xc 1) (envsep-use-xc)
+                    (let ((xcons list)) (envsep-xc 1)))))
+(set! xcons envsep-saved-xcons)
+
+(define (envsep-inner-macro)
+  (define-syntax m (syntax-rules () ((_ x) (fifth x))))
+  (m '(1 2 3 4 5)))
+(define envsep-inner-before (envsep-inner-macro))
+(define envsep-saved-fifth fifth)
+(define (fifth x) 'user-fifth)
+(test "an internal macro's free name follows a later top-level user define"
+      '(5 user-fifth) (list envsep-inner-before (envsep-inner-macro)))
+(set! fifth envsep-saved-fifth)
+
+(eval '(define-syntax envsep-sysm
+         (syntax-rules (envsep-lit) ((_ envsep-lit) 'matched) ((_ x) 'nope)))
+      system-global-environment)
+(define envsep-lit 1)
+(test "a system macro's unbound literal matches a top-level user binding of it"
+      '(matched nope)
+      (list (eval '(envsep-sysm envsep-lit) user-initial-environment)
+            (eval '(let ((envsep-lit 2)) (envsep-sysm envsep-lit))
+                  user-initial-environment)))
+
+(define (<> . x) 'diamond)
+(define (<...> . x) 'dots)
+(test "cut and cute keep their slots after a top-level define of <> and <...>"
+      '((1 . 2) (1 . 2) (1 2 3))
+      (guard (e (#t 'error))
+        (list ((cut cons <> 2) 1) ((cute cons 1 <>) 2)
+              ((cut list 1 <...>) 2 3))))
+
+(define export 5)
+(test "define-library still parses after a top-level define of export"
+      'h-ok
+      (guard (e (#t 'error))
+        (eval '(define-library (envsep lib)
+                 (export envsep-lib-h)
+                 (import (scheme base))
+                 (begin (define (envsep-lib-h) 'h-ok)))
+              (interaction-environment))
+        (eval '(import (envsep lib)) (interaction-environment))
+        (eval '(envsep-lib-h) (interaction-environment))))
+
+(define envsep-saved-cu char-upcase)
+(define (char-upcase c) 'mine)
+(import (rename (scheme char) (char-upcase envsep-cu)))
+(test "a renamed import from a built-in library is the library's binding"
+      '(#\A mine) (list (envsep-cu #\a) (char-upcase #\a)))
+(set! char-upcase envsep-saved-cu)
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

@@ -407,9 +407,15 @@ user has not defined assigns the library's binding, and so changes what
 library procedures that call it do (MIT's compiled runtime integrates many
 such calls and would not notice). After a top-level `define` of `else` or
 `=>`, `cond`, `case` and `guard` still take them as keywords, as in MIT,
-while a local binding still shadows them. One deliberate difference: the expansion of a library
-macro such as `delay` or `parameterize` refers to the library's bindings,
-where MIT's would use a user redefinition of the names it expands into.
+while a local binding still shadows them; likewise a library macro's literal
+that the library does not bind, such as `cut`'s `<>` or `define-library`'s
+`export`. A macro the user defines refers to the user environment's
+variables: one that expands into `filter` follows a later user definition of
+`filter`, as in MIT. A renamed or prefixed import from a built-in library
+names the library's binding, whatever the user has defined under that name.
+One deliberate difference: the expansion of a library macro such as `delay`
+or `parameterize` refers to the library's bindings, where MIT's would use a
+user redefinition of the names it expands into.
 `scheme-report-environment`, `null-environment` and `environment` start from
 a copy of the library environment made before any user code ran.
 

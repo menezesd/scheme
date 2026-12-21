@@ -7359,14 +7359,25 @@
                                               (,(rename 'syntax-rules) ()
                                                 ((_ . ,rest) (,(rename (cdr b)) . ,rest)))))
                                          defs)))
-                       (let ((value (eval (cdr b) (interaction-environment))))
+                       ;; A built-in library's binding is the stdlib's, in
+                       ;; system-global-environment, however the user has
+                       ;; shadowed its name; a define-library's lives in the
+                       ;; user environment.
+                       (let* ((builtin (%builtin-import-set? spec))
+                              (value (eval (cdr b)
+                                           (if builtin
+                                               system-global-environment
+                                               (interaction-environment)))))
                          (set! defs
                                (cons (if (%syntax-transformer? value)
                                          `(,(rename 'define-syntax) ,(car b)
                                             (%import-syntax ,(cdr b)))
-                                         (list (rename 'define) (car b)
-                                               (list (rename '%import-binding-reference)
-                                                     (list (rename 'quote) (cdr b)))))
+                                         `(,(rename 'define) ,(car b)
+                                           (,(rename '%import-binding-reference)
+                                            (,(rename 'quote) ,(cdr b))
+                                            ,@(if builtin
+                                                  (list (rename 'system-global-environment))
+                                                  '()))))
                                      defs))))))
                  bindings))))
         (cdr form))

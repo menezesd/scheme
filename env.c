@@ -185,6 +185,60 @@ static inline void note_primitive_rebinding(int64_t var)
         env_prim_guard_state[var] = PRIM_GUARD_REBOUND;
 }
 
+// Which atom ids env_note_user_toplevel_alias has marked, one byte each,
+// the table allocated on first use like the primitive guards'.
+static unsigned char *user_alias_marks;
+static size_t user_alias_cap;
+
+void env_note_user_toplevel_alias(int64_t alias_id)
+{
+    if (alias_id < 0 || (uint64_t)alias_id >= ctx.atom_table_cap)
+        return;
+    if (!user_alias_marks) {
+        user_alias_marks = calloc(ctx.atom_table_cap, 1);
+        if (!user_alias_marks)
+            return;
+        user_alias_cap = ctx.atom_table_cap;
+    }
+    if ((uint64_t)alias_id < user_alias_cap)
+        user_alias_marks[alias_id] = 1;
+}
+
+static bool is_user_toplevel_alias(unsigned var)
+{
+    return IS_ATOM(var) && CELL_ID(var) >= 0 &&
+           (uint64_t)CELL_ID(var) < user_alias_cap &&
+           user_alias_marks[CELL_ID(var)];
+}
+
+// The user frame has just gained a binding of vid, whose value cell is
+// new_cell. Move the marked aliases of the binding it now shadows onto it
+// (env_note_user_toplevel_alias). Only a shadowing define of a name some
+// user macro refers to finds any; the walk of the frame is paid only once
+// such a macro exists and the name is bound further out. The reference is
+// changed in place: no allocation, and every reader derefs it afresh (the
+// VM's inline cache holds the alias's own cell, not the target).
+static void retarget_user_toplevel_aliases(unsigned frame, int64_t vid,
+                                           unsigned new_cell)
+{
+    if (!user_alias_marks || !IS_PAIR(ctx.user_environment))
+        return;
+    unsigned shadowed = env_find_binding_cell(vid, cdr(ctx.user_environment));
+    if (!shadowed)
+        return;
+    unsigned vars = car(frame);
+    unsigned vals = cdr(frame);
+    for (; IS_PAIR(vars) && IS_PAIR(vals); vars = cdr(vars), vals = cdr(vals)) {
+        unsigned ref = car(vals);
+        if (!is_user_toplevel_alias(car(vars)) || !IS_BINDING_REF(ref) ||
+            CELL_CAR(ref) != shadowed || !IS_ATOM(CELL_CDR(ref)) ||
+            CELL_ID(CELL_CDR(ref)) != vid)
+            continue;
+        CELL_CAR(ref) = new_cell;
+        write_barrier(ref, new_cell);
+    }
+}
+
 // A cell holding a primitive is being assigned through an alias. Which name
 // owns the cell is not known here, and an alias's target name need not be
 // it (imports flatten chains of references), so demote every name. Rare:
@@ -850,6 +904,8 @@ static unsigned define_variable(unsigned var, unsigned aval, unsigned env,
     // the frame it describes.
     env_index_note_define(frame, vid, new_vals);
     note_binding_added(vid, nested, frame);
+    if (user_alias_marks && env_frame_is_user(frame))
+        retarget_user_toplevel_aliases(frame, vid, new_vals);
     return var;
 }
 

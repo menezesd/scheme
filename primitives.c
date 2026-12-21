@@ -3443,8 +3443,17 @@ static unsigned apply_environment_primitive(unsigned prim_id, unsigned argc,
         }
         // import's expansion names user define-library bindings, which
         // live in the user environment, as well as stdlib ones beneath it.
-        unsigned target = env_find_binding_cell(
-            CELL_ID(argv[0]), interaction_environment(ctx.global_environment));
+        // A built-in library's binding is looked up where the stdlib lives,
+        // passed as the optional environment, past any user shadow of it.
+        unsigned from = interaction_environment(ctx.global_environment);
+        if (argc > 1) {
+            if (!IS_PAIR(argv[1])) {
+                show_error("import: invalid environment");
+                return TOK_ERROR;
+            }
+            from = argv[1];
+        }
+        unsigned target = env_find_binding_cell(CELL_ID(argv[0]), from);
         if (!target) {
             show_error("import: unbound source binding");
             return TOK_ERROR;

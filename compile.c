@@ -242,6 +242,19 @@ static bool binding_cell_is_stable_global(compile_ctx *cctx, int64_t var_id,
                                         target_cell);
 }
 
+// A definition in the user environment (or nested in it) that reaches
+// target_cell in the system frame refers to the user environment's
+// variable, which a later top-level define can create in front of the
+// stdlib's (env.h). Such a cell is not the binding for good, however long
+// it lives, so it is neither embedded nor treated as stable.
+static bool binding_cell_shadowable_by_user(unsigned env, int64_t var_id,
+                                            unsigned target_cell)
+{
+    unsigned user = ctx.user_environment;
+    return target_cell && IS_PAIR(user) && env_toplevel(env) == user &&
+           env_find_binding_cell(var_id, cdr(user)) == target_cell;
+}
+
 // ============================================================================
 // Compile Result - tracks constant propagation
 // ============================================================================
@@ -2440,11 +2453,22 @@ static void collect_syntax_free_vars(compile_ctx *cctx, unsigned rules,
                     // (which would find whatever shadows it at the use site).
                     // Only safe when the binding lives in the persistent
                     // global frame - see binding_cell_is_stable_global.
+                    // A stdlib binding seen from the user environment is
+                    // the user's variable until the user defines it: alias
+                    // it by name, where the macro is defined, and have a
+                    // later top-level define move the alias
+                    // (env_note_user_toplevel_alias). The interpreter, which
+                    // aliases at each expansion, needs neither.
                     unsigned target_cell =
                         env_find_binding_cell(var_id, cctx->env);
+                    bool user_shadowable = binding_cell_shadowable_by_user(
+                        cctx->env, var_id, target_cell);
+                    if (user_shadowable)
+                        env_note_user_toplevel_alias(CELL_ID(gensym_atom));
                     unsigned binding_ref =
-                        (target_cell && binding_cell_is_stable_global(
-                                            cctx, var_id, target_cell))
+                        (target_cell && !user_shadowable &&
+                         binding_cell_is_stable_global(cctx, var_id,
+                                                       target_cell))
                             ? make_binding_ref_cell(var_atom, target_cell)
                             : 0;
                     gc_protect(&binding_ref);
