@@ -1066,6 +1066,20 @@ PROBES.extend([
     f"(let ((mk (lambda () (alist->hash-table '((1 . a) (2 . b))))) (other (alist->hash-table '((2 . x) (3 . y))))) (map {HT_SORTED} (list (hash-table-union! (mk) other) (hash-table-intersection! (mk) other) (hash-table-difference! (mk) other) (hash-table-xor! (mk) other))))",
     f"(let ((m (alist->hash-table '((1 . 10) (2 . 20))))) (hash-table-map! (lambda (k v) (+ k v)) m) ({HT_SORTED} m))",
     f"(let* ((t (make-equal-hash-table)) (a (hash-table/intern! t 1 (lambda () 'a))) (b (hash-table/intern! t 1 (lambda () 'b))) (found (hash-table/lookup t 1 list (lambda () 'missing))) (missing (hash-table/lookup t 9 list (lambda () 'missing))) (m1 (hash-table/modify! t 1 0 list)) (m2 (hash-table/modify! t 5 0 list))) (list a b found missing m1 m2 ({HT_SORTED} t)))",
+    f"(let* ((t (make-equal-hash-table)) (r (%probe (lambda () (hash-table-set! t 1 2 3 4 5))))) (list r ({HT_SORTED} t)))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (hash-table-set! (make-equal-hash-table) 1 2 3)))))",
+    "(make-hash-table =)",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (hash-table-delete! (make-string-hash-table) \"a\" \"b\" 'x)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (hash-table-ref/default (make-string-hash-table) 'x 1)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (hash-table-contains? (make-string-ci-hash-table) 'x)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (hash-table-update!/default (make-string-ci-hash-table) 'x (lambda (v) v) 1)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:wrong-type-argument 5 'integer 'foo)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:wrong-type-argument 5 \"exact integer\" 'foo)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:wrong-type-argument 5 \"list\" #f)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:wrong-type-argument 5 #f \"foo\")))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:bad-range-argument 5 #f)))))",
+    "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:bad-range-argument 5 'foo)))))",
+    "(error:wrong-type-argument 5 'foo)",
 ])
 
 PROBES.extend(mit_library_probes())

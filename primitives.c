@@ -2803,15 +2803,19 @@ static bool hash_key_equal(hash_table_data *ht, unsigned a, unsigned b)
 }
 
 // String tables take only string keys, as in MIT, where hashing any other
-// key fails.
-static bool hash_table_key_ok(hash_table_data *ht, unsigned key,
-                              const char *name)
+// key fails. MIT reports the failure from the hash function it calls
+// internally (string->nfc for string=? tables, string-length for
+// string-ci=? ones), whichever table operation was used, so vesper names
+// the same procedure.
+static bool hash_table_key_ok(hash_table_data *ht, unsigned key)
 {
     if ((ht->equiv != HASH_STRING && ht->equiv != HASH_STRING_CI) ||
         IS_STRING(key))
         return true;
     char message[256];
-    format_wrong_type_message(message, sizeof(message), key, 2, name);
+    format_wrong_type_message(
+        message, sizeof(message), key, 0,
+        ht->equiv == HASH_STRING ? "string->nfc" : "string-length");
     show_error("%s", message);
     return false;
 }
@@ -2987,7 +2991,7 @@ static unsigned hash_table_ref_value(unsigned argc, unsigned *argv,
                                      const char *name)
 {
     hash_table_data *ht = require_hash_table(argv[0], name);
-    if (!ht || !hash_table_key_ok(ht, argv[1], name))
+    if (!ht || !hash_table_key_ok(ht, argv[1]))
         return TOK_ERROR;
     hash_entry **slot = hash_entry_slot(ht, argv[1]);
     if (*slot)
@@ -3002,7 +3006,7 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
                                      unsigned value, const char *name)
 {
     hash_table_data *ht = require_hash_table(table_arg, name);
-    if (!ht || !hash_table_key_ok(ht, key, name))
+    if (!ht || !hash_table_key_ok(ht, key))
         return TOK_ERROR;
     uint64_t hash = hash_key_for_table(ht, key);
     hash_entry **slot = hash_entry_slot_with_hash(ht, key, hash);
@@ -3038,22 +3042,24 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
 static unsigned hash_table_set_pairs(unsigned argc, unsigned *argv,
                                      const char *name)
 {
-    if (argc % 2 == 0) {
-        // MIT reports the unpaired trailing key as a one-element list.
+    unsigned i = 1;
+    for (; i + 1 < argc; i += 2) {
+        if (hash_table_set_value(argv[0], argv[i], argv[i + 1], name) ==
+            TOK_ERROR)
+            return TOK_ERROR;
+    }
+    if (i < argc) {
+        // MIT stores the complete pairs before it reaches an unpaired
+        // trailing key, which it reports as a one-element list.
         if (!require_hash_table(argv[0], name))
             return TOK_ERROR;
-        unsigned rest = alloc_cons(argv[argc - 1], 0);
+        unsigned rest = alloc_cons(argv[i], 0);
         char message[256];
         format_bad_range_message(message, sizeof(message), rest, 0, name);
         show_error("%s", message);
         return TOK_ERROR;
     }
-    for (unsigned i = 1; i < argc; i += 2) {
-        if (hash_table_set_value(argv[0], argv[i], argv[i + 1], name) ==
-            TOK_ERROR)
-            return TOK_ERROR;
-    }
-    return store(0);
+    return 0;
 }
 
 // (hash-table-delete! table key ...) returns how many keys were present.
@@ -3065,7 +3071,7 @@ static unsigned hash_table_delete_keys(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     unsigned deleted = 0;
     for (unsigned i = 1; i < argc; i++) {
-        if (!hash_table_key_ok(ht, argv[i], name))
+        if (!hash_table_key_ok(ht, argv[i]))
             return TOK_ERROR;
         hash_entry **slot = hash_entry_slot(ht, argv[i]);
         if (*slot) {
@@ -3083,7 +3089,7 @@ static unsigned hash_table_exists_value(unsigned table_arg, unsigned key,
                                         const char *name)
 {
     hash_table_data *ht = require_hash_table(table_arg, name);
-    if (!ht || !hash_table_key_ok(ht, key, name))
+    if (!ht || !hash_table_key_ok(ht, key))
         return TOK_ERROR;
     return scheme_bool(*hash_entry_slot(ht, key) != NULL);
 }
@@ -3192,7 +3198,7 @@ static unsigned hash_table_hash_value(unsigned argc, unsigned *argv,
                                       const char *name)
 {
     hash_table_data *ht = require_hash_table(argv[0], name);
-    if (!ht || !hash_table_key_ok(ht, argv[1], name))
+    if (!ht || !hash_table_key_ok(ht, argv[1]))
         return TOK_ERROR;
     uint64_t bound = INT64_MAX;
     if (argc == 3) {

@@ -10213,10 +10213,19 @@
               (hash-table-delete! t "ab") (hash-table-size t)
               (= ((hash-table-hash-function t) "Ab") ((hash-table-hash-function t) "aB")))))
 (test "string tables reject non-string keys"
-      '("The object a, passed as the second argument to hash-table-set!, is not the correct type."
-        "The object 1, passed as the second argument to hash-table-ref, is not the correct type.")
-      (list (ht-report (lambda () (hash-table-set! (make-string-hash-table) 'a 1)))
-            (ht-report (lambda () (hash-table-ref/default (make-string-ci-hash-table) 1 #f)))))
+      '("The object a, passed as an argument to string->nfc, is not the correct type."
+        "The object 1, passed as an argument to string-length, is not the correct type."
+        "The object x, passed as an argument to string->nfc, is not the correct type."
+        "The object x, passed as an argument to string-length, is not the correct type."
+        0)
+      (let ((t (make-string-hash-table)))
+        (hash-table-set! t "a" 1 "b" 2)
+        (list (ht-report (lambda () (hash-table-set! (make-string-hash-table) 'a 1)))
+              (ht-report (lambda () (hash-table-ref/default (make-string-ci-hash-table) 1 #f)))
+              ;; MIT removes the keys before the bad one, then fails.
+              (ht-report (lambda () (hash-table-delete! t "a" "b" 'x)))
+              (ht-report (lambda () (hash-table-contains? (make-string-ci-hash-table) 'x)))
+              (hash-table-size t))))
 (test "alist->hash-table takes string=? and string-ci=? with a hash"
       '(1 2)
       (list (hash-table-ref/default (alist->hash-table '(("a" . 1)) string=? string-hash) "a" #f)
@@ -10290,6 +10299,35 @@
                (m1 (hash-table/modify! u 1 0 (lambda (v) (+ v 100))))
                (m2 (hash-table/modify! u 5 0 (lambda (v) (+ v 100)))))
           (list first second found missing m1 m2 (ht-sorted u)))))
+(test "odd hash-table-set! stores the complete pairs first"
+      '("The object (5), passed as an argument to hash-table-set!, is not in the correct range."
+        ((1 . 2) (3 . 4)))
+      (let ((t (make-equal-hash-table)))
+        (list (ht-report (lambda () (hash-table-set! t 1 2 3 4 5)))
+              (ht-sorted t))))
+(test "make-hash-table takes int:= but not ="
+      '(#t #t "bad-range")
+      (list (hash-table? (make-hash-table int:=))
+            (eq? (hash-table-equivalence-function (make-hash-table int:=)) eqv?)
+            (let ((r (ht-report (lambda () (make-hash-table =)))))
+              (if (string-search-forward "is not in the correct range" r 0)
+                  "bad-range"
+                  r))))
+(test "error:wrong-type-argument takes object, expected and caller"
+      '("The object 5, passed as an argument to foo, is not the correct type."
+        "The object 5, passed as an argument to foo, is not a list."
+        "The object 5, passed as an argument to foo, is not an exact integer."
+        "The object 5 is not the correct type."
+        "The object 5 is not an integer."
+        "The object 5 is not in the correct range."
+        "The object 5 is not in the correct range.")
+      (list (ht-report (lambda () (error:wrong-type-argument 5 'integer 'foo)))
+            (ht-report (lambda () (error:wrong-type-argument 5 "list" 'foo)))
+            (ht-report (lambda () (error:wrong-type-argument 5 "exact integer" 'foo)))
+            (ht-report (lambda () (error:wrong-type-argument 5 'integer #f)))
+            (ht-report (lambda () (error:wrong-type-argument 5 "integer" "foo")))
+            (ht-report (lambda () (error:bad-range-argument 5 #f)))
+            (ht-report (lambda () (error:bad-range-argument 5 "foo")))))
 
 ;;; ============================================================================
 ;;; Summary

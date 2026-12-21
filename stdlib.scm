@@ -5510,19 +5510,19 @@
 (define %make-hash-table-primitive make-hash-table)
 
 ; The constructor for a table keyed by the equivalence procedure equiv, which
-; MIT 12 accepts in make-hash-table and the SRFI 69/125 constructors. MIT's
-; int:= is = here. rest holds the optional hash function: it must be a
-; procedure, but each equivalence brings its own hash, so it is not used.
+; MIT 12 accepts in make-hash-table and the SRFI 69/125 constructors. rest
+; holds the optional hash function: it must be a procedure, but each
+; equivalence brings its own hash, so it is not used.
 (define (%hash-table-maker who equiv rest)
   (if (pair? rest)
       (if (or (pair? (cdr rest)) (not (procedure? (car rest))))
-          (error:wrong-type-argument rest who)))
+          (error:wrong-type-argument rest #f who)))
   (cond ((eq? equiv equal?) make-equal-hash-table)
         ((eq? equiv eqv?) make-strong-eqv-hash-table)
         ((eq? equiv eq?) make-strong-eq-hash-table)
         ((eq? equiv string=?) make-string-hash-table)
         ((eq? equiv string-ci=?) make-string-ci-hash-table)
-        ((eq? equiv =) make-strong-eqv-hash-table)
+        ((eq? equiv int:=) make-strong-eqv-hash-table)
         (else (error:bad-range-argument equiv who))))
 
 ; (make-hash-table [key=? [hash-function]]), as in MIT 12. An initial size
@@ -5645,7 +5645,7 @@
 
 (define (hash-table-mutable? table)
   (if (not (hash-table? table))
-      (error:wrong-type-argument table 'hash-table-mutable?))
+      (error:wrong-type-argument table #f 'hash-table-mutable?))
   #t)
 
 (define (hash-table-count pred table)
@@ -5682,7 +5682,7 @@
 ; procedure.
 (define (hash-table=? value=? table1 table2)
   (if (not (procedure? value=?))
-      (error:wrong-type-argument value=? 'hash-table=?))
+      (error:wrong-type-argument value=? #f 'hash-table=?))
   (and (= (hash-table-size table1) (hash-table-size table2))
        (hash-table-every
         (lambda (key value)
@@ -8633,21 +8633,35 @@
     ((irritants) (error-object-irritants condition))
     (else (error "access-condition: no such field:" field))))
 
-(define (error:bad-range-argument object operand)
-  (error (string-append "The object " (write-to-string object)
-                        (if (symbol? operand)
-                            (string-append ", passed as an argument to "
-                                           (symbol->string operand))
-                            "")
-                        ", is not in the correct range.")))
+;; MIT names the caller only when it is a symbol or a procedure.
+(define (%argument-error-caller caller)
+  (if (or (symbol? caller) (procedure? caller))
+      (string-append ", passed as an argument to " (write-to-string caller)
+                     ",")
+      ""))
 
-(define (error:wrong-type-argument object operand)
+(define (error:bad-range-argument object caller)
   (error (string-append "The object " (write-to-string object)
-                        (if (symbol? operand)
-                            (string-append ", passed as an argument to "
-                                           (symbol->string operand))
-                            "")
-                        ", is not the correct type.")))
+                        (%argument-error-caller caller)
+                        " is not in the correct range.")))
+
+;; (error:wrong-type-argument object expected caller), as in MIT 12. A string
+;; expected names the type the object should have had.
+(define (error:wrong-type-argument object expected caller)
+  (error (string-append "The object " (write-to-string object)
+                        (%argument-error-caller caller)
+                        " is not "
+                        (if (string? expected)
+                            (string-append
+                             (if (and (> (string-length expected) 0)
+                                      (memv (char-downcase
+                                             (string-ref expected 0))
+                                            '(#\a #\e #\i #\o #\u)))
+                                 "an "
+                                 "a ")
+                             expected)
+                            "the correct type")
+                        ".")))
 
 ; MIT fixnum, integer and flonum operator families, as aliases of the generic ones.
 (define fix:+ +)
@@ -8675,7 +8689,9 @@
 (define int:+ +)
 (define int:- -)
 (define int:* *)
-(define int:= =)
+; MIT's int:= is a separate two-argument procedure, so make-hash-table can
+; accept it without accepting =.
+(define (int:= x y) (= x y))
 (define int:< <)
 (define int:> >)
 (define int:<= <=)
