@@ -1178,6 +1178,11 @@ static unsigned string_set_value(unsigned str, unsigned index,
     // sets does not rescan the whole string each time.
     size_t end_byte = start_byte + removed;
     size_t old_byte_len = end_byte + strlen(s + end_byte);
+    if (encoded_len > SIZE_MAX - (old_byte_len - removed) - 1) {
+        show_error("%s: result too large", name);
+        return TOK_ERROR;
+    }
+    size_t new_byte_len = old_byte_len - removed + encoded_len;
     char *result = string_buffer_splice(s, old_byte_len, start_byte, removed,
                                         encoded, encoded_len);
     if (!result) {
@@ -1186,7 +1191,7 @@ static unsigned string_set_value(unsigned str, unsigned index,
     }
     CELL_PTR(str) = result;
     scheme_utf8_note_char_replaced(result, (size_t)idx, start_byte,
-                                   encoded_len == 1);
+                                   encoded_len == 1, new_byte_len);
     string_views_refresh(str, (size_t)idx, (size_t)idx + 1);
     return 0;
 }

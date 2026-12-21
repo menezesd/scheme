@@ -764,6 +764,9 @@ TEST(string_set_width_change_splices_and_keeps_cached_count)
     buffer = GET_STRING_PTR(source);
     ASSERT_STR_EQ(buffer, "abcd");
     ASSERT(string_is_registered(buffer));
+    // With its last non-ASCII character gone the buffer is known ASCII
+    // again, so indexing and case mapping keep their O(1) fast paths.
+    ASSERT(scheme_utf8_is_ascii(buffer));
     ASSERT_EQ(scheme_utf8_byte_length(buffer), 4);
     ASSERT(scheme_utf8_count_chars(buffer, &chars, &error));
     ASSERT_EQ(chars, 4);

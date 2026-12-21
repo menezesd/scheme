@@ -118,9 +118,8 @@ bool scheme_utf8_count_range(const char *s, size_t byte_len, size_t *chars,
 // registered string buffers the result of the first count is cached in the
 // buffer's registry slot: the character count plus one, with the high bit set
 // when every character is ASCII (character and byte offsets then coincide).
-// A clear bit only means the buffer is not known to be ASCII: replacing a
-// string's one non-ASCII character with an ASCII one leaves it clear rather
-// than rescanning. Counts that do not fit the slot are simply not cached.
+// In-place edits keep the bit exact (see scheme_utf8_note_char_replaced).
+// Counts that do not fit the slot are simply not cached.
 #define STRING_INFO_ASCII 0x80000000u
 #define STRING_INFO_COUNT_MASK 0x7FFFFFFFu
 
@@ -288,14 +287,21 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
 }
 
 void scheme_utf8_note_char_replaced(const char *s, size_t char_index,
-                                    size_t byte_offset, bool ascii_char)
+                                    size_t byte_offset, bool ascii_char,
+                                    size_t byte_len)
 {
     uint64_t generation;
     unsigned *slot = string_buffer_info_slot(s, &generation);
     if (!slot || *slot == 0)
         return;
-    // The character count is unchanged.
-    if (!ascii_char)
+    // The character count is unchanged. Every character takes at least one
+    // byte, so the buffer is all ASCII exactly when its byte length equals
+    // that count; this restores the fast paths once the last non-ASCII
+    // character is overwritten.
+    size_t chars = (*slot & STRING_INFO_COUNT_MASK) - 1;
+    if (ascii_char && byte_len == chars)
+        *slot |= STRING_INFO_ASCII;
+    else
         *slot &= ~STRING_INFO_ASCII;
     // Cursors on the old generation are stale. Resume the next lookup at
     // the edit, so a loop filling the string scans each character once.
