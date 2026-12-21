@@ -9914,6 +9914,128 @@
       (let ((p (eval (list 'lambda (list 'a '#!optional 'b) 'b)
                      (interaction-environment))))
         (list (p 1) (p 1 2))))
+;;; The writer: streams, multiple values, uninterned symbols, symbol bars (MIT)
+(test "a pair whose cdr is a promise writes as a stream"
+      '("{1 ...}" "{0 1 2 3 ...}" "{1 2}" "{1 . 2}" "{1 . 5}" "{1 . (2 . 3)}"
+        "{1 2 . 3}" "{1 . #(1 2)}" "{{1}}")
+      (list (write-to-string (stream 1 2))
+            (let ((s (let loop ((n 0)) (cons-stream n (loop (+ n 1))))))
+              (stream-head s 3)
+              (write-to-string s))
+            (let ((s (stream 1 2))) (stream->list s) (write-to-string s))
+            (let ((p (cons 1 (delay 2)))) (force (cdr p)) (write-to-string p))
+            (write-to-string (cons 1 (make-promise 5)))
+            (let ((s (cons-stream 1 (cons 2 3)))) (stream-cdr s) (write-to-string s))
+            (write-to-string (cons 1 (make-promise (cons 2 (make-promise 3)))))
+            (let ((s (cons-stream 1 (vector 1 2)))) (stream-cdr s) (write-to-string s))
+            (write-to-string (cons (cons 1 (make-promise '())) (make-promise '())))))
+(test "streams inside data, under display, and promise records"
+      '("(1 {2 ...})" "#({1 ...})" "({1 ...} . 2)" "{a ...}" "{\"a\" ...}"
+        "(1 2 . #[promise" "{1 . #[promise")
+      (list (write-to-string (list 1 (cons-stream 2 3)))
+            (write-to-string (vector (stream 1 2)))
+            (write-to-string (cons (stream 1) 2))
+            (call-with-output-string (lambda (p) (display (cons-stream "a" '()) p)))
+            (write-to-string (cons-stream "a" '()))
+            ;; Only a pair whose own cdr is a promise starts a stream.
+            (string-head (write-to-string (cons 1 (cons 2 (delay 3)))) 16)
+            ;; A forced value that is itself a promise ends the stream.
+            (let ((s (cons-stream 1 (delay 5))))
+              (stream-cdr s)
+              (string-head (write-to-string s) 14))))
+(test "cyclic and shared streams terminate with datum labels"
+      '("#0={1 . #0#}" "#0={1 2 . #0#}" "#0={1 . #0#}" "#0={#0# ...}"
+        "(#0={1 2 ...} #0#)" "((1 . #0={2 ...}) #0#)" error)
+      (letrec ((s (cons-stream 1 s))
+               (t (cons-stream 1 (cons-stream 2 t))))
+        (stream-ref s 3)
+        (stream-ref t 5)
+        (list (write-to-string s)
+              (write-to-string t)
+              (call-with-output-string (lambda (p) (display s p)))
+              (let ((u (cons-stream 1 2))) (set-car! u u) (write-to-string u))
+              (let ((u (cons-stream 1 (cons-stream 2 '()))))
+                (stream-cdr u)
+                (call-with-output-string (lambda (p) (write-shared (list u u) p))))
+              (let ((u (cons-stream 2 3)))
+                (call-with-output-string
+                  (lambda (p) (write-shared (list (cons 1 u) u) p))))
+              (call-with-current-continuation
+                (lambda (k)
+                  (with-exception-handler
+                    (lambda (e) (k 'error))
+                    (lambda ()
+                      (call-with-output-string (lambda (p) (write-simple s p))))))))))
+(test "write-simple writes acyclic streams" "{1 2 3}"
+      (let ((s (stream 1 2 3)))
+        (stream->list s)
+        (call-with-output-string (lambda (p) (write-simple s p)))))
+(test "a long forced stream writes without deep recursion" '(588891 "{0 1 2" "99999}")
+      (let ((s (let loop ((i 0)) (if (= i 100000) '() (cons-stream i (loop (+ i 1)))))))
+        (stream->list s)
+        (let ((text (write-to-string s)))
+          (list (string-length text) (string-head text 6)
+                (string-tail text (- (string-length text) 6))))))
+(test "multiple values kept as an object write as #[multi-values N]"
+      '("(#[multi-values" "#(#[multi-values" " 3)" (1 2))
+      (let ((two (write-to-string (list (values 1 2) 3))))
+        (list (string-head two 15)
+              (string-head (write-to-string (vector (values))) 16)
+              (string-tail two (- (string-length two) 3))
+              (call-with-values (lambda () (values 1 2)) list))))
+(test "multiple values in an error message stay on one line" #f
+      (let ((message (call-with-current-continuation
+                       (lambda (k)
+                         (with-exception-handler
+                           (lambda (e) (k (condition/report-string e)))
+                           (lambda () (vector-ref (values 1 2) 0)))))))
+        (and (string-search-forward (string #\newline) message 0) #t)))
+(test "uninterned symbols write as #[uninterned-symbol N name]"
+      '("#[uninterned-symbol " " foo])" " |A b|]" #t #t "(#[uninterned-symbol")
+      (let* ((u (string->uninterned-symbol "foo"))
+             (text (write-to-string (list u)))
+             (shared (call-with-output-string (lambda (p) (write-shared (list u u) p)))))
+        (list (string-head (write-to-string u) 20)
+              (string-tail text (- (string-length text) 6))
+              (let ((d (call-with-output-string
+                         (lambda (p) (display (string->uninterned-symbol "A b") p)))))
+                (string-tail d (- (string-length d) 7)))
+              ;; One symbol keeps one number.
+              (string=? (string-head shared (quotient (string-length shared) 2))
+                        (string-append "(" (write-to-string u)))
+              (string-prefix? "#[uninterned-symbol " (write-to-string (generate-uninterned-symbol)))
+              (string-head (call-with-output-string
+                             (lambda (p) (display (list (string->uninterned-symbol "x")) p)))
+                           20))))
+(test "symbols that write bars around their names, as MIT"
+      '("|a#|" "|a#b|" "|#a|" "|a[b|" "|a]b|" "|a{b|" "|a}b|" "|x\x3000;y|" "|a\xa0;b|"
+        "|.|" "||" "|1+|" "|-1|" "|+.5|" "|+i|" "|-inf.0|" "|+1/2|" "|-1e5|" "|+1@2|"
+        "|+1+2i|" "|-1i|" "|.5|" "|.5a|" "|A|" "|a b|")
+      (map (lambda (name) (write-to-string (string->symbol name)))
+           '("a#" "a#b" "#a" "a[b" "a]b" "a{b" "a}b" "x\x3000;y" "a\xa0;b"
+             "." "" "1+" "-1" "+.5" "+i" "-inf.0" "+1/2" "-1e5" "+1@2"
+             "+1+2i" "-1i" ".5" ".5a" "A" "a b")))
+(test "symbols that write bare, as MIT"
+      '("-1+" ".a" ".." "..." "+1a" "+5x" "+.a" "-.a" "+e" "+." "-1@x" "+1e" "+i5"
+        "abc." "@a" "a.b" "+" "-" "λ" "-inf.0x")
+      (map (lambda (name) (write-to-string (string->symbol name)))
+           '("-1+" ".a" ".." "..." "+1a" "+5x" "+.a" "-.a" "+e" "+." "-1@x" "+1e" "+i5"
+             "abc." "@a" "a.b" "+" "-" "λ" "-inf.0x")))
+(test "string, symbol and symbol-append take an uninterned symbol's name"
+      '("foo{1 ...}" ax1sc |aQ| "(#[uninterned-symbol" "#tA b")
+      (list (string (string->uninterned-symbol "foo") (stream 1 2))
+            (symbol 'a (string->uninterned-symbol "x") 1 "s" #\c)
+            (symbol-append 'a (string->uninterned-symbol "Q"))
+            (string-head (string (list (string->uninterned-symbol "x"))) 20)
+            (string #t (string->symbol "A b"))))
+(test "symbols written bare read back as themselves" #t
+      (let ((names '("-1+" ".a" ".." "+1a" "+5x" "+.a" "+e" "+." "-1@x" "+1e" "+i5"
+                     "a.b" "+1/0x" "-1e+" "+1.5.5" "+i+")))
+        (let loop ((ns names))
+          (or (null? ns)
+              (let ((sym (read (open-input-string (write-to-string (string->symbol (car ns)))))))
+                (and (symbol? sym) (string=? (symbol->string sym) (car ns))
+                     (loop (cdr ns))))))))
 
 ;;; ============================================================================
 ;;; Summary

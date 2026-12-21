@@ -1123,6 +1123,34 @@ def complex_scalar_division_probes():
 
 PROBES.extend(complex_scalar_division_probes())
 
+# The printer: a pair whose cdr is a promise is written as a stream, {a b ...};
+# multiple values kept as an object and uninterned symbols are written in
+# brackets (hash numbers are cut off, since they differ); symbol names are
+# barred exactly where MIT bars them.
+PROBES.extend([
+    "(write-to-string (stream 1 2))",
+    "(let ((s (let loop ((n 0)) (cons-stream n (loop (+ n 1)))))) (stream-head s 3) (write-to-string s))",
+    "(let ((s (stream 1 2))) (stream->list s) (write-to-string s))",
+    "(let ((p (cons 1 (delay 2)))) (force (cdr p)) (write-to-string p))",
+    "(write-to-string (cons 1 (make-promise 5)))",
+    "(let ((s (cons-stream 1 (cons 2 3)))) (stream-cdr s) (write-to-string s))",
+    "(write-to-string (cons 1 (make-promise (cons 2 (make-promise 3)))))",
+    "(write-to-string (list 1 (cons-stream 2 3)))",
+    "(write-to-string (vector (stream 1 2)))",
+    "(write-to-string (cons (stream 1) 2))",
+    "(write-to-string (cons (cons 1 (make-promise '())) (make-promise '())))",
+    "(list (call-with-output-string (lambda (p) (display (cons-stream \"a\" '()) p))) (write-to-string (cons-stream \"a\" '())))",
+    "(let ((s (cons-stream 1 2))) (set-car! s s) (write-to-string s))",
+    "(let* ((v (vector 1)) (s (cons-stream v v))) (vector-set! v 0 s) (stream-cdr s) (write-to-string s))",
+    "(let ((s (cons-stream 1 (cons-stream 2 '())))) (stream-cdr s) (list (write-to-string (list s s)) (call-with-output-string (lambda (p) (write-shared (list s s) p)))))",
+    "(let ((s (cons-stream 2 3))) (call-with-output-string (lambda (p) (write-shared (list (cons 1 s) s) p))))",
+    "(let ((s (stream 1 2))) (stream->list s) (call-with-output-string (lambda (p) (write-simple s p))))",
+    "(list (string-head (write-to-string (list (values 1 2) 3)) 15) (string-head (write-to-string (vector (values))) 16))",
+    "(let ((s (write-to-string (list (string->uninterned-symbol \"A b\"))))) (list (string-head s 21) (string-tail s (- (string-length s) 8))))",
+    "(let ((s (call-with-output-string (lambda (p) (display (string->uninterned-symbol \"x\") p))))) (list (string-head s 20) (string-tail s (- (string-length s) 3))))",
+    "(map (lambda (n) (write-to-string (string->symbol n))) '(\"a#\" \"a#b\" \"#a\" \"a[b\" \"a]b\" \"a{b\" \"a}b\" \"x\\x3000;y\" \"a\\xa0;b\" \"\\x1680;\" \"-1+\" \".a\" \"1+\" \"..\" \".\" \"\" \"+.a\" \"+1a\" \"+5x\" \"a.b\" \"+i\" \"-i\" \"+inf.0\" \"-nan.0\" \"+inf.0i\" \"+1/2\" \"-1/x\" \"-1e5\" \"+1e\" \"+1e+\" \"+1@2\" \"-1@x\" \"+1+2i\" \"+1-i\" \"-1i\" \"+i5\" \"+.5\" \"-1\" \"1e\" \"abc.\" \"@a\" \",@\" \"a|b\" \"-inf.0x\" \"+1.5.5\" \"+1_000\"))",
+])
+
 
 # Probes where vesper deliberately differs from MIT. Keep this list short and
 # justified; each entry is (probe, reason).

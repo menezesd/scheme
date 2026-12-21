@@ -2740,6 +2740,7 @@ static bool object_hash_by_cell(unsigned obj)
     case BT_OUTPORT:
     case BT_STRINPORT:
     case BT_STROUTPORT:
+    case BT_MULTIVAL:
         return true;
     default:
         return false;
@@ -2770,17 +2771,28 @@ unsigned object_hash_number(unsigned obj)
         weak_cell_map_put(&object_hash_cells, obj, fresh);
         return fresh;
     }
-    if (!IS_RECORD(obj) && !IS_RECORD_TYPE(obj))
+    // A symbol (the writer numbers uninterned ones) is numbered by its atom
+    // slot, which every cell for it shares and which is never reused. The
+    // slot's name string, never freed, stands for it in the registry.
+    void *key;
+    if (IS_ATOM(obj)) {
+        if (!atom_is_valid(obj))
+            return 0;
+        key = (void *)ctx.atom_table[CELL_ID(obj)];
+    } else if (IS_RECORD(obj) || IS_RECORD_TYPE(obj)) {
+        vector_data *vd = GET_VECTOR_PTR(obj);
+        if (!vector_data_well_formed(vd))
+            return 0;
+        key = vd;
+    } else {
         return 0;
-    vector_data *vd = GET_VECTOR_PTR(obj);
-    if (!vector_data_well_formed(vd))
-        return 0;
+    }
     const ptr_registry_node *node =
-        ptr_registry_find(&object_hash_registry, vd);
+        ptr_registry_find(&object_hash_registry, key);
     if (node)
         return node->len;
     unsigned number = next_object_hash++;
-    ptr_registry_register(&object_hash_registry, vd, number,
+    ptr_registry_register(&object_hash_registry, key, number,
                           "object_hash_number: malloc failed");
     return number;
 }

@@ -35,6 +35,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 // ============================================================================
 // Number Formatting
@@ -351,6 +352,12 @@ static bool promise_forced_value(unsigned promise, unsigned *value)
         return true;
     }
     return false;
+}
+
+// MIT writes a pair whose cdr is a promise as a stream, {a b ...}.
+static bool is_stream_pair(unsigned s)
+{
+    return IS_PAIR(s) && record_is_builtin(cdr(s), BRT_PROMISE);
 }
 
 // The printed form of a record type's name: MIT drops the brackets of the
@@ -736,32 +743,105 @@ static void write_escaped(FILE *fp, const char *s, char delim)
 // redeclared here to avoid pulling the whole primitive-internal header)
 uint32_t unicode_simple_foldcase(uint32_t code);
 bool unicode_is_plain_graphic(uint32_t code);
+bool unicode_breaks_bare_symbol(uint32_t code);
 bool unicode_full_foldcase(uint32_t code, const uint32_t **mapping,
                            size_t *length);
 
-static bool symbol_looks_numeric(const char *s)
+static bool ascii_digit(char c)
 {
-    if (!s[0])
-        return false;
-    if ((s[0] == '+' || s[0] == '-') && s[1]) {
-        s++;
-        // Include complex literals starting with an infinity or NaN.
-        if (strcmp(s, "i") == 0 || strncmp(s, "inf.0", 5) == 0 ||
-            strncmp(s, "nan.0", 5) == 0)
-            return true;
-    }
-    if (s[0] == '.' && s[1] == '\0')
-        return false;
-    return (s[0] >= '0' && s[0] <= '9') ||
-           (s[0] == '.' && s[1] >= '0' && s[1] <= '9');
+    return c >= '0' && c <= '9';
 }
 
+static size_t skip_digits(const char *s, size_t i, size_t len)
+{
+    while (i < len && ascii_digit(s[i]))
+        i++;
+    return i;
+}
+
+// True if s[0..len) is a decimal real in the reader's syntax: an optional
+// sign, then digits, digits/digits or a decimal with an optional exponent;
+// or a sign and inf.0 or nan.0.
+static bool decimal_real_syntax(const char *s, size_t len)
+{
+    size_t i = 0;
+    if (len > 0 && (s[0] == '+' || s[0] == '-')) {
+        i = 1;
+        if (len == 6 && (strncasecmp(s + 1, "inf.0", 5) == 0 ||
+                         strncasecmp(s + 1, "nan.0", 5) == 0))
+            return true;
+    }
+    size_t start = i;
+    i = skip_digits(s, i, len);
+    size_t int_digits = i - start;
+    if (i < len && s[i] == '/') {
+        size_t den_start = i + 1;
+        i = skip_digits(s, den_start, len);
+        return int_digits > 0 && i > den_start && i == len;
+    }
+    size_t frac_digits = 0;
+    if (i < len && s[i] == '.') {
+        size_t frac_start = i + 1;
+        i = skip_digits(s, frac_start, len);
+        frac_digits = i - frac_start;
+    }
+    if (int_digits + frac_digits == 0)
+        return false;
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-'))
+            i++;
+        size_t exp_start = i;
+        i = skip_digits(s, exp_start, len);
+        if (i == exp_start)
+            return false;
+    }
+    return i == len;
+}
+
+// True if s reads as a decimal number: a real, a polar magnitude@angle, or a
+// rectangular complex ending in i. This follows parse_number_string's
+// splitting, so a name it accepts is never written bare.
+static bool decimal_number_syntax(const char *s)
+{
+    size_t len = strlen(s);
+    const char *at = strchr(s, '@');
+    if (at) {
+        size_t mag_len = (size_t)(at - s);
+        return decimal_real_syntax(s, mag_len) &&
+               decimal_real_syntax(at + 1, len - mag_len - 1);
+    }
+    if (len <= 1 || (s[len - 1] != 'i' && s[len - 1] != 'I'))
+        return decimal_real_syntax(s, len);
+    size_t separator = 0;
+    for (size_t i = 1; i < len - 1; i++) {
+        if ((s[i] == '+' || s[i] == '-') && s[i - 1] != 'e' &&
+            s[i - 1] != 'E')
+            separator = i;
+    }
+    if (separator ? !decimal_real_syntax(s, separator)
+                  : s[0] != '+' && s[0] != '-')
+        return false;
+    // The imaginary part runs from the separator to the i: a bare sign (+i)
+    // or a signed real.
+    size_t imag_len = len - 1 - separator;
+    return imag_len == 1 || decimal_real_syntax(s + separator, imag_len);
+}
+
+// Whether write puts a symbol's name between bars. MIT bars a name that is
+// empty or ".", starts with a digit or '#', reads as a number, or contains a
+// character that is not a plain constituent: whitespace, a delimiter
+// ( ) [ ] { } " ; ' ` , |, a '#' or '\', a control or unassigned character,
+// or one that case folding changes. It writes -1+, .a, .. and +1a bare.
 static bool symbol_needs_escape(const char *s)
 {
-    if (!s[0] || symbol_looks_numeric(s))
+    if (!s[0] || strcmp(s, ".") == 0 || ascii_digit(s[0]))
         return true;
-    // Leading '.' lexes as the dotted-pair marker (only "..." reads back).
-    if ((s[0] == '.' && strcmp(s, "...") != 0) || s[0] == '#')
+    // MIT writes .5a bare, but this reader takes a '.' and a digit as the
+    // start of a number, so keep such names readable.
+    if (s[0] == '.' && ascii_digit(s[1]))
+        return true;
+    if ((s[0] == '+' || s[0] == '-') && decimal_number_syntax(s))
         return true;
 
     size_t len = 0;
@@ -771,7 +851,8 @@ static bool symbol_needs_escape(const char *s)
         if (b < 0x80) {
             if ((b >= 'A' && b <= 'Z') || b <= 0x20 || b == 0x7f ||
                 b == '"' || b == '\'' || b == '`' || b == ',' || b == '(' ||
-                b == ')' || b == ';' || b == '|' || b == '\\')
+                b == ')' || b == ';' || b == '|' || b == '\\' || b == '#' ||
+                b == '[' || b == ']' || b == '{' || b == '}')
                 return true;
             offset++;
             continue;
@@ -781,6 +862,9 @@ static bool symbol_needs_escape(const char *s)
             len = strlen(s);
         uint32_t code;
         if (!scheme_utf8_decode_next(s, len, &offset, &code, NULL))
+            return true;
+        // U+0080..U+009F are C1 controls.
+        if (code < 0xA0 || unicode_breaks_bare_symbol(code))
             return true;
         const uint32_t *mapping;
         size_t map_len;
@@ -889,9 +973,10 @@ static void write_list_tail_fp(unsigned st, bool with_quotes, FILE *fp)
                     fprintf(fp, " . #%d#", entry->label);
                     break;
                 }
-                if (!IS_PAIR(st)) {
+                if (!IS_PAIR(st) || is_stream_pair(st)) {
                     // Let write_obj_fp emit the "#N=" prefix itself;
-                    // marking printed here would make it emit "#N#" instead
+                    // marking printed here would make it emit "#N#" instead.
+                    // A labeled stream is written as one: (1 . #0={2 ...})
                     fprintf(fp, " . ");
                     write_obj_fp(st, with_quotes, fp);
                     break;
@@ -970,6 +1055,79 @@ static void write_list_tail_fp(unsigned st, bool with_quotes, FILE *fp)
             entry->active = false;
     }
     free(active_cells);
+}
+
+// A stream, written as MIT writes one: s is a pair whose cdr is a promise.
+//   {0 1 2 ...}    the cdrs are forced as far as 2; the next one is not
+//   {1 2}          the last forced promise holds ()
+//   {1 . 5}        it holds something other than a pair with a promise cdr
+// Elements follow write or display. A promise or pair along the way that
+// carries a datum label ends the stream as a dotted tail, #0={1 2 . #0#}, so
+// a cyclic stream (which MIT's printer never finishes) terminates; under
+// write-simple a cycle is an error.
+static void write_stream_fp(unsigned s, bool with_quotes, FILE *fp)
+{
+    unsigned *active_cells = NULL;
+    size_t active_len = 0, active_cap = 0;
+    fputc('{', fp);
+    write_obj_fp(car(s), with_quotes, fp);
+    while (!writer_error) {
+        unsigned promise = cdr(s);
+        visited_entry *entry =
+            writer_emit_shared_labels ? find_visited(promise) : NULL;
+        if (entry && entry->label >= 0) {
+            fputs(" . ", fp);
+            write_obj_fp(promise, with_quotes, fp);
+            break;
+        }
+        unsigned value = 0;
+        if (!promise_forced_value(promise, &value)) {
+            fputs(" ...", fp);
+            break;
+        }
+        if (value == 0)
+            break;
+        if (!is_stream_pair(value)) {
+            fputs(" . ", fp);
+            write_obj_fp(value, with_quotes, fp);
+            break;
+        }
+        entry = find_visited(value);
+        if (writer_emit_shared_labels) {
+            if (entry && entry->label >= 0) {
+                fputs(" . ", fp);
+                write_obj_fp(value, with_quotes, fp);
+                break;
+            }
+        } else {
+            if (entry && entry->active) {
+                show_error("write-simple: circular structure");
+                writer_error = true;
+                break;
+            }
+            if (!entry)
+                entry = insert_visited(value);
+            if (!entry)
+                break;
+            if (!active_cell_push(&active_cells, &active_len, &active_cap,
+                                  value)) {
+                show_error("write-simple: out of memory");
+                writer_error = true;
+                break;
+            }
+            entry->active = true;
+        }
+        fputc(' ', fp);
+        write_obj_fp(car(value), with_quotes, fp);
+        s = value;
+    }
+    for (size_t i = 0; i < active_len; i++) {
+        visited_entry *entry = find_visited(active_cells[i]);
+        if (entry)
+            entry->active = false;
+    }
+    free(active_cells);
+    fputc('}', fp);
 }
 
 // ============================================================================
@@ -1149,11 +1307,22 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
             fprintf(fp, "[invalid-symbol]");
         } else {
             const char *name = ctx.atom_table[CELL_ID(s)];
+            // An uninterned symbol (string->uninterned-symbol, gensym) is
+            // written as MIT writes one, so it cannot pass for the interned
+            // symbol of its name: #[uninterned-symbol 12 g7], the name in
+            // write's syntax even under display. The macro expander's own
+            // ##-prefixed aliases and markers keep their bare names.
+            bool uninterned = atom_is_uninterned(s) &&
+                              strncmp(name, "##", 2) != 0;
+            if (uninterned)
+                fprintf(fp, "#[uninterned-symbol %u ", object_hash_number(s));
             // R7RS display: "Symbols are not escaped."
-            if (with_quotes && symbol_needs_escape(name))
+            if ((with_quotes || uninterned) && symbol_needs_escape(name))
                 write_escaped(fp, name, '|');
             else
                 fprintf(fp, "%s", name);
+            if (uninterned)
+                fputc(']', fp);
         }
         break;
     case BT_NUM:
@@ -1311,6 +1480,10 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         fprintf(fp, "]");
         break;
     case BT_CONS:
+        if (is_stream_pair(s)) {
+            write_stream_fp(s, with_quotes, fp);
+            break;
+        }
         fprintf(fp, "(");
         write_obj_fp(car(s), with_quotes, fp);
         write_list_tail_fp(cdr(s), with_quotes, fp);
@@ -1389,22 +1562,15 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         // listings of letrec placeholders).
         fprintf(fp, "#!unassigned");
         break;
-    case BT_MULTIVAL: {
-        // Print multiple values
-        unsigned vals = CELL_CAR(s);
-        if (!proper_list_silent(vals)) {
+    case BT_MULTIVAL:
+        // Multiple values kept as an object (in a data structure, say, or
+        // an error message) print as MIT's do. The REPL reports each value
+        // itself.
+        if (!proper_list_silent(CELL_CAR(s)))
             fprintf(fp, "[invalid-values]");
-            break;
-        }
-        bool first = true;
-        for (; vals; vals = cdr(vals)) {
-            if (!first)
-                fprintf(fp, "\n");
-            write_obj_fp(car(vals), with_quotes, fp);
-            first = false;
-        }
+        else
+            fprintf(fp, "#[multi-values %u]", object_hash_number(s));
         break;
-    }
     default:
         fprintf(fp, "[???]");
     }

@@ -671,8 +671,15 @@ static unsigned string_from_display_forms(unsigned argc, unsigned *argv)
         return TOK_ERROR;
     }
     bool ok = true;
-    for (unsigned i = 0; ok && i < argc; i++)
-        ok = display_obj_port_checked(argv[i], mem);
+    for (unsigned i = 0; ok && i < argc; i++) {
+        // A symbol contributes its name, even an uninterned one, which
+        // display writes as #[uninterned-symbol N name].
+        if (IS_ATOM(argv[i]) && argv[i] != ctx.atom_true &&
+            argv[i] != ctx.atom_false && atom_is_valid(argv[i]))
+            ok = fputs(ctx.atom_table[CELL_ID(argv[i])], mem) >= 0;
+        else
+            ok = display_obj_port_checked(argv[i], mem);
+    }
     if (fclose(mem) != 0)
         ok = false;
     if (!ok) {

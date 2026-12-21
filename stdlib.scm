@@ -7600,10 +7600,7 @@
     (newline port)))
 
 (define (symbol-append . objects)
-  (string->symbol
-   (call-with-output-string
-    (lambda (port)
-      (for-each (lambda (object) (display object port)) objects)))))
+  (string->symbol (apply string objects)))
 
 (define (symbol<? x y)
   (if (not (and (symbol? x) (symbol? y)))
@@ -8484,8 +8481,7 @@
 (define (char-cased? c) (not (char=? (char-upcase c) (char-downcase c))))
 (define (char-titlecase c) (char-upcase c))
 (define char-code-limit 1114112)
-(define (symbol . objects)
-  (string->symbol (apply string-append (map (lambda (o) (call-with-output-string (lambda (p) (display o p)))) objects))))
+(define (symbol . objects) (string->symbol (apply string objects)))
 (define (symbol>? a b) (symbol<? b a))
 (define (vector-any predicate vector)
   (let ((n (vector-length vector)))

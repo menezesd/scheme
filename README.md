@@ -333,6 +333,13 @@ procedural interface is available: `record?`, `record-type-descriptor`,
 (conditions), promises, character sets and bytevector ports - are records
 too, printed like MIT's: `#[condition 7 simple-error]`,
 `#[promise 8 (evaluated) 5]`, `#[char-set 9]`, `#[binary-input-port 10]`.
+The printer follows MIT for a few other objects too. A pair whose cdr is a
+promise prints as a stream: `{0 1 2 ...}` up to the first unforced promise,
+`{1 2}` once forced to the end, `{1 . 5}` when the last forced value is not
+another stream pair (a cyclic stream, which MIT never finishes printing,
+gets datum labels: `#0={1 2 . #0#}`). Uninterned symbols print as
+`#[uninterned-symbol 14 g7]`, and multiple values held as an object as
+`#[multi-values 15]`.
 
 ### MIT lambda lists and restarts
 

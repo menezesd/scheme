@@ -131,6 +131,16 @@ bool unicode_writes_literally(uint32_t code)
                                   UNICODE_WHITESPACE_RANGES_COUNT, code);
 }
 
+// Characters that keep a symbol from being written bare, as in MIT: Unicode
+// whitespace (U+00A0, U+3000, ...) and unassigned code points.
+bool unicode_breaks_bare_symbol(uint32_t code)
+{
+    return unicode_range_contains(unicode_whitespace_ranges,
+                                  UNICODE_WHITESPACE_RANGES_COUNT, code) ||
+           !unicode_range_contains(unicode_assigned_ranges,
+                                   UNICODE_ASSIGNED_RANGES_COUNT, code);
+}
+
 bool unicode_is_cased(uint32_t code)
 {
     return unicode_range_contains(unicode_cased_ranges,
