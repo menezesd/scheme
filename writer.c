@@ -1608,7 +1608,8 @@ bool write_atom_to_buffer(unsigned s, bool with_quotes, char *buf, size_t cap,
                 text = "#t";
             } else if (s == ctx.atom_false) {
                 text = "#f";
-            } else if (!atom_is_valid(s)) {
+            } else if (!atom_is_valid(s) || atom_is_uninterned(s)) {
+                // An uninterned symbol writes as #[uninterned-symbol N ...].
                 return false;
             } else {
                 text = ctx.atom_table[CELL_ID(s)];
