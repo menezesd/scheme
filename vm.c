@@ -1538,14 +1538,23 @@ static struct {
 } bt;
 static char *pending_backtrace;
 
-void backtrace_start(void)
+void backtrace_abandon(void)
 {
-    free(pending_backtrace);
-    pending_backtrace = NULL;
     if (bt.out)
         fclose(bt.out);
     free(bt.text);
     memset(&bt, 0, sizeof(bt));
+}
+
+void backtrace_discard_pending(void)
+{
+    free(pending_backtrace);
+    pending_backtrace = NULL;
+}
+
+void backtrace_start(void)
+{
+    backtrace_abandon();
     bt.out = open_memstream(&bt.text, &bt.text_len);
 }
 
@@ -1605,6 +1614,7 @@ void backtrace_end(void)
                 bt.overflow == 1 ? "" : "s");
     fclose(bt.out);
     bt.out = NULL;
+    backtrace_discard_pending();
     if (bt.text && bt.text_len)
         pending_backtrace = bt.text;
     else
@@ -1765,6 +1775,20 @@ vm_capture_backtrace(vm_state *vm, unsigned handler)
                                   exception_state_env(vm->env));
     if (dflt == TOK_ERROR || handler != dflt)
         return;
+    // An error inside the default handler itself (its report failed)
+    // leaves the pending backtrace to the error it was reporting.
+    code_object *dflt_code = is_bytecode_closure_object(dflt)
+                                 ? GET_CLOSURE_CODE(dflt)
+                                 : NULL;
+    for (vm_state *v = vm; dflt_code && v; v = v->parent) {
+        if (v->code == dflt_code)
+            return;
+        if (!v->frames || v->fp > v->frames_cap)
+            continue;
+        for (unsigned i = v->fp; i-- > 0;)
+            if (v->frames[i].code == dflt_code)
+                return;
+    }
     backtrace_start();
     for (vm_state *v = vm; v; v = v->parent) {
         vm_backtrace_frame(v->code, v->ip);
@@ -1940,16 +1964,14 @@ static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
     unsigned last_count = 0;
     bool dotted;
     if (!apply_arg_list_checked(last_list, &last_count, &dotted)) {
-        if (dotted) {
-            // A dotted list: report every argument apply was spreading.
-            // argv is on the VM stack, which the collector updates.
-            GC_GUARD;
-            unsigned all = last_list;
-            gc_protect(&all);
-            for (unsigned i = argc - 2; i >= 1; i--)
-                all = alloc_cons(argv[i], all);
-            show_apply_improper_list(all);
-        }
+        // Report every argument apply was spreading. argv is on the VM
+        // stack, which the collector updates.
+        GC_GUARD;
+        unsigned all = last_list;
+        gc_protect(&all);
+        for (unsigned i = argc - 2; i >= 1; i--)
+            all = alloc_cons(argv[i], all);
+        show_apply_improper_list(all, dotted);
         VM_ERROR(vm, ctx.last_error); // as the interpreter reports it
         return false;
     }

@@ -408,6 +408,22 @@ static int extract_optional_port(unsigned argc, unsigned *argv,
     return extract_port_argv(argv, port_index, dir, fport, sport, name);
 }
 
+// MIT reports an explicit port of the wrong type to some procedures from the
+// one they call: peek-char's from read-char, newline's from write-char.
+static bool require_text_port_as(unsigned argc, unsigned *argv,
+                                 unsigned port_index, port_dir dir,
+                                 const char *who)
+{
+    if (argc <= port_index)
+        return true;
+    unsigned p = argv[port_index];
+    bool ok = dir == PORT_INPUT ? IS_STRINPORT(p) || IS_INPORT(p)
+                                : IS_STROUTPORT(p) || IS_OUTPORT(p);
+    if (!ok)
+        error_wrong_type(p, 0, who);
+    return ok;
+}
+
 static unsigned write_object_with_optional_port(unsigned argc, unsigned *argv,
                                                 const char *name,
                                                 object_writer writer)
@@ -895,6 +911,8 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
     case PNEWLINE: {
         FILE *port;
         string_port *sport;
+        if (!require_text_port_as(argc, argv, 0, PORT_OUTPUT, "write-char"))
+            return TOK_ERROR;
         int ptype = extract_optional_port(argc, argv, 1, PORT_OUTPUT, &port,
                                           &sport, "newline");
         if (ptype == -1) return TOK_ERROR;
@@ -1036,6 +1054,8 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
     case PPEEKCHAR: {
         FILE *fport;
         string_port *sport;
+        if (!require_text_port_as(argc, argv, 0, PORT_INPUT, "read-char"))
+            return TOK_ERROR;
         int ptype = extract_optional_port(argc, argv, 1, PORT_INPUT, &fport,
                                           &sport, "peek-char");
         if (ptype == -1) return TOK_ERROR;

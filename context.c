@@ -3160,10 +3160,8 @@ bool apply_arg_list_checked(unsigned last, unsigned *len_out, bool *dotted)
 {
     unsigned len, tail;
     *dotted = false;
-    if (!walk_pair_chain(last, &tail, &len, NULL)) {
-        error_bad_range(last, 2, "apply"); // as MIT reports it
+    if (!walk_pair_chain(last, &tail, &len, NULL))
         return false;
-    }
     if (tail) {
         *dotted = true;
         return false;
@@ -3173,11 +3171,20 @@ bool apply_arg_list_checked(unsigned last, unsigned *len_out, bool *dotted)
     return true;
 }
 
-void show_apply_improper_list(unsigned all_args)
+void show_apply_improper_list(unsigned all_args, bool dotted)
 {
-    char repr[512];
-    format_object_repr(repr, sizeof(repr), all_args);
-    show_error("apply: Improper argument list %s", repr);
+    if (!dotted) {
+        error_bad_range(all_args, 2, "apply"); // a circular list
+        return;
+    }
+    // MIT: (error "apply: Improper argument list" all-args). The irritant
+    // list is allocated first: show_error's message is what the irritants
+    // are noted against.
+    GC_GUARD;
+    gc_protect(&all_args);
+    unsigned irritants = alloc_cons(all_args, 0);
+    show_error("apply: Improper argument list");
+    note_error_irritants(irritants);
 }
 
 bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
@@ -4349,6 +4356,7 @@ unsigned gc(unsigned root)
     ctx.global_environment = collect(ctx.global_environment);
     for (int i = 0; i < BRT_COUNT; i++)
         ctx.builtin_record_types[i] = collect(ctx.builtin_record_types[i]);
+    ctx.pending_error_irritants = collect(ctx.pending_error_irritants);
     reader_update_datum_labels(collect);
 
     // Collect shadow stack entries - these are pointers to local C variables
@@ -4552,6 +4560,8 @@ unsigned minor_gc(unsigned root)
     for (int i = 0; i < BRT_COUNT; i++)
         ctx.builtin_record_types[i] =
             collect_to_old(ctx.builtin_record_types[i]);
+    ctx.pending_error_irritants =
+        collect_to_old(ctx.pending_error_irritants);
     reader_update_datum_labels(collect_to_old);
 
     // Collect shadow stack entries

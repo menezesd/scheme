@@ -449,6 +449,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PCOMPOUNDPROCP] = PRIM("compound-procedure?", 1, 1, NO_ALLOC),
     [PCONTINUATIONP] = PRIM("continuation?", 1, 1, NO_ALLOC),
     [PSAMEPROCCODEP] = PRIM("%same-procedure-code?", 2, 2, NO_ALLOC),
+    [PDISCARDBACKTRACE] = PRIM("%discard-backtrace", 0, 0, NO_ALLOC | UNSPEC),
     // Procedural macro transformers (macros.c)
     [PMACRORENAME] = PRIM_AS("%macro-rename", 1, 1, 0, "rename"),
     [PMACROCOMPARE] = PRIM_AS("%macro-compare", 2, 2, 0, "compare"),

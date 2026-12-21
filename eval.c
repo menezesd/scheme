@@ -720,6 +720,15 @@ cps_capture_backtrace(unsigned handler, unsigned env, unsigned cont)
         unsigned activation = kenv, binding = 0;
         unsigned proc =
             cps_bt_identify(kenv, source, &cache, &activation, &binding);
+        if (proc && proc == dflt) {
+            // An error inside the default handler itself (its report
+            // failed) leaves the pending backtrace to the error it was
+            // reporting.
+            free(cache.procs);
+            free(cache.names);
+            backtrace_abandon();
+            return;
+        }
         if (activation == last_activation)
             continue;
         last_activation = activation;
@@ -985,12 +994,10 @@ static void apply_apply(unsigned args, unsigned env, unsigned cont)
     // invalid multiple-values object.
     bool dotted;
     if (!apply_arg_list_checked(final_list, NULL, &dotted)) {
-        if (dotted) {
-            // A dotted list: report every argument apply was spreading.
-            if (tail)
-                cell_set_cdr(tail, final_list);
-            show_apply_improper_list(tail ? prefix : final_list);
-        }
+        // Report every argument apply was spreading.
+        if (tail)
+            cell_set_cdr(tail, final_list);
+        show_apply_improper_list(tail ? prefix : final_list, dotted);
         cps_signal_current_error(env, cont);
         return;
     }

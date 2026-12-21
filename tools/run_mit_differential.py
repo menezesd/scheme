@@ -1310,6 +1310,38 @@ def mit_error_text_probes():
         '(write-string "abc" (open-output-string) 2 1)',
         '(write-string "abc" (open-output-string) -1)',
         '(write-string "abc" (open-output-string) 0 5)',
+        # apply reports every argument it was spreading.
+        "(let ((l (list 1 2))) (set-cdr! (cdr l) l) (apply + 1 l))",
+        "(let ((l (list 1 2))) (set-cdr! (cdr l) l) (apply + 1 2 l))",
+        # vector-copy! leaves its checks to subvector-move-left!, which
+        # checks every type in order, then end, start and at, by position.
+        "(vector-copy! (make-vector 2) 0 (vector 1 2 3))",
+        "(vector-copy! (make-vector 5) 0 (vector 1 2 3) 2 1)",
+        "(vector-copy! (make-vector 5) 0 (vector 1 2 3) 0 4)",
+        "(vector-copy! (make-vector 5) 0 (vector 1 2 3) 5 4)",
+        "(vector-copy! (make-vector 5) 0 (vector 1 2 3) -1)",
+        "(vector-copy! (make-vector 5) -1 (vector 1 2 3))",
+        "(vector-copy! (make-vector 5) 'a (vector 1 2 3))",
+        "(vector-copy! 5 9 (vector 1 2 3) 7)",
+        "(vector-copy! (make-vector 1) 9 (vector 1 2 3) 7)",
+        "(vector-copy! (make-vector 5) 0 5)",
+        "(vector-copy! (make-vector 5) 0 (vector 1 2 3) 1.5)",
+        "(vector-copy! (make-vector 5) 0 (vector 1 2 3) 100000000000000000000000)",
+        "(subvector-move-left! (vector 1 2 3) 0 9 5 0)",
+        "(subvector-move-left! (vector 1 2 3) 'a 9 (make-vector 5) 0)",
+        "(subvector-move-left! (vector 1 2 3) 0 'a 5 'b)",
+        "(subvector-move-left! (vector 1 2 3) 2 1 (make-vector 5) 'c)",
+        "(subvector-move-left! (vector 1 2 3) 0 3 (make-vector 5) 3)",
+        "(subvector-move-right! (vector 1 2 3) 0 3 (make-vector 2) 0)",
+        "(subvector-move-right! (vector 1 2 3) 2 1 (make-vector 5) 0)",
+        # string-fill! reports a bad or constant string from string-fill.
+        '(string-fill! "abc" #\\x)', "(string-fill! (make-string 3) 5)",
+        "(string-fill! 5 #\\a)", '(string-fill! "abc" #\\a 9)',
+        '(string-pad-left "abc" 100000000000000000000000)',
+        '(string-pad-right "abc" 100000000000000000000000)',
+        # Ports of the wrong type, named as MIT names them.
+        "(peek-char 5)", "(newline 5)", "(flush-output 'a)",
+        '(close-port "s")', "(close-input-port 5)", "(close-output-port 5)",
     ]
     arities = [
         "(car)", "(car 1 2)", "(cons 1 2 3)", "(make-vector)",
@@ -1325,6 +1357,9 @@ def mit_error_text_probes():
             + [arity.format(e) for e in arities]
             + [
                 "(ignore-errors (lambda () 42))",
+                # A dotted apply list is MIT's (error "apply: Improper
+                # argument list" args): the arguments are an irritant.
+                "(let ((e (call-with-current-continuation (lambda (k) (with-exception-handler k (lambda () (apply + 1 '(2 . 3)))))))) (list (error-object-message e) (error-object-irritants e) (condition/report-string e)))",
                 "(condition? (ignore-errors (lambda () (car 1))))",
                 "(call-with-output-string (lambda (port) (format-error-message 'msg '(1 \"s\") port)))",
                 "(call-with-output-string (lambda (port) (format-error-message \"msg\" '(1 \"s\") port)))",

@@ -829,12 +829,16 @@ static void fill_utf8_chars(char *dst, size_t count, const char *encoded,
 static unsigned fill_string_range(unsigned argc, unsigned *argv,
                                   const char *name)
 {
+    // MIT reports a string argument that is not a string, or a constant
+    // one, from its inner string-fill; the fill and the indices from
+    // string-fill! itself.
+    const char *inner = "string-fill";
     unsigned root = argv[0];
-    char *s = require_string_ptr(root, name);
+    char *s = require_string_ptr(root, inner);
     if (!s)
         return TOK_ERROR;
     if (string_cell_is_immutable(argv[0])) {
-        error_wrong_type(argv[0], 0, name); // MIT: a constant string is the wrong type
+        error_wrong_type(argv[0], 0, inner); // a constant string: wrong type
         return TOK_ERROR;
     }
     int c;
@@ -3342,6 +3346,16 @@ void note_error_kind(const char *kind)
              ctx.last_error);
 }
 
+// Likewise remembered with the message they were noted for.
+static char pending_irritants_message[sizeof(ctx.last_error)];
+
+void note_error_irritants(unsigned irritants)
+{
+    ctx.pending_error_irritants = irritants;
+    snprintf(pending_irritants_message, sizeof(pending_irritants_message),
+             "%s", ctx.last_error);
+}
+
 unsigned make_error_object_c(const char *msg)
 {
     GC_GUARD;
@@ -3350,6 +3364,12 @@ unsigned make_error_object_c(const char *msg)
         strcmp(msg, pending_error_message) == 0)
         kind = pending_error_kind;
     pending_error_kind = NULL;
+    unsigned irritants = 0;
+    if (ctx.pending_error_irritants && msg &&
+        strcmp(msg, pending_irritants_message) == 0)
+        irritants = ctx.pending_error_irritants;
+    ctx.pending_error_irritants = 0;
+    gc_protect(&irritants);
     // Without the stdlib (the C test harnesses) there is no condition type,
     // and errors stay engine-level.
     if (!ctx.builtin_record_types[BRT_CONDITION])
@@ -3360,8 +3380,8 @@ unsigned make_error_object_c(const char *msg)
     if (msg_str == TOK_ERROR)
         return TOK_ERROR;
     gc_protect(&msg_str);
-    // Fields as in stdlib.scm's %condition-type: kind, message, irritants.
-    // make_record leaves irritants #f; they are '().
+    // Fields as in stdlib.scm's %condition-type: kind, message, irritants
+    // ('() unless some were noted for this message).
     unsigned condition = make_record(ctx.builtin_record_types[BRT_CONDITION]);
     if (condition == TOK_ERROR)
         return TOK_ERROR;
@@ -3371,7 +3391,7 @@ unsigned make_error_object_c(const char *msg)
     }
     vector_set_elem(condition, RECORD_FIELDS_START, error_kind);
     vector_set_elem(condition, RECORD_FIELDS_START + 1, msg_str);
-    vector_set_elem(condition, RECORD_FIELDS_START + 2, 0);
+    vector_set_elem(condition, RECORD_FIELDS_START + 2, irritants);
     return condition;
 }
 
@@ -4088,6 +4108,9 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
         return scheme_bool(continuation_p(argv[0]));
     case PSAMEPROCCODEP:
         return scheme_bool(same_procedure_code_p(argv[0], argv[1]));
+    case PDISCARDBACKTRACE:
+        backtrace_discard_pending();
+        return CELL_UNSPECIFIC;
 
     default:
         // c[ad]{2,4}r, memq ... assoc, list-tail

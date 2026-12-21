@@ -729,10 +729,8 @@ unsigned prim_minus(unsigned argc, unsigned *argv)
     GC_GUARD;
     for (unsigned i = 0; i < argc; i++)
         gc_protect(&argv[i]);
-    if (argc == 0) {
-        show_error("-: requires at least one argument");
-        return TOK_ERROR;
-    }
+    // argc > 0: the primitive table's arity check (at least one argument)
+    // runs before this, and the internal callers pass one or two.
 
     int64_t fast_res;
     if (exact_int64_value(argv[0], &fast_res)) {
@@ -866,10 +864,8 @@ unsigned prim_div(unsigned argc, unsigned *argv)
     GC_GUARD;
     for (unsigned i = 0; i < argc; i++)
         gc_protect(&argv[i]);
-    if (argc == 0) {
-        show_error("/: requires at least one argument");
-        return TOK_ERROR;
-    }
+    // argc > 0: the primitive table's arity check (at least one argument)
+    // runs before this, and the internal callers pass one or two.
 
     int64_t fast_num;
     if (exact_int64_value(argv[0], &fast_num)) {

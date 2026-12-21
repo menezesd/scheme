@@ -631,6 +631,13 @@ void disassemble(code_object *code, const char *name);
 // captured for an error some other handler will see.
 #define BACKTRACE_MAX_LINES 20
 void backtrace_start(void);
+// Stop the backtrace being built and keep the pending one. An error raised
+// inside the default handler's own report abandons its backtrace this way:
+// the pending one still belongs to the error being reported.
+void backtrace_abandon(void);
+// Drop the pending backtrace: the default handler could not report its
+// error, so there is nothing for the frames to follow.
+void backtrace_discard_pending(void);
 // Whether a frame starts a new line; false when it repeats the previous
 // frame (same key and line) or the line budget is spent. Call
 // backtrace_describe for a true result.

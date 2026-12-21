@@ -10826,6 +10826,72 @@
               (mit-report (lambda () (write-string "abc" port 0 5)))
               (begin (write-string "abc" port 1 3)
                      (get-output-string port)))))
+(test "apply reports every argument it spreads, a dotted list as an irritant"
+      (list "apply: Improper argument list" '((1 2 . 3))
+            "apply: Improper argument list (1 2 . 3)"
+            "The object (1 . #0=(1 2 . #0#)), passed as the second argument to apply, is not in the correct range.")
+      (let ((e (call-with-current-continuation
+                 (lambda (k)
+                   (with-exception-handler k (lambda () (apply + 1 '(2 . 3))))))))
+        (list (error-object-message e) (error-object-irritants e)
+              (condition/report-string e)
+              (mit-report (lambda ()
+                            (let ((l (list 1 2)))
+                              (set-cdr! (cdr l) l)
+                              (apply + 1 l)))))))
+(test "vector-copy! and subvector-move-left! report as MIT's subvector-move-left!"
+      (list (mit-object-report "0" "the fifth argument to subvector-move-left!"
+                               "in the correct range")
+            (mit-object-report "2" "the second argument to subvector-move-left!"
+                               "in the correct range")
+            (mit-object-report "4" "the third argument to subvector-move-left!"
+                               "in the correct range")
+            (mit-object-report "5" "the fourth argument to subvector-move-left!"
+                               "the correct type")
+            (mit-object-report "5" "the first argument to vector-length"
+                               "the correct type")
+            (mit-object-report "a" "the second argument to subvector-move-left!"
+                               "the correct type")
+            (mit-object-report "c" "the fifth argument to subvector-move-left!"
+                               "the correct type")
+            (mit-object-report "0" "the fifth argument to subvector-move-right!"
+                               "in the correct range"))
+      (map mit-report
+           (list (lambda () (vector-copy! (make-vector 2) 0 (vector 1 2 3)))
+                 (lambda () (vector-copy! (make-vector 5) 0 (vector 1 2 3) 2 1))
+                 (lambda () (vector-copy! (make-vector 5) 0 (vector 1 2 3) 5 4))
+                 (lambda () (vector-copy! 5 9 (vector 1 2 3) 7))
+                 (lambda () (vector-copy! (make-vector 5) 0 5))
+                 (lambda () (subvector-move-left! (vector 1 2 3) 'a 9 (make-vector 5) 0))
+                 (lambda () (subvector-move-left! (vector 1 2 3) 2 1 (make-vector 5) 'c))
+                 (lambda () (subvector-move-right! (vector 1 2 3) 0 3 (make-vector 2) 0)))))
+(test "string-fill!, string-pad and port procedures name what MIT names"
+      (list (mit-object-report "\"abc\"" "an argument to string-fill"
+                               "the correct type")
+            (mit-object-report "5" "an argument to string-fill"
+                               "the correct type")
+            (mit-object-report "5" "an argument to string-fill!"
+                               "the correct type")
+            (mit-object-report "100000000000000000000000"
+                               "an argument to string-padder" "the correct type")
+            (mit-object-report "5" "an argument to read-char" "the correct type")
+            (mit-object-report "5" "an argument to write-char" "the correct type")
+            (mit-object-report "a" "an argument to flush-output-port"
+                               "the correct type")
+            (mit-object-report "\"s\"" "an argument to close-port"
+                               "the correct type")
+            (mit-object-report "5" "an argument to close-input-port"
+                               "the correct type"))
+      (map mit-report
+           (list (lambda () (string-fill! "abc" #\x))
+                 (lambda () (string-fill! 5 #\a))
+                 (lambda () (string-fill! (make-string 3) 5))
+                 (lambda () (string-pad-left "abc" 100000000000000000000000))
+                 (lambda () (peek-char 5))
+                 (lambda () (newline 5))
+                 (lambda () (flush-output 'a))
+                 (lambda () (close-port "s"))
+                 (lambda () (close-input-port 5)))))
 
 ;;; ============================================================================
 ;;; Summary

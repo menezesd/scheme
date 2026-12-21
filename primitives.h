@@ -27,9 +27,15 @@ bool primitive_check_argc(unsigned prim_id, unsigned argc);
 
 // Build a Scheme error object (a record of the stdlib's condition type with
 // kind 'error, or the kind note_error_kind recorded for msg; message = msg,
-// irritants = '()) - mirrors stdlib's make-error-object. Returns TOK_ERROR on
-// failure, and when no condition type is registered. May trigger GC.
+// irritants = '(), or the list note_error_irritants recorded for msg) -
+// mirrors stdlib's make-error-object. Returns TOK_ERROR on failure, and when
+// no condition type is registered. May trigger GC.
 unsigned make_error_object_c(const char *msg);
+
+// Give the error just reported with show_error these irritants (a list), as
+// MIT's (error message irritant ...) would: its report writes them after the
+// message, and error-object-irritants returns them. Does not allocate.
+void note_error_irritants(unsigned irritants);
 
 // GC support: queue a hash table whose keys moved, then rebuild the queued
 // tables' buckets once the heap is consistent (called at the end of a GC)

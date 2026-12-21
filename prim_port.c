@@ -40,7 +40,6 @@ static void close_string_port(unsigned port)
 static unsigned close_port_arg(unsigned port, bool input)
 {
     const char *name = input ? "close-input-port" : "close-output-port";
-    const char *direction = input ? "input" : "output";
 
     if ((input && IS_STRINPORT(port)) || (!input && IS_STROUTPORT(port))) {
         close_string_port(port);
@@ -48,7 +47,7 @@ static unsigned close_port_arg(unsigned port, bool input)
     }
 
     if ((input && !IS_INPORT(port)) || (!input && !IS_OUTPORT(port))) {
-        show_error("%s: not an %s port", name, direction);
+        error_wrong_type(port, 0, name); // as MIT reports it
         return TOK_ERROR;
     }
 
@@ -241,8 +240,7 @@ static bool flush_output_port_arg(unsigned port)
         return true;
     }
 
-    show_error("flush-output-port: not an output port, got %s",
-               type_name(port));
+    error_wrong_type(port, 0, "flush-output-port"); // as MIT reports it
     return false;
 }
 

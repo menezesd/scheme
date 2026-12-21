@@ -524,12 +524,15 @@ unsigned list_length(unsigned lst);
 
 // Count list length for proper lists; returns false and reports error on improper
 bool list_length_checked(unsigned lst, unsigned *len_out, const char *name);
-// apply's last argument, which must be a proper list: false if it is not.
-// The error is shown for a circular one; for a dotted one (*dotted) the
-// caller reports the whole argument list with show_apply_improper_list, as
-// MIT does: "apply: Improper argument list (1 2 . 3)".
+// apply's last argument, which must be a proper list: false if it is not,
+// with *dotted set for a dotted one (rather than a circular one). The caller
+// then reports every argument apply was spreading with
+// show_apply_improper_list, as MIT does: a dotted list is "apply: Improper
+// argument list" with the arguments as its irritant, a circular one a range
+// error for them, e.g. "The object (1 . #0=(1 2 . #0#)), passed as the
+// second argument to apply, is not in the correct range." May trigger GC.
 bool apply_arg_list_checked(unsigned last, unsigned *len_out, bool *dotted);
-void show_apply_improper_list(unsigned all_args);
+void show_apply_improper_list(unsigned all_args, bool dotted);
 
 // Check whether a value is a proper list without reporting an error.
 bool proper_list_silent(unsigned x);

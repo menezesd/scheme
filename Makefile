@@ -308,13 +308,39 @@ test-repl-exit: $(TARGET)
 		in_file=$$(cat "$$wof"); rm -f "$$wof"; \
 		[ "$$redirected" = "$$expected_redirected" ] && [ "$$in_file" = "in-file" ] || \
 			{ echo "FAIL: error under a rebound output port (mode=$$mode): $$redirected / file: $$in_file"; exit 1; }; \
-		for name in 'list?' car 'error-object?' for-each display write-char newline; do \
+		for name in 'list?' car cdr 'error-object?' for-each display write write-char \
+			newline fresh-line length 'pair?' 'null?' '>' '=' not 'eq?' 'string?' \
+			'bytevector-output-port?' current-output-port string-append write-to-string; do \
 			out=$$(printf '%s\n' "(set! $$name 5)" '(vector-ref (vector) 0)' '(+ 1 2)' | \
 				./$(TARGET) $$mode 2>/dev/null | head -c 4000); \
-			reports=$$(printf '%s\n' "$$out" | grep -c '^Unhandled exception:'); \
-			[ "$$reports" = 1 ] && printf '%s\n' "$$out" | grep -q '^;Value: 3$$' || \
+			reports=$$(printf '%s\n' "$$out" | grep '^Unhandled exception:'); \
+			[ "$$reports" = 'Unhandled exception: The object 0, passed as the second argument to vector-ref, is not in the correct range.' ] && \
+				printf '%s\n' "$$out" | grep -q '^;Value: 3$$' || \
 				{ echo "FAIL: error report after rebinding $$name (mode=$$mode): $$out"; exit 1; }; \
 		done; \
+		redefined=$$(printf '%s\n' '(define (= a b) (string=? a b))' '(car 1)' '(error "orig" 1)' '(+ 1 2)' | \
+			./$(TARGET) $$mode 2>/dev/null | grep -E '^(Unhandled exception|;Value: 3)'); \
+		expected_redefined=$$(printf '%s\n' \
+			'Unhandled exception: The object 1, passed as the first argument to car, is not the correct type.' \
+			'Unhandled exception: orig 1' ';Value: 3'); \
+		[ "$$redefined" = "$$expected_redefined" ] || \
+			{ echo "FAIL: error report after redefining = (mode=$$mode): $$redefined"; exit 1; }; \
+		silent=$$(printf '%s\n' '(define console %console-port)' \
+			'(define p (open-output-string))' '(close-port p)' '(set! %console-port p)' \
+			'(define (f x) (+ 1 (car x)))' '(f 1)' '(set! %console-port console)' '(f 2)' | \
+			./$(TARGET) $$mode 2>/dev/null | grep -E '^(Unhandled exception|  in )' | head -n 2); \
+		expected_silent=$$(printf '%s\n' \
+			'Unhandled exception: The object 2, passed as the first argument to car, is not the correct type.' \
+			'  in (f x) at <stdin>:5'); \
+		[ "$$silent" = "$$expected_silent" ] || \
+			{ echo "FAIL: a report that failed printed something (mode=$$mode): $$silent"; exit 1; }; \
+		original=$$(printf '%s\n' \
+			"(define deep (let loop ((i 0) (x '())) (if (= i 1000000) x (loop (+ i 1) (list x)))))" \
+			'(define (f x) (error "deep thing:" x) 1)' '(f deep)' | \
+			./$(TARGET) $$mode 2>/dev/null | grep -E '^(Unhandled exception|  in )' | head -n 2); \
+		expected_original=$$(printf '%s\n' 'Unhandled exception: deep thing:' '  in (f x) at <stdin>:2'); \
+		[ "$$original" = "$$expected_original" ] || \
+			{ echo "FAIL: the plain report should name the original error (mode=$$mode): $$original"; exit 1; }; \
 		recovered=$$(printf '%s\n' '(define console %console-port)' \
 			'(define p (open-output-string))' '(close-port p)' \
 			'(set! %console-port p)' '(car 1)' '(set! %console-port console)' \

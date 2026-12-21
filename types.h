@@ -483,6 +483,9 @@ typedef struct {
     char last_error[256];
     // Registered builtin record types (see enum builtin_record_type); GC roots.
     unsigned builtin_record_types[BRT_COUNT];
+    // The irritants (a list; a GC root) noted for the error last reported,
+    // or 0. See note_error_irritants.
+    unsigned pending_error_irritants;
     // When true, show_error/show_warning record the message in last_error but
     // print nothing. Used for speculative work whose failure is not a user
     // error, such as compile-time constant folding. Must be saved and
@@ -899,6 +902,7 @@ enum primitive_id {
     PMAXMIN,
     PMAKESTRINGHASHTABLE,
     PMAKESTRINGCIHASHTABLE,
+    PDISCARDBACKTRACE, // %discard-backtrace: drop the pending backtrace
     PRIM_COUNT // Total number of primitives
 };
 

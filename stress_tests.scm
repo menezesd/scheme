@@ -688,8 +688,15 @@
       "The object #0=(1 2 . #0#), passed as an argument to reverse, is not the correct type."
       (error-message
         (lambda () (let ((c (list 1 2))) (set-cdr! (cdr c) c) (reverse c)))))
-(test "apply with an improper argument list" "apply: Improper argument list (1 2 . 3)"
-      (error-message (lambda () (apply + 1 '(2 . 3)))))
+; MIT: (error "apply: Improper argument list" args), the arguments an irritant.
+(test "apply with an improper argument list"
+      '("apply: Improper argument list" ((1 2 . 3)))
+      (call-with-current-continuation
+        (lambda (k)
+          (with-exception-handler
+            (lambda (e) (k (list (error-object-message e)
+                                 (error-object-irritants e))))
+            (lambda () (apply + 1 '(2 . 3)))))))
 (test "file ports are ready without blocking" '(#t #t #\;)
       (let* ((f (open-input-file "stress_tests.scm"))
              (b (open-binary-input-file "stress_tests.scm"))

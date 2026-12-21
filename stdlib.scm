@@ -600,10 +600,14 @@
       (else
        (error "read-u8: not a binary input port")))))
 
-;; The C output primitives, before the wrappers below replace display and
-;; newline: the default exception handler's last-resort report uses them.
+;; The C output primitives, before the wrappers below replace them. Error
+;; reporting writes with these: unlike the wrappers, they look up no global
+;; (length, car, pair?, current-output-port, ...) that a user might rebind.
 (define %primitive-display display)
+(define %primitive-write write)
+(define %primitive-write-char write-char)
 (define %primitive-newline newline)
+(define %primitive-fresh-line fresh-line)
 
 ;; The C text-output primitives understand file and string ports.  Bytevector
 ;; ports are stdlib records, so route implicit and explicit
@@ -828,7 +832,7 @@
 (let ((prim-read-bytevector! read-bytevector!))
   (set! read-bytevector!
     (lambda (target . args)
-      (bytevector-length target)        ; MIT's wrong-type error for it
+      (bytevector-length target)        ; bytevector-length's type error for it
       (if (> (length args) 3)
           (error "read-bytevector!: too many arguments"))
       (let* ((port (if (pair? args) (car args) (current-input-port)))
@@ -1306,12 +1310,29 @@
 ;; written after a space (a noise irritant displayed, with no space).
 ;; The report runs when something has gone wrong, so the procedures it uses
 ;; are captured as it is defined: rebinding a standard name (say
-;; (set! list? 5)) cannot break the reporting of errors.
+;; (set! list? 5)) cannot break the reporting of errors. It writes with the
+;; C output primitives, which use no global at all; only a bytevector port,
+;; which they do not understand, goes through the stdlib's wrappers.
 (define format-error-message
-  (let ((display display) (write write) (write-char write-char)
+  (let ((wrapped-display display) (wrapped-write write)
+        (wrapped-write-char write-char)
+        (raw-display %primitive-display) (raw-write %primitive-write)
+        (raw-write-char %primitive-write-char)
         (string? string?) (pair? pair?) (null? null?) (car car) (cdr cdr)
         (list? list?) (record-of? %record-of?) (record-ref %record-ref)
-        (noise-type %noise-type))
+        (noise-type %noise-type) (bytevector-port-type %binary-output-port-type))
+    (define (display object port)
+      (if (record-of? port bytevector-port-type)
+          (wrapped-display object port)
+          (raw-display object port)))
+    (define (write object port)
+      (if (record-of? port bytevector-port-type)
+          (wrapped-write object port)
+          (raw-write object port)))
+    (define (write-char char port)
+      (if (record-of? port bytevector-port-type)
+          (wrapped-write-char char port)
+          (raw-write-char char port)))
     (lambda (message irritants port)
       (if (string? message)
           (display message port)
@@ -1342,7 +1363,8 @@
         (condition-type %condition-type)
         (primitive-error primitive-error))
     (lambda (condition)
-      (if (not (record-of? condition condition-type))
+      (if (record-of? condition condition-type) ; no global not
+          #t
           (primitive-error "condition/report-string: not a condition"))
       (let ((port (open-output-string)))
         (format-error-message
@@ -1370,28 +1392,34 @@
 ;; an error inside with-output-to-string or with-output-to-file would
 ;; otherwise write it into the string or file, where nobody sees it.
 ;; A non-condition is reported as MIT 12 does: "The object oops was raised."
-;; Like the report, the handler captures what it uses, so rebinding a
-;; standard name (say (set! display 5)) cannot break it. Should the report
-;; still fail (a console port that errors, say), the handler is entered
-;; again for that error: it then reports it plainly with the C output
-;; primitives, and a third entry reports nothing, so it can never re-enter
-;; itself without end. The third entry also resets the depth, so a later
-;; unhandled error (once output works again) is reported as usual.
+;; Like the report, the handler captures what it uses, down to eq? for its
+;; depth test, and writes with the C output primitives, so rebinding a
+;; standard name (say (set! display 5), (set! car 5) or (define (= a b) ...))
+;; cannot break it. Should the report still fail (a console port that
+;; errors, an irritant nested too deeply to write, say), the handler is entered again
+;; for that second error. It then reports the error it was reporting, by its
+;; message alone, followed by that error's backtrace (the engines capture
+;; none for an error raised inside this handler). A third entry reports
+;; nothing, so the handler can never re-enter itself without end; it also
+;; resets the depth, so a later unhandled error (once output works again) is
+;; reported as usual.
 (define *default-exception-handler*
   (let ((depth 0)
-        (fresh-line fresh-line)
-        (display display)
-        (newline newline)
+        (reporting #f) ; the error the report at depth 0 is about
+        (eq? eq?)
+        (fresh-line %primitive-fresh-line)
+        (display %primitive-display)
+        (newline %primitive-newline)
         (report-string condition/report-string)
         (write-to-string write-to-string)
         (string-append string-append)
         (record-of? %record-of?) (record-ref %record-ref)
         (condition-type %condition-type)
-        (raw-display %primitive-display)
-        (raw-newline %primitive-newline))
+        (discard-backtrace %discard-backtrace))
     (lambda (exn . continuable)
-      (cond ((= depth 0)
+      (cond ((eq? depth 0)
              (set! depth 1)
+             (set! reporting exn)
              ;; An error object is reported by its contents, not printed as
              ;; a record. Build the text before printing any of it.
              (let ((text (if (record-of? exn condition-type)
@@ -1402,22 +1430,29 @@
                (display "Unhandled exception: " %console-port)
                (display text %console-port)
                (newline %console-port))
+             (set! reporting #f)
              (set! depth 0))
-            ((= depth 1)
+            ((eq? depth 1)
              (set! depth 2)
-             (raw-display "Unhandled exception: " %console-port)
-             (raw-display (if (record-of? exn condition-type)
-                              (record-ref exn condition-type 1
-                                          'error-object-message)
-                              exn)
-                          %console-port)
-             (raw-newline %console-port)
+             (let ((original reporting))
+               (set! reporting #f)
+               (display "Unhandled exception: " %console-port)
+               (display (if (record-of? original condition-type)
+                            (record-ref original condition-type 1
+                                        'error-object-message)
+                            original)
+                        %console-port)
+               (newline %console-port))
              (set! depth 0))
-            ;; Even the plain report failed. Say nothing, and start over
-            ;; at depth 0: the unhandled error unwinds to the top level
-            ;; past both earlier entries, which never get to reset depth,
-            ;; and the next unhandled error deserves a report again.
-            (else (set! depth 0)))
+            ;; Even the plain report failed. Say nothing (not even the
+            ;; error's backtrace, which the engine would print once this
+            ;; returns), and start over at depth 0: the unhandled error
+            ;; unwinds to the top level past both earlier entries, which
+            ;; never get to reset depth, and the next unhandled error
+            ;; deserves a report again.
+            (else
+             (discard-backtrace)
+             (set! depth 0)))
       (set! *wind-stack* '())
       #f)))
 (define *current-exception-handler* *default-exception-handler*)
@@ -1623,6 +1658,22 @@
   (error (string-append "The object " (write-to-string object)
                         ", passed as an argument to " who
                         ", is not in the correct range.")))
+
+; The same for a primitive, which MIT reports by argument position: "The
+; object 4, passed as the third argument to subvector-move-left!, is not in
+; the correct range." position counts from 1.
+(define (%positional-complaint who object position complaint)
+  (error (string-append "The object " (write-to-string object)
+                        ", passed as the "
+                        (vector-ref '#("first" "second" "third" "fourth"
+                                       "fifth" "sixth" "seventh" "eighth"
+                                       "ninth" "tenth")
+                                    (- position 1))
+                        " argument to " who ", is not " complaint ".")))
+(define (%wrong-type-at who object position)
+  (%positional-complaint who object position "the correct type"))
+(define (%bad-range-at who object position)
+  (%positional-complaint who object position "in the correct range"))
 
 ; The same sentence for MIT's own error procedures, whose caller argument is
 ; a symbol or a procedure (written out). Any other caller (#f, a string) is
@@ -2172,8 +2223,8 @@
   (cond
    ((null? lst) #f)
    ; One list: no need to build and take apart argument lists per element.
-   ; The last element's call stays a tail call; an improper tail falls back
-   ; to the general path, which reports it as before.
+   ; The last element's call stays a tail call; an improper tail is
+   ; reported by %null-list?, naming any.
    ((null? more-lists)
     (%null-list? lst "any")
     (let loop ((l lst))
@@ -5957,15 +6008,12 @@
          (end (if (pair? rest2) (car rest2) (if (vector? from)
                                                  (vector-length from)
                                                  0))))
-    (%require-vector-range "vector-copy!" from start end)
-    (if (not (vector? to))
-        (%wrong-type "vector-copy!" to))
-    (%require-vector-index "vector-copy!" at)
-    (let* ((len (- end start))
-           (to-len (vector-length to)))
-      (if (or (> at to-len) (> len (- to-len at)))
-          (%bad-range "vector-copy!" at))
-      (%vector-copy-range! to at from start end))))
+    ; MIT's vector-copy! takes the default end from vector-length, and
+    ; leaves the rest to subvector-move-left!, which reports it.
+    (if (and (not (pair? rest2)) (not (vector? from)))
+        (%wrong-type-at "vector-length" from 1))
+    (%require-subvector-move "subvector-move-left!" from start end to at)
+    (%vector-copy-range! to at from start end)))
 
 (define (vector-append . vecs)
   (apply %vector-append vecs))
@@ -6556,6 +6604,7 @@
   (if (and (string? str)
            (char? fill)
            (exact-nonnegative-integer? k)
+           (<= k 2305843009213693951) ; else string-padder reports it
            (char<? fill #\x300)
            (not (char=? fill #\return))
            (%string-trivial-graphemes? str))
@@ -6690,7 +6739,7 @@
   (cond
     ((input-port? port) (close-input-port port))
     ((output-port? port) (close-output-port port))
-    (else (error "close-port: not a port"))))
+    (else (%wrong-type "close-port" port))))
 
 (define exact inexact->exact)
 (define inexact exact->inexact)
@@ -7702,13 +7751,21 @@
           (vector-set! to j (vector-ref from i))
           (loop (- i 1) (- j 1))))))
 
+; MIT's subvector-move-left! and -right! (from start end to at) check every
+; argument's type in order, then the ranges of end, start and at, and name
+; each by its position. A negative or huge integer index is out of range.
 (define (%require-subvector-move who from start end to at)
-  (%require-vector-range who from start end)
-  (if (not (vector? to))
-      (%wrong-type who to))
-  (%require-vector-index who at)
-  (if (> (+ at (- end start)) (vector-length to))
-      (%bad-range who at)))
+  (define (index? k) (and (integer? k) (exact? k)))
+  (cond ((not (vector? from)) (%wrong-type-at who from 1))
+        ((not (index? start)) (%wrong-type-at who start 2))
+        ((not (index? end)) (%wrong-type-at who end 3))
+        ((not (vector? to)) (%wrong-type-at who to 4))
+        ((not (index? at)) (%wrong-type-at who at 5))
+        ((or (< end 0) (> end (vector-length from)))
+         (%bad-range-at who end 3))
+        ((or (< start 0) (> start end)) (%bad-range-at who start 2))
+        ((or (< at 0) (> at (- (vector-length to) (- end start))))
+         (%bad-range-at who at 5))))
 
 ; subvector-move-left! copies in ascending index order, subvector-move-right!
 ; in descending order; within one vector they differ when the ranges overlap.
