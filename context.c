@@ -820,8 +820,13 @@ void vector_register(vector_data *vector)
                           "vector_register: malloc failed");
 }
 
+const vector_data *vector_recent[VECTOR_RECENT_SLOTS];
+
 void vector_unregister(vector_data *vector)
 {
+    const vector_data **recent = vector_recent_slot(vector);
+    if (*recent == vector)
+        *recent = NULL;
     ptr_registry_unregister(&vector_registry, vector);
 }
 
@@ -937,6 +942,7 @@ void init_heap(void)
     // Generational GC enabled
     ctx.nursery_start = SEMISPACE_SIZE - NURSERY_SIZE;
     ctx.nursery_ptr = ctx.nursery_start;
+    ctx.nursery_limit = SEMISPACE_SIZE; // see init_gc_stress
     // Card table uses bitfields: 1 bit per card (8x memory savings)
     size_t num_cards = (2 * SEMISPACE_SIZE) / CARD_SIZE;
     size_t card_table_size = (num_cards + 7) / 8; // Round up to whole bytes
@@ -1037,6 +1043,21 @@ static unsigned read_stress_interval(const char *name)
     return (value > INT_MAX) ? (unsigned)INT_MAX : (unsigned)value;
 }
 
+// The end of the nursery alloc() is filling.
+static inline unsigned nursery_end_cell(void)
+{
+    return ctx.mmin < SEMISPACE_SIZE ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+}
+
+// Set ctx.nursery_limit after a change to anything it depends on.
+static void update_nursery_limit(void)
+{
+    ctx.nursery_limit = in_gc_mode || gc_stress_interval ||
+                                gc_stress_major_interval
+                            ? 0
+                            : nursery_end_cell();
+}
+
 void init_gc_stress(void)
 {
     gc_stress_interval = read_stress_interval("VESPER_GC_STRESS");
@@ -1044,6 +1065,7 @@ void init_gc_stress(void)
     gc_stress_major_interval = read_stress_interval("VESPER_GC_STRESS_MAJOR");
     gc_stress_major_countdown = gc_stress_major_interval;
     gc_verify_external = read_stress_interval("VESPER_GC_VERIFY") != 0;
+    update_nursery_limit();
 }
 
 // Only stress once there is an allocation root to collect from. Startup interns
@@ -1215,6 +1237,7 @@ void gc_recover_after_panic(void)
 {
     gc_shadow_stack_top = 0;
     in_gc_mode = false;
+    update_nursery_limit();
     collection_in_progress = false;
     alloc_gc_root = NULL;
     // The CPS trampoline registers are GC roots and still describe the
@@ -1275,8 +1298,7 @@ unsigned alloc(void)
     }
 
     // Generational GC: allocate from nursery
-    unsigned nursery_end =
-        (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+    unsigned nursery_end = nursery_end_cell();
 
     // Under stress, collect on schedule rather than waiting for the nursery
     // to fill. in_gc_mode is already excluded above, so this cannot recurse.
@@ -1284,12 +1306,10 @@ unsigned alloc(void)
     // running both back to back would only waste time.
     if (gc_stress_major_due()) {
         *alloc_gc_root = gc(*alloc_gc_root);
-        nursery_end =
-            (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+        nursery_end = nursery_end_cell();
     } else if (gc_stress_due()) {
         collect_nursery_for_alloc();
-        nursery_end =
-            (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+        nursery_end = nursery_end_cell();
     }
 
     // Check if nursery is full
@@ -1298,8 +1318,7 @@ unsigned alloc(void)
         collect_nursery_for_alloc();
 
         // After GC, nursery should be reset
-        nursery_end =
-            (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
+        nursery_end = nursery_end_cell();
         if (ctx.nursery_ptr >= nursery_end) {
             lisp_panic("out of memory (nursery still full after GC)");
         }
@@ -1319,35 +1338,17 @@ unsigned alloc(void)
 
 static unsigned reserve_nursery_cells(unsigned count)
 {
-    unsigned nursery_end =
-        (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
-    if (in_gc_mode || gc_stress_interval || gc_stress_major_interval ||
-        ctx.nursery_ptr > nursery_end || count > nursery_end - ctx.nursery_ptr)
+    if (!nursery_has_room(count))
         return 0;
     unsigned first = ctx.nursery_ptr;
     ctx.nursery_ptr += count;
     return first;
 }
 
-static inline unsigned init_cons(unsigned p, unsigned car_val, unsigned cdr_val)
-{
-    CELL_TYPE(p) = BT_CONS;
-    CELL_CAR(p) = car_val;
-    CELL_CDR(p) = cdr_val;
-    return p;
-}
-
-unsigned alloc_cons(unsigned car_val, unsigned cdr_val)
+unsigned alloc_cons_slow(unsigned car_val, unsigned cdr_val)
 {
     unsigned p;
-    unsigned nursery_end =
-        (ctx.mmin < SEMISPACE_SIZE) ? SEMISPACE_SIZE : 2 * SEMISPACE_SIZE;
-    if (__builtin_expect(!in_gc_mode && !gc_stress_interval &&
-                             !gc_stress_major_interval &&
-                             ctx.nursery_ptr < nursery_end,
-                         1)) {
-        p = ctx.nursery_ptr++;
-    } else {
+    {
         GC_PROTECT_GUARD2(&car_val, &cdr_val);
         p = alloc();
     }
@@ -1433,30 +1434,17 @@ unsigned list_reverse_copy(unsigned list)
     return reversed;
 }
 
-unsigned store(int64_t val)
+unsigned store_slow(int64_t val)
 {
-    // Return cached cell for small integers
-    if (val >= INT_CACHE_MIN && val <= INT_CACHE_MAX) {
-        return INT_CACHE_START + (unsigned)(val - INT_CACHE_MIN);
-    }
     unsigned p = alloc();
     CELL_TYPE(p) = BT_NUM;
     CELL_ID(p) = val;
     return p;
 }
 
-unsigned store_inexact(double val)
+unsigned store_inexact_slow(double val)
 {
-    unsigned p = alloc();
-    CELL_TYPE(p) = BT_INEXACT;
-    // Store double bits in id field
-    union {
-        double d;
-        int64_t i;
-    } u;
-    u.d = val;
-    CELL_ID(p) = u.i;
-    return p;
+    return init_inexact(alloc(), val);
 }
 
 unsigned store_bignum(bignum *bn)
@@ -2888,14 +2876,15 @@ bool atom_is_valid(unsigned atom)
            ctx.atom_table[id] != NULL;
 }
 
-bool vector_data_well_formed(const vector_data *vd)
+bool vector_data_check(const vector_data *vd)
 {
     const ptr_registry_node *node = ptr_registry_find(&vector_registry, vd);
-    if (!node)
+    if (!node || node->len != vd->len ||
+        !checked_flex_size(sizeof(vector_data), vd->len, sizeof(unsigned),
+                           NULL))
         return false;
-    return node->len == vd->len &&
-           checked_flex_size(sizeof(vector_data), vd->len, sizeof(unsigned),
-                             NULL);
+    *vector_recent_slot(vd) = vd;
+    return true;
 }
 
 bool bytevec_data_well_formed(const bytevec_data *bv)
@@ -4311,6 +4300,7 @@ unsigned gc(unsigned root)
 
     // Enter GC mode - alloc() will use old gen instead of nursery
     in_gc_mode = true;
+    update_nursery_limit();
 
     // Prevent recursive GC during collection
     unsigned *saved_gc_root = alloc_gc_root;
@@ -4437,6 +4427,7 @@ unsigned gc(unsigned root)
 
     // Exit GC mode
     in_gc_mode = false;
+    update_nursery_limit();
 
     // Invalidate environment lookup cache (cell references are now stale)
     env_invalidate_cache();
@@ -4468,19 +4459,11 @@ int heap_usage_percent(void)
 // Write Barrier (for generational GC) - Card Marking
 // ============================================================================
 
-void write_barrier(unsigned target, unsigned value)
+void write_barrier_mark(unsigned target)
 {
     // Skip if generational GC is disabled (no card table)
     if (!ctx.card_table)
         return;
-
-    // Only care about old→young pointers
-    // target must be in old gen (between mmin and nursery_start)
-    if (target < ctx.mmin || target >= ctx.nursery_start)
-        return; // target not in old gen
-    // value must be in nursery (between nursery_start and nursery_ptr)
-    if (value < ctx.nursery_start || value >= ctx.nursery_ptr)
-        return; // value not in nursery
 
     // Mark the card containing target as dirty - O(1) operation
     unsigned card = target / CARD_SIZE;

@@ -43,8 +43,6 @@ bool is_jump_opcode(unsigned op)
     case OP_GT_JUMPIFNOT:
     case OP_LE_JUMPIFNOT:
     case OP_GE_JUMPIFNOT:
-    case OP_NUMEQ_INT_JUMPIFNOT:
-    case OP_LT_INT_JUMPIFNOT:
         return true;
     default:
         return false;
@@ -65,13 +63,12 @@ unsigned instruction_size(unsigned op)
         return 8;
     case OP_RECURSE:
     case OP_LOOKUP:
+    case OP_LOOKUP_CACHED:
     case OP_SET:
     case OP_SET_VOID:
         return 4; // opcode + sym_id + two inline cache words (vm.c)
     case OP_NUMEQ_JUMPIFNOT:
-    case OP_NUMEQ_INT_JUMPIFNOT:
     case OP_LT_JUMPIFNOT:
-    case OP_LT_INT_JUMPIFNOT:
     case OP_GT_JUMPIFNOT:
     case OP_LE_JUMPIFNOT:
     case OP_GE_JUMPIFNOT:
@@ -83,6 +80,7 @@ unsigned instruction_size(unsigned op)
     case OP_LISTN:
     case OP_RESERVE_LOCALS:
     case OP_CONST:
+    case OP_FIXNUM:
     case OP_DEFINE:
     case OP_CLOSURE:
     case OP_CALL:
@@ -379,7 +377,7 @@ void peephole_optimize(code_object *code)
         return;
     }
     if (!mark_jump_targets(c, len, is_jump_target)) {
-        code->verified = false;
+        code_unverify(code);
         free(is_jump_target);
         code->optimizing = false;
         return;
@@ -404,7 +402,7 @@ void peephole_optimize(code_object *code)
 
     cse_pass(code, is_jump_target, offset_map);
     if (len != code->code_len)
-        code->verified = false;
+        code_unverify(code);
     len = code->code_len;
     mark_unreachable(c, len, remove, is_jump_target, offset_map);
 
@@ -626,7 +624,7 @@ void peephole_optimize(code_object *code)
             read += size;
         }
 
-        code->verified = false;
+        code_unverify(code);
         code->code_len = write;
         relocate_source_lines(code->source, offset_map, len, final_len);
     }
@@ -648,6 +646,8 @@ void peephole_optimize(code_object *code)
 
 static const char *opcode_names[] = {
     [OP_CONST] = "CONST",
+    [OP_FIXNUM] = "FIXNUM",
+    [OP_LOOKUP_CACHED] = "LOOKUP_CACHED",
     [OP_POP] = "POP",
     [OP_DUP] = "DUP",
     [OP_SWAP] = "SWAP",
@@ -746,11 +746,6 @@ static const char *opcode_names[] = {
     [OP_LOCAL_GET2] = "LOCAL_GET2",
     [OP_LOCAL_GET3] = "LOCAL_GET3",
     [OP_RESERVE_LOCALS] = "RESERVE_LOCALS",
-    [OP_ADD_INT] = "ADD_INT",
-    [OP_SUB_INT] = "SUB_INT",
-    [OP_MUL_INT] = "MUL_INT",
-    [OP_LT_INT_JUMPIFNOT] = "LT_INT_JUMPIFNOT",
-    [OP_NUMEQ_INT_JUMPIFNOT] = "NUMEQ_INT_JUMPIFNOT",
     [OP_TRMC_INIT] = "TRMC_INIT",
     [OP_TRMC_APPEND] = "TRMC_APPEND",
     [OP_TRMC_SPLICE] = "TRMC_SPLICE",
@@ -844,7 +839,11 @@ void disassemble(code_object *code, const char *name)
         case OP_CLOSURE:
             printf(" %u", code->code[start + 1]);
             break;
+        case OP_FIXNUM:
+            printf(" %d", (int)FIXNUM_VALUE(code->code[start + 1]));
+            break;
         case OP_LOOKUP:
+        case OP_LOOKUP_CACHED:
         case OP_SET:
         case OP_SET_VOID:
             printf(" %s", disassemble_atom_name(code->code[start + 1]));
@@ -890,8 +889,6 @@ void disassemble(code_object *code, const char *name)
         case OP_GT_JUMPIFNOT:
         case OP_LE_JUMPIFNOT:
         case OP_GE_JUMPIFNOT:
-        case OP_NUMEQ_INT_JUMPIFNOT:
-        case OP_LT_INT_JUMPIFNOT:
             printf(" -> %u", code->code[start + 1]);
             break;
         case OP_PRIM:

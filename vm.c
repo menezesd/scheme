@@ -157,6 +157,59 @@ static bool vm_instruction_starts_at(const code_object *code, unsigned target)
            instruction_boundary(code->instruction_boundaries, target);
 }
 
+static inline unsigned vm_unbox_fixnum_if_possible(unsigned val)
+{
+    if (IS_NUM(val)) {
+        int64_t n = CELL_ID(val);
+        if (FITS_FIXNUM(n))
+            return MAKE_FIXNUM((int32_t)n);
+    }
+    return val;
+}
+
+// Prepare verified code for vm_run_fast: end it in an opcode that is none, so
+// that running off the end needs no check at every instruction; put constants
+// that fit a fixnum in the instructions; and note the argument count a call
+// may use fast_argc for.
+static bool vm_finish_verification(code_object *code)
+{
+    if (code->code_len == code->code_cap) {
+        if (code->code_cap == UINT_MAX)
+            return false;
+        unsigned *grown = checked_realloc_array(
+            code->code, code->code_cap + 1, sizeof(unsigned));
+        if (!grown)
+            return false;
+        code->code = grown;
+        code->code_cap++;
+    }
+    code->code[code->code_len] = OP_COUNT;
+
+    for (unsigned i = 0; i < code->code_len;
+         i += instruction_size(code->code[i])) {
+        unsigned *instruction = &code->code[i];
+        if (instruction[0] == OP_CONST &&
+            instruction[1] < code->const_len) {
+            unsigned value =
+                vm_unbox_fixnum_if_possible(code->constants[instruction[1]]);
+            if (IS_FIXNUM(value)) {
+                instruction[0] = OP_FIXNUM;
+                instruction[1] = value;
+            }
+        } else if (instruction[0] == OP_FIXNUM) {
+            instruction[1] |= FIXNUM_TAG;
+        } else if (instruction[0] == OP_LOOKUP_CACHED) {
+            // Only ic_lookup_miss may say that the cache words are good.
+            instruction[0] = OP_LOOKUP;
+        }
+    }
+
+    if (!code->has_rest && !code->optional_max_plus_one &&
+        (code->use_locals || code->params < code->const_len))
+        code->fast_argc = code->arity;
+    return true;
+}
+
 // vm_code_is_well_formed for a code object already known to be registered.
 static bool vm_registered_code_is_well_formed(code_object *code)
 {
@@ -208,6 +261,8 @@ static bool vm_registered_code_is_well_formed(code_object *code)
         }
         i += instruction_size(op);
     }
+    if (!vm_finish_verification(code))
+        goto invalid;
     code->instruction_boundaries = boundaries;
     code->verified = true;
     return true;
@@ -254,16 +309,6 @@ static bool vm_local_index(vm_state *vm, unsigned slot, unsigned *idx_out)
     return true;
 }
 
-static unsigned vm_unbox_fixnum_if_possible(unsigned val)
-{
-    if (IS_NUM(val)) {
-        int64_t n = CELL_ID(val);
-        if (FITS_FIXNUM(n))
-            return MAKE_FIXNUM((int32_t)n);
-    }
-    return val;
-}
-
 // Flip the payload sign bit to give tagged fixnums unsigned numeric order.
 static inline unsigned vm_fixnum_order_key(unsigned value)
 {
@@ -288,15 +333,6 @@ static inline void vm_push_integer_result_in_freed_slot(vm_state *vm, int64_t va
 {
     unsigned result = vm_store_integer_result(value);
     vm->stack[vm->sp++] = result;
-}
-
-static void vm_deopt_binary_op(vm_state *vm, unsigned opcode, unsigned width)
-{
-    // vm_pop2 only moved the stack pointer. Nothing has allocated or
-    // overwritten the operands since, so make the same slots live again.
-    vm->sp += 2;
-    vm->ip -= width;
-    vm->code->code[vm->ip] = opcode;
 }
 
 // n + delta for delta = 1 or -1: (+ n 1) or (- n 1), the slow path of
@@ -398,7 +434,9 @@ static unsigned vm_numeq_zero(unsigned *n)
 // records where the last full lookup found the binding - its value cell,
 // the frame holding it, and that frame's depth and offset - with the
 // environment it was found from and the name's binding stamp at the time
-// (env.h). The second word is unused.
+// (env.h). The second word of an OP_LOOKUP_CACHED, which an OP_LOOKUP becomes
+// when its entry is filled, is the bucket of that stamp (env_bind_bucket); in
+// the other instructions it is unused.
 //
 // While the stamp is unchanged, none of the frames the entry was validated
 // against has gained a binding for the name, and no collection has moved a
@@ -647,13 +685,14 @@ static struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word)
     return e;
 }
 
-// Record site, resolved under stamp, as the entry for the cache word.
-static void ic_fill(code_object *code, unsigned word, int64_t symbol,
+// Record site, resolved under stamp, as the entry for the cache word. False
+// if there is no entry to be had.
+static bool ic_fill(code_object *code, unsigned word, int64_t symbol,
                     uint64_t stamp, const struct vm_ic_entry *site)
 {
     struct vm_ic_entry *e = ic_entry_for(code, word);
     if (!e)
-        return;
+        return false;
     e->stamp = stamp;
     e->env = site->env;
     e->frame = site->frame;
@@ -664,6 +703,7 @@ static void ic_fill(code_object *code, unsigned word, int64_t symbol,
     e->outer = site->outer && !e->probe;
     if (e->probe)
         env_note_binding_cached(symbol);
+    return true;
 }
 
 __attribute__((noinline)) static unsigned
@@ -675,7 +715,11 @@ ic_lookup_miss(code_object *code, unsigned word, int64_t symbol, unsigned env)
     unsigned value = ic_resolve(symbol, env, &site, &cacheable);
     if (value == TOK_ERROR || !cacheable)
         return value;
-    ic_fill(code, word, symbol, stamp, &site);
+    if (ic_fill(code, word, symbol, stamp, &site) && code->verified &&
+        code->code[word - 2] == OP_LOOKUP) {
+        code->code[word - 2] = OP_LOOKUP_CACHED;
+        code->code[word + 1] = env_bind_bucket(symbol);
+    }
     return value;
 }
 
@@ -2595,6 +2639,948 @@ static void vm_apply_tailcall(vm_state *vm, unsigned fn, unsigned argc)
     vm_apply(vm, fn, argc, tail);
 }
 
+// ============================================================================
+// Fast Dispatch Loop
+// ============================================================================
+//
+// vm_dispatch below defines what every instruction does. vm_run_fast runs
+// the frequent case of the frequent ones - operands of the expected type, a
+// hit in the inline cache, room in the nursery and on the stack - with the
+// instruction pointer and stack pointers in locals, and leaves everything
+// else to it: an instruction that is not the frequent case goes to `slow`
+// before it has changed anything, which writes the locals back to vm and
+// returns, and vm_dispatch then executes that instruction in full (or finds
+// that the instruction pointer has run off the code, or reports the error).
+// So nothing here reports an error or runs a collection, except for the
+// primitives OP_PRIM calls.
+//
+// It only runs verified code: every opcode is a known one with all of its
+// operands present, jumps go to instruction boundaries, and the code ends in
+// an OP_COUNT word that goes to `slow` (see vm_registered_code_is_well_formed).
+// Stack bounds are not part of what the verifier checks, so they are checked
+// here.
+//
+// Rules for what follows:
+//   - `code`, `env` and the frame's `bp` mirror vm->code, vm->env and vm->bp,
+//     which are written whenever the locals are. vm->ip, vm->sp and vm->fp
+//     are stale while in the loop; SYNC_ROOTS brings up to date what a
+//     collection looks at, SYNC everything.
+//   - Allocation is by nursery_has_room and the inline allocators, which
+//     then cannot collect.
+
+// The loop is one function with a label per opcode and an indirect jump at
+// the end of each, rather than a switch: each jump then has its own history
+// in the branch predictor. Both compilers vesper supports have the extension.
+
+#define FIX_BOTH(a, b) ((a) & (b) & FIXNUM_TAG)
+// A fixnum's payload shifted to the top of an int32_t: order and signed
+// overflow then agree with those of the value.
+#define FIX_HIGH(v) ((int32_t)((v) << 1))
+#define FIX_FROM_HIGH(h) (((uint32_t)(h) >> 1) | FIXNUM_TAG)
+
+static inline double vm_flonum(unsigned v)
+{
+    union {
+        int64_t i;
+        double d;
+    } u = {.i = CELL_ID(v)};
+    return u.d;
+}
+
+// A flonum or a fixnum as a double.
+static inline bool vm_double_operand(unsigned v, double *out)
+{
+    if (IS_FIXNUM(v)) {
+        *out = FIXNUM_VALUE(v);
+        return true;
+    }
+    if (!IS_INEXACT(v))
+        return false;
+    *out = vm_flonum(v);
+    return true;
+}
+
+// Both operands of + - or a comparison as doubles, at least one of them a
+// flonum.
+static inline bool vm_double_operands(unsigned a, unsigned b, double *x,
+                                      double *y)
+{
+    return !FIX_BOTH(a, b) && vm_double_operand(a, x) &&
+           vm_double_operand(b, y);
+}
+
+// The same for * and /, which exact zero is left out of: times or over a
+// flonum it is exact zero.
+static inline bool vm_double_factors(unsigned a, unsigned b, double *x,
+                                       double *y)
+{
+    return a != MAKE_FIXNUM(0) && b != MAKE_FIXNUM(0) &&
+           vm_double_operands(a, b, x, y);
+}
+
+// An ordinary primitive: vm_apply_special_primitive has nothing to say
+// about it.
+static inline bool vm_is_plain_primitive(unsigned prim_id)
+{
+    switch (prim_id) {
+    case PLIST:
+    case PVALUES:
+    case PVECTOR:
+    case PVECAPPEND:
+    case PINTERACTIONENV:
+        return false;
+    default:
+        return prim_id < PRIM_COUNT &&
+               !(primitive_table[prim_id].flags & PRIM_SPECIAL);
+    }
+}
+
+// eq?: the same object, or two cells for one symbol, integer, character or
+// primitive.
+static inline bool vm_eq(unsigned a, unsigned b)
+{
+    if (a == b)
+        return true;
+    if (IS_FIXNUM(a))
+        return IS_NUM(b) && CELL_ID(b) == FIXNUM_VALUE(a);
+    if (IS_FIXNUM(b))
+        return IS_NUM(a) && CELL_ID(a) == FIXNUM_VALUE(b);
+    if (!IS_CELL(a) || !IS_CELL(b) || CELL_TYPE(a) != CELL_TYPE(b))
+        return false;
+    switch (CELL_TYPE(a)) {
+    case BT_ATOM:
+    case BT_NUM:
+    case BT_CHAR:
+    case BT_FUNCTION:
+    case BT_BUILTIN:
+        return CELL_ID(a) == CELL_ID(b);
+    default:
+        return false;
+    }
+}
+
+// The element vec[idx] of a vector (or, for a record, payload), or NULL if
+// the operands are not a valid vector and a fixnum index in range.
+static inline unsigned *vm_vector_slot(unsigned vec, unsigned idx)
+{
+    if (!IS_VECTOR(vec) || !IS_FIXNUM(idx))
+        return NULL;
+    vector_data *vd = GET_VECTOR_PTR(vec);
+    if (!vector_data_well_formed(vd))
+        return NULL;
+    int32_t i = FIXNUM_VALUE(idx);
+    return i >= 0 && (unsigned)i < vd->len ? &vd->data[i] : NULL;
+}
+
+__attribute__((noinline)) static void vm_run_fast(vm_state *vm)
+{
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winitializer-overrides"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
+#endif
+    static const void *const labels[OP_COUNT + 1] = {
+        [0 ... OP_COUNT] = &&slow,
+        [OP_FIXNUM] = &&op_fixnum,
+        [OP_CONST] = &&op_const,
+        [OP_POP] = &&op_pop,
+        [OP_DUP] = &&op_dup,
+        [OP_LOOKUP_CACHED] = &&op_lookup_cached,
+        [OP_SET_VOID] = &&op_set_void,
+        [OP_CLOSURE] = &&op_closure,
+        [OP_CALL] = &&op_call,
+        [OP_TAILCALL] = &&op_tailcall,
+        [OP_TAILCALL_TRMC] = &&op_tailcall_trmc,
+        [OP_RECURSE] = &&op_recurse,
+        [OP_RETURN] = &&op_return,
+        [OP_RETURN_LOCALS] = &&op_return_locals,
+        [OP_JUMP] = &&op_jump,
+        [OP_JUMPIF] = &&op_jumpif,
+        [OP_JUMPIFNOT] = &&op_jumpifnot,
+        [OP_JUMPIFNULL] = &&op_jumpifnull,
+        [OP_JUMPIFNOTNULL] = &&op_jumpifnotnull,
+        [OP_JUMPIFZERO] = &&op_jumpifzero,
+        [OP_JUMPIFNOTZERO] = &&op_jumpifnotzero,
+        [OP_GUARD_PRIMITIVE] = &&op_guard_primitive,
+        [OP_PRIM] = &&op_prim,
+        [OP_PUSHENV] = &&op_pushenv,
+        [OP_POPENV] = &&op_popenv,
+        [OP_LOCAL_GET] = &&op_local_get,
+        [OP_LOCAL_GET0] = &&op_local_get0,
+        [OP_LOCAL_GET1] = &&op_local_get1,
+        [OP_LOCAL_GET2] = &&op_local_get2,
+        [OP_LOCAL_GET3] = &&op_local_get3,
+        [OP_LOCAL_SET_VOID] = &&op_local_set_void,
+        [OP_RESERVE_LOCALS] = &&op_reserve_locals,
+        [OP_TRMC_INIT] = &&op_trmc_init,
+        [OP_TRMC_APPEND] = &&op_trmc_append,
+        [OP_CAR] = &&op_car,
+        [OP_CDR] = &&op_cdr,
+        [OP_CAAR] = &&op_caar,
+        [OP_CADR] = &&op_cadr,
+        [OP_CDAR] = &&op_cdar,
+        [OP_CDDR] = &&op_cddr,
+        [OP_CONS] = &&op_cons,
+        [OP_LIST1] = &&op_list1,
+        [OP_LIST2] = &&op_list2,
+        [OP_LIST3] = &&op_list3,
+        [OP_SETCAR] = &&op_setcar,
+        [OP_SETCDR] = &&op_setcdr,
+        [OP_NULLP] = &&op_nullp,
+        [OP_PAIRP] = &&op_pairp,
+        [OP_NOT] = &&op_not,
+        [OP_SYMBOLP] = &&op_symbolp,
+        [OP_VECTORP] = &&op_vectorp,
+        [OP_STRINGP] = &&op_stringp,
+        [OP_EQ] = &&op_eq,
+        [OP_ADD1] = &&op_add1,
+        [OP_SUB1] = &&op_sub1,
+        [OP_ZEROP] = &&op_zerop,
+        [OP_ADD] = &&op_add,
+        [OP_SUB] = &&op_sub,
+        [OP_MUL] = &&op_mul,
+        [OP_DIV] = &&op_div,
+        [OP_MOD] = &&op_mod,
+        [OP_LT] = &&op_lt,
+        [OP_GT] = &&op_gt,
+        [OP_LE] = &&op_le,
+        [OP_GE] = &&op_ge,
+        [OP_NUMEQ] = &&op_numeq,
+        [OP_LT_JUMPIFNOT] = &&op_lt_jumpifnot,
+        [OP_GT_JUMPIFNOT] = &&op_gt_jumpifnot,
+        [OP_LE_JUMPIFNOT] = &&op_le_jumpifnot,
+        [OP_GE_JUMPIFNOT] = &&op_ge_jumpifnot,
+        [OP_NUMEQ_JUMPIFNOT] = &&op_numeq_jumpifnot,
+        [OP_VECTORREF] = &&op_vectorref,
+        [OP_VECTORSET] = &&op_vectorset,
+        [OP_VECTORLEN] = &&op_vectorlen,
+        [OP_RECORDOF] = &&op_recordof,
+        [OP_RECORDREF] = &&op_recordref,
+    };
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+    code_object *code = vm->code;
+    unsigned env = vm->env;
+    unsigned *stack = vm->stack;
+    unsigned *limit = stack + vm->stack_cap;
+    unsigned *pc = code->code + vm->ip;
+    unsigned *sp = stack + vm->sp;
+    unsigned *bp = stack + vm->bp;
+    vm_frame *frames = vm->frames;
+    vm_frame *fr = frames + vm->fp;
+
+#define SYNC_ROOTS()                                                           \
+    (vm->sp = (unsigned)(sp - stack), vm->fp = (unsigned)(fr - frames))
+#define SYNC() (SYNC_ROOTS(), vm->ip = (unsigned)(pc - code->code))
+#define NEXT goto *labels[*pc]
+#define SLOW_UNLESS(cond)                                                      \
+    do {                                                                       \
+        if (__builtin_expect(!(cond), 0))                                      \
+            goto slow;                                                         \
+    } while (0)
+#define NEED(n) SLOW_UNLESS(sp - stack >= (n))
+#define ROOM(n) SLOW_UNLESS(limit - sp >= (n))
+// The result of a predicate, which replaces the operands from `result` up;
+// cond finds them there, just above the new top. One that only decides a
+// branch goes straight to it.
+#define PREDICATE_RESULT(size, result, cond)                                   \
+    do {                                                                       \
+        sp = (result);                                                         \
+        bool holds_ = (cond);                                                  \
+        pc += (size);                                                          \
+        if (*pc == OP_JUMPIFNOT) {                                             \
+            pc = holds_ ? pc + 2 : code->code + pc[1];                         \
+            NEXT;                                                              \
+        }                                                                      \
+        *sp++ = holds_ ? CELL_ATOM_TRUE : CELL_ATOM_FALSE;                     \
+        NEXT;                                                                  \
+    } while (0)
+
+    NEXT;
+
+op_fixnum:
+    ROOM(1);
+    *sp++ = pc[1];
+    pc += 2;
+    NEXT;
+
+op_const:
+    // A constant that fits a fixnum was turned into OP_FIXNUM.
+    SLOW_UNLESS(pc[1] < code->const_len);
+    ROOM(1);
+    *sp++ = code->constants[pc[1]];
+    pc += 2;
+    NEXT;
+
+op_pop:
+    NEED(1);
+    sp--;
+    pc++;
+    NEXT;
+
+op_dup:
+    NEED(1);
+    ROOM(1);
+    *sp = sp[-1];
+    sp++;
+    pc++;
+    NEXT;
+
+op_lookup_cached: {
+    // ic_lookup, for an instruction whose cache words have been filled: the
+    // second one is then the name's stamp bucket.
+    ROOM(1);
+    const struct vm_ic_entry *e = &code->ic_entries[pc[2]];
+    unsigned value;
+    if (__builtin_expect((e->env == env || e->outer) &&
+                             e->stamp == env_bind_stamps[pc[3]] + env_gc_epoch,
+                         1))
+        value = car(e->cell);
+    else
+        value = ic_lookup_slow(code, (unsigned)(pc + 2 - code->code), pc[1],
+                               env);
+    if (!IS_FIXNUM(value)) {
+        SLOW_UNLESS(IS_CELL(value) || value == 0);
+        int type = CELL_TYPE(value);
+        if (type == BT_NUM)
+            value = vm_unbox_fixnum_if_possible(value);
+        else
+            SLOW_UNLESS(value != TOK_ERROR && type != BT_BINDING_REF &&
+                        type != BT_UNASSIGNED);
+    }
+    *sp++ = value;
+    pc += 4;
+    NEXT;
+}
+
+op_set_void: {
+    NEED(1);
+    unsigned value = sp[-1];
+    if (IS_FIXNUM(value)) {
+        SLOW_UNLESS(nursery_has_room(1));
+        value = store(FIXNUM_VALUE(value));
+    }
+    unsigned cell =
+        ic_set_cell(code, (unsigned)(pc + 2 - code->code), pc[1], env);
+    SLOW_UNLESS(cell);
+    unsigned old = car(cell);
+    SLOW_UNLESS(!IS_BINDING_REF(old) && !IS_BUILTIN(old));
+    cell_set_car(cell, value);
+    sp--;
+    pc += 4;
+    NEXT;
+}
+
+op_closure: {
+    ROOM(1);
+    SLOW_UNLESS(pc[1] < code->children_len && nursery_has_room(2));
+    code_object *child = code->children[pc[1]];
+    SLOW_UNLESS(child && child->verified);
+    unsigned marker = ctx.nursery_ptr;
+    ctx.nursery_ptr += 2;
+    CELL_TYPE(marker) = BT_CLOSURE;
+    CELL_PTR(marker) = child;
+    init_cons(marker + 1, marker, env);
+    CELL_TYPE(marker + 1) = BT_VMCLOSURE;
+    *sp++ = marker + 1;
+    pc += 2;
+    NEXT;
+}
+
+op_tailcall_trmc:
+    // While nothing is pending this is an ordinary tail call.
+    if (code->trmc_mode != TRMC_MODE_NONE) {
+        unsigned *pending = bp + code->trmc_slot +
+                            (code->trmc_mode == TRMC_MODE_HOLE);
+        SLOW_UNLESS(pending < sp && *pending == 0);
+    }
+op_tailcall:
+    // Outside any frame a tail call pushes one, like OP_CALL.
+    SLOW_UNLESS(fr > frames);
+op_call: {
+    unsigned argc = pc[1];
+    SLOW_UNLESS((size_t)(sp - stack) > argc);
+    unsigned fn = sp[-1];
+    SLOW_UNLESS(vm_is_closure_cell(fn));
+    code_object *callee = GET_CLOSURE_CODE(fn);
+    SLOW_UNLESS(callee && callee->fast_argc == argc);
+    unsigned callee_env = GET_CLOSURE_ENV(fn);
+    unsigned *args = sp - 1 - argc;
+    bool tail = *pc != OP_CALL;
+    if (!tail)
+        SLOW_UNLESS(fr < frames + vm->frames_cap);
+
+    if (callee->use_locals) {
+        sp--;
+    } else {
+        // The parameters live in an environment frame, which holds boxed
+        // integers: one cell per argument, at most one more to box it, and
+        // two for the frame and its link.
+        SLOW_UNLESS(argc <= 64 && nursery_has_room(2 * argc + 2));
+        unsigned list = 0;
+        for (unsigned i = argc; i-- > 0;)
+            list = alloc_cons(ensure_boxed(args[i]), list);
+        list = alloc_cons(callee->constants[callee->params], list);
+        callee_env = alloc_cons(list, callee_env);
+        sp = args;
+        argc = 0;
+    }
+
+    if (tail) {
+        // Drop the caller's locals.
+        if (code->use_locals) {
+            for (unsigned i = 0; i < argc; i++)
+                bp[i] = args[i];
+            sp = bp + argc;
+        }
+        if (callee->use_locals)
+            bp = sp - argc;
+    } else {
+        fr->code = code;
+        fr->ip = (unsigned)(pc + 2 - code->code);
+        fr->bp = (unsigned)(bp - stack);
+        fr->sp = (unsigned)(args - stack);
+        fr->env = env;
+        fr++;
+        if (callee->use_locals)
+            bp = args;
+    }
+    vm->bp = (unsigned)(bp - stack);
+    vm->env = env = callee_env;
+    vm->code = code = callee;
+    pc = callee->code;
+    NEXT;
+}
+
+op_recurse: {
+    // target argc depth: call this very closure again, in place.
+    unsigned argc = pc[2];
+    unsigned depth = pc[3];
+    SLOW_UNLESS((size_t)(sp - stack) > argc);
+    unsigned fn = sp[-1];
+    SLOW_UNLESS(code->use_locals && code->fast_argc == argc &&
+                vm_is_closure_cell(fn) && GET_CLOSURE_CODE(fn) == code);
+    unsigned entry_env = env;
+    for (; depth && IS_PAIR(entry_env); depth--)
+        entry_env = cdr(entry_env);
+    SLOW_UNLESS(!depth && GET_CLOSURE_ENV(fn) == entry_env);
+    unsigned extra = code->trmc_mode == TRMC_MODE_HOLE   ? 2
+                     : code->trmc_mode == TRMC_MODE_FOLD ? 1
+                                                         : 0;
+    unsigned *args = sp - 1 - argc;
+    SLOW_UNLESS(args >= bp && (size_t)(args - bp) >= (size_t)argc + extra);
+    for (unsigned i = 0; i < argc; i++)
+        bp[i] = args[i];
+    sp = bp + argc + extra;
+    vm->env = env = entry_env;
+    pc = code->code + pc[1];
+    NEXT;
+}
+
+op_return:
+    // The value stays on top; nothing of this activation is below it.
+    SLOW_UNLESS(fr > frames);
+    NEED(1);
+    goto pop_frame;
+
+op_return_locals: {
+    SLOW_UNLESS(fr > frames);
+    NEED(1);
+    unsigned value = sp[-1];
+    if (code->trmc_mode != TRMC_MODE_NONE) {
+        unsigned *acc = bp + code->trmc_slot;
+        SLOW_UNLESS(acc + 1 < sp);
+        if (code->trmc_mode == TRMC_MODE_HOLE) {
+            SLOW_UNLESS(acc + 2 < sp);
+            // Close the list built so far, if any, with the value.
+            unsigned last = acc[1];
+            if (last) {
+                SLOW_UNLESS(IS_PAIR(last));
+                cell_set_cdr(last, value);
+                value = acc[0];
+            }
+        } else {
+            SLOW_UNLESS(acc[0] == 0);
+        }
+    }
+    sp = stack + fr[-1].sp;
+    *sp++ = value;
+}
+pop_frame:
+    fr--;
+    vm->code = code = fr->code;
+    vm->env = env = fr->env;
+    vm->bp = fr->bp;
+    bp = stack + fr->bp;
+    pc = code->code + fr->ip;
+    // The pinned driver codes are never verified, and run in vm_dispatch.
+    SLOW_UNLESS(code->verified);
+    NEXT;
+
+op_jump:
+    pc = code->code + pc[1];
+    NEXT;
+
+op_jumpif:
+    NEED(1);
+    pc = IS_FALSE(*--sp) ? pc + 2 : code->code + pc[1];
+    NEXT;
+
+op_jumpifnot:
+    NEED(1);
+    pc = IS_FALSE(*--sp) ? code->code + pc[1] : pc + 2;
+    NEXT;
+
+op_jumpifnull:
+    NEED(1);
+    pc = IS_NIL(*--sp) ? code->code + pc[1] : pc + 2;
+    NEXT;
+
+op_jumpifnotnull:
+    NEED(1);
+    pc = IS_NIL(*--sp) ? pc + 2 : code->code + pc[1];
+    NEXT;
+
+op_jumpifzero:
+    NEED(1);
+    SLOW_UNLESS(IS_FIXNUM(sp[-1]));
+    pc = *--sp == MAKE_FIXNUM(0) ? code->code + pc[1] : pc + 2;
+    NEXT;
+
+op_jumpifnotzero:
+    NEED(1);
+    SLOW_UNLESS(IS_FIXNUM(sp[-1]));
+    pc = *--sp == MAKE_FIXNUM(0) ? pc + 2 : code->code + pc[1];
+    NEXT;
+
+op_guard_primitive:
+    SLOW_UNLESS(env_primitive_guard_stable(pc[2]));
+    pc += 8;
+    NEXT;
+
+op_prim: {
+    // An ordinary primitive, applied as vm_dispatch would.
+    unsigned prim_id = pc[1];
+    unsigned argc = pc[2] & ~PRIM_TAIL_FLAG;
+    SLOW_UNLESS(vm_is_plain_primitive(prim_id));
+    // A call in tail position may have to freeze the accumulator first
+    // (vm_prepare_tailcall).
+    SLOW_UNLESS(!(pc[2] & PRIM_TAIL_FLAG) || code->trmc_mode == TRMC_MODE_NONE);
+    SLOW_UNLESS((size_t)(sp - stack) >= argc);
+    ROOM(1);
+    pc += 3;
+    SYNC();
+    unsigned *argv = sp - argc;
+    if (!(primitive_table[prim_id].flags & PRIM_FIXNUM_ARGS)) {
+        for (unsigned i = 0; i < argc; i++)
+            argv[i] = ensure_boxed(argv[i]);
+    }
+    unsigned result = apply_primitive_argv(prim_id, argc, argv);
+    sp = argv;
+    if (__builtin_expect(result == TOK_ERROR, 0)) {
+        vm->sp = (unsigned)(sp - stack);
+        vm_signal_error(vm, ctx.last_error[0] ? ctx.last_error
+                                             : "primitive error");
+        return;
+    }
+    env = vm->env; // moved, if there was a collection
+    *sp++ = result;
+    NEXT;
+}
+
+op_pushenv: {
+    SLOW_UNLESS(nursery_has_room(2));
+    vm->env = env = alloc_cons(alloc_cons(0, 0), env);
+    pc++;
+    NEXT;
+}
+
+op_popenv:
+    SLOW_UNLESS(env && vm->letrec_depth == 0);
+    vm->env = env = cdr(env);
+    pc++;
+    NEXT;
+
+op_local_get0:
+    SLOW_UNLESS(bp < sp && sp < limit);
+    *sp++ = bp[0];
+    pc++;
+    NEXT;
+
+op_local_get1:
+    SLOW_UNLESS(bp + 1 < sp && sp < limit);
+    *sp++ = bp[1];
+    pc++;
+    NEXT;
+
+op_local_get2:
+    SLOW_UNLESS(bp + 2 < sp && sp < limit);
+    *sp++ = bp[2];
+    pc++;
+    NEXT;
+
+op_local_get3:
+    SLOW_UNLESS(bp + 3 < sp && sp < limit);
+    *sp++ = bp[3];
+    pc++;
+    NEXT;
+
+op_local_get:
+    SLOW_UNLESS(bp + pc[1] < sp && sp < limit);
+    *sp = bp[pc[1]];
+    sp++;
+    pc += 2;
+    NEXT;
+
+op_local_set_void:
+    SLOW_UNLESS(bp + pc[1] < sp - 1);
+    bp[pc[1]] = *--sp;
+    pc += 2;
+    NEXT;
+
+op_reserve_locals: {
+    unsigned n = pc[1];
+    SLOW_UNLESS((size_t)(limit - sp) >= n);
+    for (unsigned i = 0; i < n; i++)
+        *sp++ = 0;
+    pc += 2;
+    NEXT;
+}
+
+op_trmc_init:
+    ROOM(2);
+    *sp++ = 0;
+    if (code->trmc_mode == TRMC_MODE_HOLE)
+        *sp++ = 0;
+    pc++;
+    NEXT;
+
+op_trmc_append: {
+    unsigned *acc = bp + code->trmc_slot;
+    SLOW_UNLESS(acc + 2 < sp && nursery_has_room(1));
+    unsigned last = acc[1];
+    SLOW_UNLESS(last == 0 || IS_PAIR(last));
+    unsigned cell = alloc_cons(*--sp, 0);
+    if (last)
+        cell_set_cdr(last, cell);
+    else
+        acc[0] = cell;
+    acc[1] = cell;
+    pc++;
+    NEXT;
+}
+
+op_car:
+    NEED(1);
+    SLOW_UNLESS(IS_PAIR(sp[-1]));
+    sp[-1] = car(sp[-1]);
+    pc++;
+    NEXT;
+
+op_cdr:
+    NEED(1);
+    SLOW_UNLESS(IS_PAIR(sp[-1]));
+    sp[-1] = cdr(sp[-1]);
+    pc++;
+    NEXT;
+
+#define CXR(outer, inner)                                                      \
+    do {                                                                       \
+        NEED(1);                                                               \
+        SLOW_UNLESS(IS_PAIR(sp[-1]));                                          \
+        unsigned pair_ = inner(sp[-1]);                                        \
+        SLOW_UNLESS(IS_PAIR(pair_));                                           \
+        sp[-1] = outer(pair_);                                                 \
+        pc++;                                                                  \
+        NEXT;                                                                  \
+    } while (0)
+op_caar:
+    CXR(car, car);
+op_cadr:
+    CXR(car, cdr);
+op_cdar:
+    CXR(cdr, car);
+op_cddr:
+    CXR(cdr, cdr);
+#undef CXR
+
+op_cons:
+    NEED(2);
+    SLOW_UNLESS(nursery_has_room(1));
+    sp[-2] = alloc_cons(sp[-2], sp[-1]);
+    sp--;
+    pc++;
+    NEXT;
+
+op_list1:
+    NEED(1);
+    SLOW_UNLESS(nursery_has_room(1));
+    sp[-1] = alloc_cons(sp[-1], 0);
+    pc++;
+    NEXT;
+
+op_list2:
+    NEED(2);
+    SLOW_UNLESS(nursery_has_room(2));
+    sp[-2] = alloc_cons(sp[-2], alloc_cons(sp[-1], 0));
+    sp--;
+    pc++;
+    NEXT;
+
+op_list3:
+    NEED(3);
+    SLOW_UNLESS(nursery_has_room(3));
+    sp[-3] = alloc_cons(sp[-3], alloc_cons(sp[-2], alloc_cons(sp[-1], 0)));
+    sp -= 2;
+    pc++;
+    NEXT;
+
+op_setcar:
+    NEED(2);
+    SLOW_UNLESS(IS_PAIR(sp[-2]) && !IS_FIXNUM(sp[-1]));
+    cell_set_car(sp[-2], sp[-1]);
+    sp--;
+    sp[-1] = CELL_UNSPECIFIC;
+    pc++;
+    NEXT;
+
+op_setcdr:
+    NEED(2);
+    SLOW_UNLESS(IS_PAIR(sp[-2]) && !IS_FIXNUM(sp[-1]));
+    cell_set_cdr(sp[-2], sp[-1]);
+    sp--;
+    sp[-1] = CELL_UNSPECIFIC;
+    pc++;
+    NEXT;
+
+op_nullp:
+    NEED(1);
+    PREDICATE_RESULT(1, sp - 1, IS_NIL(*sp));
+
+op_pairp:
+    NEED(1);
+    PREDICATE_RESULT(1, sp - 1, IS_PAIR(*sp));
+
+op_not:
+    NEED(1);
+    PREDICATE_RESULT(1, sp - 1, IS_FALSE(*sp));
+
+op_symbolp:
+    NEED(1);
+    PREDICATE_RESULT(1, sp - 1, IS_SYMBOL(*sp));
+
+op_vectorp:
+    NEED(1);
+    PREDICATE_RESULT(1, sp - 1, IS_VECTOR(*sp));
+
+op_stringp:
+    NEED(1);
+    PREDICATE_RESULT(1, sp - 1, IS_STRING(*sp));
+
+op_eq:
+    NEED(2);
+    PREDICATE_RESULT(1, sp - 2, vm_eq(sp[0], sp[1]));
+
+op_add1: {
+    int32_t sum;
+    NEED(1);
+    SLOW_UNLESS(IS_FIXNUM(sp[-1]) &&
+                !__builtin_add_overflow(FIX_HIGH(sp[-1]), 2, &sum));
+    sp[-1] = FIX_FROM_HIGH(sum);
+    pc++;
+    NEXT;
+}
+
+op_sub1: {
+    int32_t difference;
+    NEED(1);
+    SLOW_UNLESS(IS_FIXNUM(sp[-1]) &&
+                !__builtin_sub_overflow(FIX_HIGH(sp[-1]), 2, &difference));
+    sp[-1] = FIX_FROM_HIGH(difference);
+    pc++;
+    NEXT;
+}
+
+op_zerop:
+    NEED(1);
+    SLOW_UNLESS(IS_FIXNUM(sp[-1]));
+    PREDICATE_RESULT(1, sp - 1, *sp == MAKE_FIXNUM(0));
+
+// + and -: fixnums, or doubles.
+#define ADDITIVE(overflows, op)                                                \
+    do {                                                                       \
+        NEED(2);                                                               \
+        unsigned a_ = sp[-2], b_ = sp[-1];                                     \
+        int32_t high_;                                                         \
+        double x_, y_;                                                         \
+        if (__builtin_expect(FIX_BOTH(a_, b_) &&                               \
+                                 !overflows(FIX_HIGH(a_), FIX_HIGH(b_), &high_), \
+                             1)) {                                             \
+            sp[-2] = FIX_FROM_HIGH(high_);                                     \
+        } else {                                                               \
+            SLOW_UNLESS(vm_double_operands(a_, b_, &x_, &y_) &&                \
+                        nursery_has_room(1));                                  \
+            sp[-2] = store_inexact(x_ op y_);                                  \
+        }                                                                      \
+        sp--;                                                                  \
+        pc++;                                                                  \
+        NEXT;                                                                  \
+    } while (0)
+op_add:
+    ADDITIVE(__builtin_add_overflow, +);
+op_sub:
+    ADDITIVE(__builtin_sub_overflow, -);
+#undef ADDITIVE
+
+op_mul: {
+    NEED(2);
+    unsigned a = sp[-2], b = sp[-1];
+    double x, y;
+    if (__builtin_expect(FIX_BOTH(a, b), 1)) {
+        int64_t product = (int64_t)FIXNUM_VALUE(a) * FIXNUM_VALUE(b);
+        SLOW_UNLESS(FITS_FIXNUM(product));
+        sp[-2] = MAKE_FIXNUM((int32_t)product);
+    } else {
+        SLOW_UNLESS(vm_double_factors(a, b, &x, &y) && nursery_has_room(1));
+        sp[-2] = store_inexact(x * y);
+    }
+    sp--;
+    pc++;
+    NEXT;
+}
+
+op_div: {
+    NEED(2);
+    double x, y;
+    SLOW_UNLESS(vm_double_factors(sp[-2], sp[-1], &x, &y) && y != 0 &&
+                nursery_has_room(1));
+    sp[-2] = store_inexact(x / y);
+    sp--;
+    pc++;
+    NEXT;
+}
+
+op_mod: {
+    NEED(2);
+    unsigned a = sp[-2], b = sp[-1];
+    SLOW_UNLESS(FIX_BOTH(a, b) && b != MAKE_FIXNUM(0));
+    int32_t divisor = FIXNUM_VALUE(b);
+    int32_t r = FIXNUM_VALUE(a) % divisor;
+    if (r != 0 && (r ^ divisor) < 0)
+        r += divisor;
+    sp[-2] = MAKE_FIXNUM(r);
+    sp--;
+    pc++;
+    NEXT;
+}
+
+// A comparison: `holds` is set from fixnums or doubles.
+#define COMPARE(op)                                                            \
+    do {                                                                       \
+        NEED(2);                                                               \
+        unsigned a_ = sp[-2], b_ = sp[-1];                                     \
+        if (__builtin_expect(FIX_BOTH(a_, b_), 1)) {                           \
+            holds = FIX_HIGH(a_) op FIX_HIGH(b_);                              \
+        } else {                                                               \
+            double x_, y_;                                                     \
+            SLOW_UNLESS(vm_double_operands(a_, b_, &x_, &y_));                 \
+            holds = x_ op y_;                                                  \
+        }                                                                      \
+    } while (0)
+#define COMPARE_OPCODES(name, op)                                              \
+    op_##name:                                                                 \
+    {                                                                          \
+        bool holds;                                                            \
+        COMPARE(op);                                                           \
+        PREDICATE_RESULT(1, sp - 2, holds);                                    \
+    }                                                                          \
+    op_##name##_jumpifnot:                                                     \
+    {                                                                          \
+        bool holds;                                                            \
+        COMPARE(op);                                                           \
+        sp -= 2;                                                               \
+        pc = holds ? pc + 2 : code->code + pc[1];                              \
+        NEXT;                                                                  \
+    }
+COMPARE_OPCODES(lt, <)
+COMPARE_OPCODES(gt, >)
+COMPARE_OPCODES(le, <=)
+COMPARE_OPCODES(ge, >=)
+COMPARE_OPCODES(numeq, ==)
+#undef COMPARE_OPCODES
+#undef COMPARE
+
+op_vectorref: {
+    NEED(2);
+    const unsigned *slot = vm_vector_slot(sp[-2], sp[-1]);
+    SLOW_UNLESS(slot);
+    sp[-2] = vm_unbox_fixnum_if_possible(*slot);
+    sp--;
+    pc++;
+    NEXT;
+}
+
+op_vectorset: {
+    NEED(3);
+    unsigned *slot = vm_vector_slot(sp[-3], sp[-2]);
+    SLOW_UNLESS(slot);
+    unsigned value = sp[-1];
+    if (IS_FIXNUM(value)) {
+        SLOW_UNLESS(nursery_has_room(1));
+        value = store(FIXNUM_VALUE(value));
+    }
+    write_barrier(sp[-3], value);
+    *slot = value;
+    sp -= 2;
+    sp[-1] = CELL_UNSPECIFIC;
+    pc++;
+    NEXT;
+}
+
+op_vectorlen: {
+    NEED(1);
+    SLOW_UNLESS(IS_VECTOR(sp[-1]));
+    const vector_data *vd = GET_VECTOR_PTR(sp[-1]);
+    SLOW_UNLESS(vector_data_well_formed(vd) && vd->len <= FIXNUM_MAX);
+    sp[-1] = MAKE_FIXNUM(vd->len);
+    pc++;
+    NEXT;
+}
+
+op_recordof:
+    NEED(2);
+    PREDICATE_RESULT(1, sp - 2, record_of_type(sp[0], sp[1]));
+
+op_recordref: {
+    NEED(4);
+    unsigned rec = sp[-4], idx = sp[-2];
+    SLOW_UNLESS(IS_FIXNUM(idx) && record_of_type(rec, sp[-3]));
+    const vector_data *vd = GET_VECTOR_PTR(rec);
+    int32_t i = FIXNUM_VALUE(idx);
+    SLOW_UNLESS(i >= 0 && (unsigned)i < vd->len - RECORD_FIELDS_START);
+    sp -= 3;
+    sp[-1] = vm_unbox_fixnum_if_possible(vd->data[RECORD_FIELDS_START + i]);
+    pc++;
+    NEXT;
+}
+
+slow:
+    SYNC();
+#undef SYNC_ROOTS
+#undef SYNC
+#undef NEXT
+#undef SLOW_UNLESS
+#undef NEED
+#undef ROOM
+#undef PREDICATE_RESULT
+}
+
 static unsigned vm_dispatch(vm_state *vm)
 {
     // Register VM with GC system. Link to the suspended enclosing VM so the
@@ -2604,6 +3590,12 @@ static unsigned vm_dispatch(vm_state *vm)
     active_vm = vm;
 
     while (vm->running) {
+        if (vm->code && vm->code->verified && vm->ip <= vm->code->code_len) {
+            vm_run_fast(vm);
+            if (vm->error)
+                goto vm_dispatch_error;
+        }
+
         if (!vm->code) {
             VM_ERROR(vm, "null code object");
             break;
@@ -2636,7 +3628,12 @@ static unsigned vm_dispatch(vm_state *vm)
             continue;
         }
 
-        if (op == OP_LOOKUP) {
+        if (op == OP_FIXNUM) {
+            vm_push(vm, vm->code->code[vm->ip++]);
+            goto vm_dispatch_error;
+        }
+
+        if (op == OP_LOOKUP || op == OP_LOOKUP_CACHED) {
             int64_t sym_id = vm->code->code[vm->ip];
             unsigned cache_word = vm->ip + 1;
             vm->ip += 3;
@@ -3513,33 +4510,7 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned a, b;
             if (!vm_pop2(vm, &a, &b))
                 break;
-            // eq? must compare CELL_ID for atoms/numbers, cell index for others
-            bool eq = false;
-            if (a == b) {
-                // Handles fixnum==fixnum and cell==cell
-                eq = true;
-            } else if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
-                eq = false; // Different fixnums (same-value caught above)
-            } else if (IS_FIXNUM(a)) {
-                // Fixnum vs cell: eq? if cell is BT_NUM with same value
-                eq = IS_NUM(b) && CELL_ID(b) == (int64_t)FIXNUM_VALUE(a);
-            } else if (IS_FIXNUM(b)) {
-                eq = IS_NUM(a) && CELL_ID(a) == (int64_t)FIXNUM_VALUE(b);
-            } else if (IS_CELL(a) && IS_CELL(b) &&
-                       CELL_TYPE(a) == CELL_TYPE(b)) {
-                switch (CELL_TYPE(a)) {
-                case BT_ATOM:
-                case BT_NUM:
-                case BT_CHAR:
-                case BT_FUNCTION:
-                case BT_BUILTIN:
-                    eq = (CELL_ID(a) == CELL_ID(b));
-                    break;
-                default:
-                    break;
-                }
-            }
-            vm->stack[vm->sp++] = eq ? ctx.atom_true : ctx.atom_false;
+            vm->stack[vm->sp++] = vm_eq(a, b) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 
@@ -3551,8 +4522,6 @@ static unsigned vm_dispatch(vm_state *vm)
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int64_t sum = (int64_t)FIXNUM_VALUE(a) + (int64_t)FIXNUM_VALUE(b);
                 vm_push_integer_result_in_freed_slot(vm, sum);
-                // Quicken: next time, skip type checks
-                vm->code->code[vm->ip - 1] = OP_ADD_INT;
                 break;
             }
             int64_t left, right, sum;
@@ -3577,7 +4546,6 @@ static unsigned vm_dispatch(vm_state *vm)
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int64_t diff = (int64_t)FIXNUM_VALUE(a) - (int64_t)FIXNUM_VALUE(b);
                 vm_push_integer_result_in_freed_slot(vm, diff);
-                vm->code->code[vm->ip - 1] = OP_SUB_INT;
                 break;
             }
             int64_t left, right, diff;
@@ -3602,7 +4570,6 @@ static unsigned vm_dispatch(vm_state *vm)
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 int64_t prod = (int64_t)FIXNUM_VALUE(a) * (int64_t)FIXNUM_VALUE(b);
                 vm_push_integer_result_in_freed_slot(vm, prod);
-                vm->code->code[vm->ip - 1] = OP_MUL_INT;
                 break;
             }
             int64_t left, right, product;
@@ -4131,79 +5098,6 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
-        // Quickened (type-specialized) arithmetic — assume fixnum operands
-        case OP_ADD_INT: {
-            unsigned a, b;
-            if (!vm_pop2(vm, &a, &b))
-                break;
-            if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
-                int64_t sum = (int64_t)FIXNUM_VALUE(a) + (int64_t)FIXNUM_VALUE(b);
-                vm_push_integer_result_in_freed_slot(vm, sum);
-            } else {
-                // Deopt: rewrite back to generic and re-execute
-                vm_deopt_binary_op(vm, OP_ADD, 1);
-                continue;
-            }
-            break;
-        }
-        case OP_SUB_INT: {
-            unsigned a, b;
-            if (!vm_pop2(vm, &a, &b))
-                break;
-            if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
-                int64_t diff = (int64_t)FIXNUM_VALUE(a) - (int64_t)FIXNUM_VALUE(b);
-                vm_push_integer_result_in_freed_slot(vm, diff);
-            } else {
-                vm_deopt_binary_op(vm, OP_SUB, 1);
-                continue;
-            }
-            break;
-        }
-        case OP_MUL_INT: {
-            unsigned a, b;
-            if (!vm_pop2(vm, &a, &b))
-                break;
-            if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
-                int64_t prod = (int64_t)FIXNUM_VALUE(a) * (int64_t)FIXNUM_VALUE(b);
-                vm_push_integer_result_in_freed_slot(vm, prod);
-            } else {
-                vm_deopt_binary_op(vm, OP_MUL, 1);
-                continue;
-            }
-            break;
-        }
-
-        // Quickened compare+branch — assume fixnum operands
-        case OP_LT_INT_JUMPIFNOT: {
-            unsigned target = vm->code->code[vm->ip++];
-            unsigned a, b;
-            if (!vm_pop2(vm, &a, &b))
-                break;
-            if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
-                if (vm_fixnum_order_key(a) >= vm_fixnum_order_key(b))
-                    vm->ip = target;
-            } else {
-                // Deopt: rewrite and re-execute
-                vm_deopt_binary_op(vm, OP_LT_JUMPIFNOT, 2);
-                continue;
-            }
-            break;
-        }
-        case OP_NUMEQ_INT_JUMPIFNOT: {
-            unsigned target = vm->code->code[vm->ip++];
-            unsigned a, b;
-            if (!vm_pop2(vm, &a, &b))
-                break;
-            if (__builtin_expect(IS_FIXNUM(a) && IS_FIXNUM(b), 1)) {
-                if (a != b)
-                    vm->ip = target;
-            } else {
-                vm_deopt_binary_op(vm, OP_NUMEQ_JUMPIFNOT, 2);
-                continue;
-            }
-            break;
-        }
-
         // Fused compare-and-branch
         case OP_NUMEQ_JUMPIFNOT: {
             unsigned target = vm->code->code[vm->ip++];
@@ -4213,7 +5107,6 @@ static unsigned vm_dispatch(vm_state *vm)
             bool eq;
             if (IS_FIXNUM(a) && IS_FIXNUM(b)) {
                 eq = (a == b);
-                vm->code->code[vm->ip - 2] = OP_NUMEQ_INT_JUMPIFNOT;
             } else {
                 unsigned result = vm_compare_numbers(&a, &b, CMP_EQ);
                 if (result == TOK_ERROR)
@@ -4239,8 +5132,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 unsigned va = vm_fixnum_order_key(a);
                 unsigned vb = vm_fixnum_order_key(b);
                 switch (op) {
-                case OP_LT_JUMPIFNOT: cond = (va < vb);
-                    vm->code->code[vm->ip - 2] = OP_LT_INT_JUMPIFNOT; break;
+                case OP_LT_JUMPIFNOT: cond = (va < vb); break;
                 case OP_GT_JUMPIFNOT: cond = (va > vb); break;
                 case OP_LE_JUMPIFNOT: cond = (va <= vb); break;
                 case OP_GE_JUMPIFNOT: cond = (va >= vb); break;

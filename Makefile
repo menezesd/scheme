@@ -33,7 +33,7 @@ UBSAN_CFLAGS = $(DEBUG_CFLAGS) -fsanitize=undefined
 UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
 .PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-unicode-grapheme test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
-        lint test-fuzz test-lineedit
+        lint test-fuzz test-lineedit bench
 
 all: $(TARGET)
 
@@ -469,6 +469,10 @@ test-lineedit: $(TARGET)
 # Run all tests, including the UBSan-only smoke path that works on macOS
 # systems where ASan can hang before main.
 test-all: lint test test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
+
+# Time the programs in bench/; see bench/run.py for comparing two builds.
+bench: $(TARGET)
+	@python3 bench/run.py
 
 clean:
 	rm -f $(OBJS) $(DEBUG_OBJS) $(SAN_OBJS) $(UBSAN_OBJS) $(TARGET) \

@@ -11232,6 +11232,110 @@
             (integ-set-report (lambda () (integ-set-car 1)))))
 
 ;;; ============================================================================
+;;; The VM's fast paths (vm.c, vm_run_fast) against the general operations
+;;; ============================================================================
+
+;; Each procedure runs often enough to be in its fast path, then meets an
+;; operand that is not the common case.
+(define (fast-warm f . args) (do ((i 0 (+ i 1))) ((= i 20)) (apply f args)))
+(define (fast-add a b) (+ a b))
+(define (fast-sub a b) (- a b))
+(define (fast-mul a b) (* a b))
+(define (fast-div a b) (/ a b))
+(define (fast-mod a b) (modulo a b))
+(define (fast-inc a) (+ a 1))
+(define (fast-dec a) (- a 1))
+(define (fast-cmp a b)
+  (list (if (< a b) 1 0) (if (> a b) 1 0) (if (<= a b) 1 0) (if (>= a b) 1 0)
+        (if (= a b) 1 0) (< a b) (not (= a b))))
+(fast-warm fast-add 1 2)
+(fast-warm fast-sub 1 2)
+(fast-warm fast-mul 3 2)
+(fast-warm fast-mod 7 2)
+(fast-warm fast-inc 7)
+(fast-warm fast-dec 7)
+(fast-warm fast-cmp 1 2)
+(define fast-max 1073741823) ; the VM's fixnums are 31 bits wide
+(define fast-min -1073741824)
+
+(test "arithmetic carries past the fixnum range and back"
+      '(1073741824 -1073741825 1073741823 -1073741824 2147483646 -2147483648
+        1152921502459363329 1152921504606846976 1073741824 1073741824
+        -1073741825)
+      (list (fast-inc fast-max) (fast-dec fast-min)
+            (fast-dec (fast-inc fast-max)) (fast-inc (fast-dec fast-min))
+            (fast-add fast-max fast-max) (fast-add fast-min fast-min)
+            (fast-mul fast-max fast-max) (fast-mul fast-min fast-min)
+            (fast-sub 0 fast-min) (fast-mul fast-min -1)
+            (fast-sub fast-min 1)))
+(test "arithmetic past 64 bits after a warm loop"
+      '(9223372036854775808 -9223372036854775809 4611686018427387904)
+      (list (fast-inc 9223372036854775807) (fast-dec -9223372036854775808)
+            (fast-mul 2147483648 2147483648)))
+(test "flonum and mixed operands"
+      '(3.5 -.5 3. .5 .25 -1.5 2.5)
+      (list (fast-add 1 2.5) (fast-sub 2 2.5) (fast-mul 1.5 2) (fast-div 1. 2)
+            (fast-div 1 4.) (fast-dec -.5) (fast-inc 1.5)))
+(test "exact zero with a flonum operand"
+      (list (+ 0 -0.) (- 0 0.) (* 0 1.5) (* 1.5 0) (/ 0 1.5))
+      (list (fast-add 0 -0.) (fast-sub 0 0.) (fast-mul 0 1.5)
+            (fast-mul 1.5 0) (fast-div 0 1.5)))
+(test "comparisons of mixed operands"
+      '((1 0 1 0 0 #t #t) (0 1 0 1 0 #f #t) (0 0 1 1 1 #f #f)
+        (1 0 1 0 0 #t #t) (0 0 0 0 0 #f #t) (1 0 1 0 0 #t #t))
+      (list (fast-cmp 0 .5) (fast-cmp 2 1.5) (fast-cmp 2. 2)
+            (fast-cmp fast-max 1e10) (fast-cmp (/ 0. 0.) 1)
+            (fast-cmp 9007199254740992. 9007199254740993)))
+(test "modulo signs" '(1 1 -1 -1 0 0)
+      (list (fast-mod 7 2) (fast-mod -7 2) (fast-mod 7 -2) (fast-mod -7 -2)
+            (fast-mod 6 -2) (fast-mod 0 5)))
+
+(define (fast-message thunk)
+  (call/cc (lambda (k)
+             (with-exception-handler
+              (lambda (e) (k (condition/report-string e))) thunk))))
+(define (fast-kinds v i) (vector-ref v i))
+(define (fast-walk l) (car (cdr l)))
+(define (fast-two a b) (list a b))
+(fast-warm fast-kinds (vector 1 2) 1)
+(fast-warm fast-walk '(1 2))
+(fast-warm fast-two 1 2)
+(test "a warm instruction still reports a bad operand"
+      '("The object (), passed as the first argument to cdr, is not the correct type."
+        "The object 2, passed as the second argument to vector-ref, is not in the correct range."
+        "The object -1, passed as the second argument to vector-ref, is not in the correct range."
+        "The object a, passed as the first argument to integer-add, is not the correct type."
+        "The object 0, passed as the second argument to integer-remainder, is not in the correct range.")
+      (list (fast-message (lambda () (fast-walk '())))
+            (fast-message (lambda () (fast-kinds (vector 1 2) 2)))
+            (fast-message (lambda () (fast-kinds (vector 1 2) -1)))
+            (fast-message (lambda () (fast-inc 'a)))
+            (fast-message (lambda () (fast-mod 1 0)))))
+(test "a warm call still checks the argument count" 'caught
+      (call/cc (lambda (k)
+                 (with-exception-handler
+                  (lambda (e) (k 'caught))
+                  (lambda () (apply fast-two '(1 2 3)))))))
+
+;; Locals, captured variables and accumulators through deep recursion.
+(define (fast-depth n) (if (= n 0) 0 (+ 1 (fast-depth (- n 1)))))
+(test "recursion beyond the initial stacks" 50000 (fast-depth 50000))
+(define (fast-build n) (if (= n 0) '() (cons (* n 1.5) (fast-build (- n 1)))))
+(test "a list built across collections" 30000150000.
+      (begin (fast-build 200000) (fold-left + 0. (fast-build 200000))))
+
+;; A name redefined while the code calling it is warm.
+(define (fast-callee x) (* x 2))
+(define (fast-caller n)
+  (let loop ((i 0) (acc '()))
+    (cond ((= i n) (reverse acc))
+          (else
+           (if (= i 3) (set! fast-callee (lambda (x) (list x))))
+           (loop (+ i 1) (cons (fast-callee i) acc))))))
+(test "a procedure assigned inside a warm loop" '(0 2 4 (3) (4))
+      (fast-caller 5))
+
+;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================
 

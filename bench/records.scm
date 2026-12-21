@@ -1,0 +1,27 @@
+; define-record-type accessors, a binary tree, and a tiny interpreter.
+(define-record-type node (make-node key left right) node?
+  (key node-key) (left node-left set-node-left!) (right node-right set-node-right!))
+(define (insert! t k)
+  (if (< k (node-key t))
+      (if (node-left t) (insert! (node-left t) k) (set-node-left! t (make-node k #f #f)))
+      (if (node-right t) (insert! (node-right t) k) (set-node-right! t (make-node k #f #f)))))
+(define (depth t) (if t (+ 1 (max (depth (node-left t)) (depth (node-right t)))) 0))
+(define (build n)
+  (let ((root (make-node 32768 #f #f)))
+    (let loop ((i 0) (s 12345))
+      (if (= i n) root
+          (begin (insert! root s) (loop (+ i 1) (modulo (+ (* s 25173) 13849) 65536)))))))
+(write (depth (build 50000)))
+(newline)
+(define (evl e env)
+  (cond ((symbol? e) (cdr (assq e env)))
+        ((not (pair? e)) e)
+        (else
+         (case (car e)
+           ((if) (if (evl (cadr e) env) (evl (caddr e) env) (evl (cadddr e) env)))
+           ((lambda) (lambda args (evl (caddr e) (append (map cons (cadr e) args) env))))
+           (else (apply (evl (car e) env) (map (lambda (x) (evl x env)) (cdr e))))))))
+(define genv (list (cons '+ +) (cons '- -) (cons '< <)))
+(write (evl '((lambda (f) (f f 20)) (lambda (f n) (if (< n 2) n (+ (f f (- n 1)) (f f (- n 2))))))
+            genv))
+(newline)

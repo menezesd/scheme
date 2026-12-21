@@ -48,6 +48,7 @@ make test-gcstress # Run a workload under forced collections in both engines
 make test-diff # Compare semantic probes, in both engines, against MIT Scheme (skipped without mit-scheme)
 make test-sanitize # Run bounded AddressSanitizer/UBSan smoke tests
 make test-ubsan # Run bounded UBSan-only smoke tests
+make bench    # Time the programs in bench/
 make test-all # Run every test target above except test-sanitize
 make clean    # Remove build artifacts
 make unicode-tables # Download the Unicode 15.1 data files and regenerate the tables
@@ -575,7 +576,8 @@ Key optimizations:
 - Constant folding for pure operations
 - Inline caches for variable lookup, and side indexes for large frames
 - Parameters kept on the VM stack when no closure can capture them
-- Fixnum arithmetic and comparisons quickened in place on first use
+- A threaded inner loop for the common case of the common instructions, with
+  its registers in C locals; everything else falls back to one general switch
 - Tail call optimization via dedicated TAILCALL opcode, and loops for
   recursion in tail position modulo `cons`/`append`
 
@@ -637,6 +639,18 @@ Runs eight test suites:
 - `test_pattern` - Compiled `syntax-rules` patterns
 - `test_unicode_norm` - Normalization against Unicode's NormalizationTest.txt
 - `test_unicode_case` - Case mapping and character properties
+
+### Benchmarks
+
+```bash
+make bench
+bench/run.py --against ../old/vesper fib sort  # compare two builds
+bench/run.py --mit                             # and with MIT's interpreter
+```
+
+`bench/` holds small programs that each stress one part of the system.
+`--against` alternates runs of the two binaries, so that a change in the
+machine's speed affects both alike, and reports any difference in output.
 
 ## Configuration
 

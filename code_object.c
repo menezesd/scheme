@@ -245,6 +245,7 @@ code_object *code_new(void)
     if (!c)
         return NULL;
 
+    code_unverify(c);
     c->code_cap = 64;
     c->code = checked_malloc_array(c->code_cap, sizeof(unsigned));
     if (!c->code) {
@@ -294,7 +295,7 @@ void code_emit(code_object *code, unsigned instr)
 {
     if (!code)
         lisp_panic("code_emit: null code object");
-    code->verified = false;
+    code_unverify(code);
     if (code->code_len >= code->code_cap) {
         unsigned new_cap =
             checked_grow_capacity(code->code_cap, sizeof(unsigned),
@@ -434,7 +435,7 @@ void code_patch(code_object *code, unsigned pos, unsigned val)
         lisp_panic("code_patch: position out of bounds");
     if (code->code[pos] == val)
         return;
-    code->verified = false;
+    code_unverify(code);
     code->code[pos] = val;
 }
 
@@ -458,7 +459,7 @@ void code_truncate(code_object *code, unsigned code_len, unsigned children_len)
         children_len > code->children_len)
         lisp_panic("code_truncate: length out of bounds");
     if (code_len != code->code_len)
-        code->verified = false;
+        code_unverify(code);
     code->code_len = code_len;
     // Keep the line at the truncation point for replacement instructions.
     code_source *src = code->source;

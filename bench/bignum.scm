@@ -1,0 +1,25 @@
+; Bignum arithmetic: factorials, fibonacci, digits of pi and e, printing.
+(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))
+(define (digits n) (string-length (number->string n)))
+(write (digits (fact 3000)))
+(newline)
+(define (fibo n) (let loop ((a 0) (b 1) (i 0)) (if (= i n) a (loop b (+ a b) (+ i 1)))))
+(write (digits (fibo 40000)))
+(newline)
+(define (pi-digits n)
+  (let loop ((q 1) (r 0) (t 1) (k 1) (m 3) (x 3) (count 0) (acc 0))
+    (if (= count n)
+        acc
+        (if (< (+ (* 4 q) (- r t)) (* m t))
+            (loop (* 10 q) (* 10 (- r (* m t))) t k
+                  (- (quotient (* 10 (+ (* 3 q) r)) t) (* 10 m)) x
+                  (+ count 1) (+ acc m))
+            (loop (* q k) (* (+ (* 2 q) r) x) (* t x) (+ k 1)
+                  (quotient (+ (* q (+ (* 7 k) 2)) (* r x)) (* t x)) (+ x 2)
+                  count acc)))))
+(write (pi-digits 700))
+(newline)
+(write (modulo (expt 7 20000) 1000007))
+(newline)
+(write (exact->inexact (let loop ((i 1) (s 0)) (if (= i 600) s (loop (+ i 1) (+ s (/ 1 i)))))))
+(newline)

@@ -426,6 +426,10 @@ typedef struct {
     // Generational GC state
     unsigned nursery_start; // Start of nursery region
     unsigned nursery_ptr;   // Next free cell in nursery (bump pointer)
+    // Inline allocation (context.h) may bump nursery_ptr up to here: the end
+    // of the nursery, or 0 while every allocation has to go through alloc()
+    // - before the heap exists, during a collection, under GC stress.
+    unsigned nursery_limit;
     uint8_t *
         card_table; // Card table for write barrier (1 byte per CARD_SIZE cells)
     unsigned minor_gc_count; // Statistics: number of minor GCs
@@ -1036,8 +1040,8 @@ static inline int32_t FIXNUM_VALUE(unsigned v)
 // Values are either tagged fixnums or indexes into the two semispaces.  Keep
 // this range check in the common type predicate so malformed external values
 // cannot turn into out-of-bounds heap dereferences through IS_PAIR/IS_ATOM.
-#define IS_CELL(c)                                                            \
-    ((c) != 0 && (c) < 2u * SEMISPACE_SIZE && !IS_FIXNUM(c))
+// A fixnum's tag bit puts it above every index.
+#define IS_CELL(c) ((c) != 0 && (c) < 2u * SEMISPACE_SIZE)
 #define IS_PAIR(c) (IS_CELL(c) && CELL_TYPE(c) == BT_CONS)
 #define IS_ATOM(c) (IS_CELL(c) && CELL_TYPE(c) == BT_ATOM)
 // Booleans are reserved atoms with private atom-table slots. They are never

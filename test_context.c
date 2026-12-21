@@ -3711,7 +3711,7 @@ TEST(peephole_still_fuses_duplicate_constants_without_branches)
     unsigned sentinel = code_add_const(code, ctx.atom_true);
     code_emit(code, OP_CONST);
     code_emit(code, sentinel);
-    unsigned idx = code_add_const(code, store(42));
+    unsigned idx = code_add_const(code, store_inexact(42.5));
     code_emit(code, OP_CONST);
     code_emit(code, idx);
     code_emit(code, OP_CONST);
@@ -3721,7 +3721,7 @@ TEST(peephole_still_fuses_duplicate_constants_without_branches)
     code_emit(code, OP_HALT);
     vm_state vm;
     vm_init(&vm);
-    ASSERT(deep_equal(vm_run(&vm, code, empty_environment()), MAKE_FIXNUM(84)));
+    ASSERT(deep_equal(vm_run(&vm, code, empty_environment()), store_inexact(85.0)));
     ASSERT(code->verified);
     peephole_optimize(code);
     ASSERT(!code->verified);
@@ -3737,7 +3737,7 @@ TEST(peephole_still_fuses_duplicate_constants_without_branches)
     ASSERT_EQ(vm.stack[0], ctx.atom_true);
     vm_free(&vm);
     code_free(code);
-    ASSERT_EQ(result, store(84));
+    ASSERT(deep_equal(result, store_inexact(85.0)));
     PASS();
 }
 
@@ -4058,10 +4058,8 @@ TEST(vm_stack_operations_preserve_operands_on_underflow)
     const unsigned opcodes[] = {OP_DUP, OP_SWAP, OP_CONS, OP_SETCAR, OP_SETCDR,
                                 OP_VECTORLEN, OP_VECTORREF, OP_VECTORSET,
                                 OP_RECORDOF, OP_RECORDREF, OP_ADD, OP_SUB,
-                                OP_MUL, OP_DIV, OP_MOD, OP_ADD_INT,
-                                OP_SUB_INT, OP_MUL_INT, OP_EQ, OP_LT, OP_GT,
-                                OP_LE, OP_GE, OP_NUMEQ, OP_LT_INT_JUMPIFNOT,
-                                OP_NUMEQ_INT_JUMPIFNOT, OP_NUMEQ_JUMPIFNOT,
+                                OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_LT, OP_GT,
+                                OP_LE, OP_GE, OP_NUMEQ, OP_NUMEQ_JUMPIFNOT,
                                 OP_LT_JUMPIFNOT, OP_GT_JUMPIFNOT,
                                 OP_LE_JUMPIFNOT, OP_GE_JUMPIFNOT, OP_CWV_FINISH};
     for (unsigned i = 0; i < sizeof(opcodes) / sizeof(*opcodes); i++) {
@@ -4537,7 +4535,7 @@ TEST(vm_abs_of_a_boxed_negative_integer_feeds_fixnum_arithmetic)
     unsigned three = code_add_const(code, store(3));
     const unsigned words[] = {
         OP_CONST, one, OP_CONST, three, OP_PRIM, PMINUS, 2,
-        OP_ABS, OP_CONST, one, OP_ADD, OP_HALT,
+        OP_ABS, OP_HALT,
     };
     for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
         code_emit(code, words[i]);
@@ -4545,8 +4543,8 @@ TEST(vm_abs_of_a_boxed_negative_integer_feeds_fixnum_arithmetic)
     vm_state vm;
     vm_init(&vm);
     unsigned result = vm_run(&vm, code, empty_environment());
-    ASSERT(deep_equal(result, MAKE_FIXNUM(3)));
-    ASSERT_EQ(code->code[10], OP_ADD_INT);
+    ASSERT(deep_equal(result, MAKE_FIXNUM(2)));
+    ASSERT_EQ(vm.stack[vm.sp - 1], MAKE_FIXNUM(2)); // unboxed
     vm_free(&vm);
     code_free(code);
     PASS();
@@ -4745,10 +4743,7 @@ TEST(vm_vector_length_feeds_fixnum_arithmetic)
     code_object *code = code_new();
     ASSERT(code != NULL);
     unsigned vec = code_add_const(code, make_vector(2, 0));
-    unsigned one = code_add_const(code, store(1));
-    const unsigned words[] = {
-        OP_CONST, vec, OP_VECTORLEN, OP_CONST, one, OP_ADD, OP_HALT,
-    };
+    const unsigned words[] = {OP_CONST, vec, OP_VECTORLEN, OP_HALT};
     for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
         code_emit(code, words[i]);
 
@@ -4756,8 +4751,8 @@ TEST(vm_vector_length_feeds_fixnum_arithmetic)
     vm_init(&vm);
     unsigned result = vm_run(&vm, code, empty_environment());
     ASSERT(IS_NUM(result));
-    ASSERT_EQ(CELL_ID(result), 3);
-    ASSERT_EQ(code->code[5], OP_ADD_INT);
+    ASSERT_EQ(CELL_ID(result), 2);
+    ASSERT_EQ(vm.stack[vm.sp - 1], MAKE_FIXNUM(2)); // unboxed
     vm_free(&vm);
     code_free(code);
     PASS();
@@ -4788,7 +4783,7 @@ TEST(vm_vector_access_reuses_the_operand_slots)
     ASSERT_EQ(vm.sp, 3);
     ASSERT_EQ(vm.stack[0], ctx.atom_true);
     ASSERT_EQ(vm.stack[1], CELL_UNSPECIFIC);
-    ASSERT_EQ(vm.stack[2], result);
+    ASSERT(deep_equal(vm.stack[2], result));
     vm_free(&vm);
     code_free(code);
     PASS();
@@ -4843,13 +4838,7 @@ TEST(vm_list_primitive_results_reuse_the_argument_slots)
             code_emit(code, OP_CONST);
             code_emit(code, code_add_const(code, store(3)));
         }
-        unsigned primitive = code->code_len;
         code_emit(code, opcodes[i]);
-        if (opcodes[i] == OP_LENGTH) {
-            code_emit(code, OP_CONST);
-            code_emit(code, code_add_const(code, store(1)));
-            code_emit(code, OP_ADD);
-        }
         code_emit(code, OP_HALT);
 
         vm_state vm;
@@ -4859,8 +4848,8 @@ TEST(vm_list_primitive_results_reuse_the_argument_slots)
         ASSERT_EQ(vm.stack[0], ctx.atom_true);
         ASSERT(deep_equal(vm.stack[1], result));
         if (opcodes[i] == OP_LENGTH) {
-            ASSERT(deep_equal(result, MAKE_FIXNUM(3)));
-            ASSERT_EQ(code->code[primitive + 3], OP_ADD_INT);
+            ASSERT(deep_equal(result, MAKE_FIXNUM(2)));
+            ASSERT_EQ(vm.stack[1], MAKE_FIXNUM(2)); // unboxed
         } else {
             ASSERT(IS_PAIR(result));
             ASSERT(IS_PAIR(cdr(result)));
@@ -4877,7 +4866,7 @@ TEST(vm_list_primitive_results_reuse_the_argument_slots)
     PASS();
 }
 
-TEST(vm_deoptimization_reuses_operands_in_the_original_order)
+TEST(vm_mixed_operands_keep_their_order)
 {
     code_object *code = code_new();
     ASSERT(code != NULL);
@@ -4887,10 +4876,10 @@ TEST(vm_deoptimization_reuses_operands_in_the_original_order)
     code_emit(code, left);
     code_emit(code, OP_CONST);
     code_emit(code, right);
-    code_emit(code, OP_SUB_INT);
+    code_emit(code, OP_SUB);
     code_emit(code, OP_CONST);
     code_emit(code, right);
-    code_emit(code, OP_LT_INT_JUMPIFNOT);
+    code_emit(code, OP_LT_JUMPIFNOT);
     code_emit(code, 10); // 7.5 < 2 is false, so skip POP.
     code_emit(code, OP_POP);
     code_emit(code, OP_CONST);
@@ -4901,8 +4890,6 @@ TEST(vm_deoptimization_reuses_operands_in_the_original_order)
     vm_init(&vm);
     unsigned result = vm_run(&vm, code, empty_environment());
     vm_free(&vm);
-    ASSERT_EQ(code->code[4], OP_SUB);
-    ASSERT_EQ(code->code[7], OP_LT_JUMPIFNOT);
     ASSERT_EQ(result, store(2));
     code_free(code);
     PASS();
@@ -5926,6 +5913,7 @@ TEST(vm_lookup_cache_entry_belongs_to_one_instruction)
     ASSERT_EQ(test_lookup_int(code, env), 2);
     code->code[7] = code->code[2];
     code->code[8] = code->code[3];
+    code_unverify(code);
     ASSERT_EQ(test_lookup_int(code, env), 2);
     ASSERT_EQ(test_lookup_int(code, env), 2);
     code_free(code);
@@ -5968,6 +5956,10 @@ static code_object *make_test_set_code(int64_t sym_id)
 static int64_t test_set_int(code_object *code, unsigned env, int64_t value)
 {
     code->constants[0] = MAKE_FIXNUM(value);
+    // The last run put the old constant in the instruction.
+    code->code[0] = OP_CONST;
+    code->code[1] = 0;
+    code_unverify(code);
     return test_lookup_int(code, env);
 }
 
@@ -9111,7 +9103,7 @@ int main(void)
     RUN_TEST(vm_vector_length_feeds_fixnum_arithmetic);
     RUN_TEST(vm_vector_construction_reuses_nonempty_argument_slots);
     RUN_TEST(vm_result_only_operations_check_stack_space_before_allocating);
-    RUN_TEST(vm_deoptimization_reuses_operands_in_the_original_order);
+    RUN_TEST(vm_mixed_operands_keep_their_order);
     RUN_TEST(vm_run_rejects_primitive_stack_underflow);
     RUN_TEST(vm_apply_preserves_operands_if_argument_expansion_overflows);
     RUN_TEST(vm_regular_primitive_calls_preserve_the_stack_prefix);

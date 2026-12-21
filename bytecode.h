@@ -36,6 +36,8 @@
 enum opcode {
     // Stack manipulation
     OP_CONST, // Push constant: CONST idx -> push constants[idx]
+    OP_FIXNUM, // Push a fixnum: FIXNUM value. Verification rewrites a CONST
+               // whose constant fits one to this (vm.c)
     OP_POP,   // Discard top of stack
     OP_DUP,   // Duplicate top of stack
     OP_SWAP,  // Swap top two stack elements
@@ -43,6 +45,7 @@ enum opcode {
     // Variables
     OP_LOOKUP, // Variable lookup: LOOKUP sym_id cache cache -> push
                // lookup(sym_id, env); the cache words are vm.c's (ic_lookup)
+    OP_LOOKUP_CACHED, // A LOOKUP whose cache words have been filled
     OP_DEFINE, // Define variable: DEFINE sym_id -> pop val, defvar(sym_id, val)
     OP_SET,    // Set variable: SET sym_id cache cache -> pop val,
                // setvar(sym_id, val), push the old value (vm.c, ic_set)
@@ -197,13 +200,6 @@ enum opcode {
     // TRMC accumulator, so each iteration starts from cleared slots.
     OP_RESERVE_LOCALS,
 
-    // Quickened (type-specialized) opcodes — assume fixnum operands
-    OP_ADD_INT,   // Fixnum add: skip type checks, deopt on non-fixnum
-    OP_SUB_INT,   // Fixnum sub
-    OP_MUL_INT,   // Fixnum mul
-    OP_LT_INT_JUMPIFNOT,  // Fixnum compare+branch
-    OP_NUMEQ_INT_JUMPIFNOT,
-
     // Tail recursion modulo a constructor. A function whose recursive call
     // sits inside one - (cons E (self ...)), (append E (self ...)) - needs a
     // frame per level to hold the pending operation. Both modes below turn it
@@ -287,6 +283,10 @@ typedef struct code_object {
 
     unsigned params;   // Parameter list (cell index to list of symbols)
     unsigned arity;    // Number of required parameters
+    // The one argument count a call can take the short way with (vm_run_fast):
+    // arity, once the code is verified, if there are no optional or rest
+    // parameters; otherwise CODE_NO_FAST_CALL.
+    unsigned fast_argc;
     bool has_rest;     // True if has rest parameter
     unsigned optional_max_plus_one; // 0 if unbounded or no optional formals
     bool use_locals;   // True if params are stack locals (not in env)
@@ -325,6 +325,16 @@ typedef struct code_object {
     bool disassembling; // True while recursively printing this code graph
     bool toplevel; // a compiled top-level form or eval unit, not a lambda
 } code_object;
+
+#define CODE_NO_FAST_CALL UINT32_MAX
+
+// The code or its metadata is about to change: verify it again before it
+// next runs.
+static inline void code_unverify(code_object *code)
+{
+    code->verified = false;
+    code->fast_argc = CODE_NO_FAST_CALL;
+}
 
 // Where a code object came from. The strings are permanent and not owned:
 // name is an atom-table entry, file the reader's interned copy.

@@ -1,0 +1,22 @@
+; List building and searching.
+(define (queens board-size)
+  (define (attacks? q1 q2 d)
+    (or (= q1 q2) (= (abs (- q1 q2)) d)))
+  (define (ok? row placed)
+    (let loop ((rest placed) (d 1))
+      (or (null? rest)
+          (and (not (attacks? row (car rest) d))
+               (loop (cdr rest) (+ d 1))))))
+  (define (place k placed)
+    (if (= k 0)
+        1
+        (let loop ((row 1) (total 0))
+          (if (> row board-size)
+              total
+              (loop (+ row 1)
+                    (if (ok? row placed)
+                        (+ total (place (- k 1) (cons row placed)))
+                        total))))))
+  (place board-size '()))
+(write (queens 9))
+(newline)

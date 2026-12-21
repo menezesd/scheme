@@ -125,8 +125,45 @@ static inline unsigned cadddr(unsigned id)
 // sets its type and contents (and calls gc_note_external for a payload).
 unsigned alloc(void);
 
+// Can count cells be taken from the nursery without a collection, straight
+// off ctx.nursery_ptr? (Never while ctx.nursery_limit is 0.)
+static inline bool nursery_has_room(unsigned count)
+{
+    return __builtin_expect(ctx.nursery_ptr <= ctx.nursery_limit &&
+                                count <= ctx.nursery_limit - ctx.nursery_ptr,
+                            1);
+}
+
+static inline unsigned init_cons(unsigned p, unsigned car_val, unsigned cdr_val)
+{
+    cons_cell *cell = &ctx.cons_cells[p];
+    cell->type = BT_CONS;
+    cell->car = car_val;
+    cell->cdr = cdr_val;
+    return p;
+}
+
+static inline unsigned init_inexact(unsigned p, double val)
+{
+    // Store double bits in id field
+    union {
+        double d;
+        int64_t i;
+    } u = {.d = val};
+    cons_cell *cell = &ctx.cons_cells[p];
+    cell->type = BT_INEXACT;
+    cell->id = u.i;
+    return p;
+}
+
 // Allocate a cons cell with given car and cdr
-unsigned alloc_cons(unsigned car_val, unsigned cdr_val);
+unsigned alloc_cons_slow(unsigned car_val, unsigned cdr_val);
+static inline unsigned alloc_cons(unsigned car_val, unsigned cdr_val)
+{
+    if (__builtin_expect(ctx.nursery_ptr < ctx.nursery_limit, 1))
+        return init_cons(ctx.nursery_ptr++, car_val, cdr_val);
+    return alloc_cons_slow(car_val, cdr_val);
+}
 // The caller keeps argv entries rooted across allocation.
 unsigned make_list_from_argv(unsigned argc, const unsigned *argv);
 unsigned list_from_fixnums(const int32_t *keys, unsigned count);
@@ -219,10 +256,28 @@ static inline unsigned make_typed_cell(enum lisp_type type, unsigned car_val,
 }
 
 // Store a numeric value (exact integer)
-unsigned store(int64_t val);
+unsigned store_slow(int64_t val);
+static inline unsigned store(int64_t val)
+{
+    // Small integers have permanent cells.
+    if (val >= INT_CACHE_MIN && val <= INT_CACHE_MAX)
+        return INT_CACHE_START + (unsigned)(val - INT_CACHE_MIN);
+    if (__builtin_expect(ctx.nursery_ptr >= ctx.nursery_limit, 0))
+        return store_slow(val);
+    unsigned p = ctx.nursery_ptr++;
+    ctx.cons_cells[p].type = BT_NUM;
+    ctx.cons_cells[p].id = val;
+    return p;
+}
 
 // Store an inexact (floating-point) value
-unsigned store_inexact(double val);
+unsigned store_inexact_slow(double val);
+static inline unsigned store_inexact(double val)
+{
+    if (__builtin_expect(ctx.nursery_ptr < ctx.nursery_limit, 1))
+        return init_inexact(ctx.nursery_ptr++, val);
+    return store_inexact_slow(val);
+}
 
 // Store a rational value (numerator/denominator)
 unsigned store_rational(int64_t num, int64_t denom);
@@ -324,7 +379,24 @@ unsigned vector_len(unsigned vec);
 unsigned *vector_data_ptr(unsigned vec);
 
 // Validate malloc-backed vector and bytevector payloads before walking them.
-bool vector_data_well_formed(const vector_data *vd);
+// A vector payload is looked up in the registry of live ones; those found
+// lately are kept in a direct-mapped table, which vector_unregister clears
+// them from, so that most accesses cost one compare.
+#define VECTOR_RECENT_SLOTS 1024
+extern const vector_data *vector_recent[VECTOR_RECENT_SLOTS];
+static inline const vector_data **vector_recent_slot(const vector_data *vd)
+{
+    // malloc aligns to 16 bytes; folding in higher bits keeps payloads a
+    // power of two apart from sharing a slot.
+    uintptr_t v = (uintptr_t)vd >> 4;
+    return &vector_recent[(v ^ (v >> 10)) & (VECTOR_RECENT_SLOTS - 1)];
+}
+bool vector_data_check(const vector_data *vd);
+static inline bool vector_data_well_formed(const vector_data *vd)
+{
+    return __builtin_expect(vd && *vector_recent_slot(vd) == vd, 1) ||
+           vector_data_check(vd);
+}
 bool bytevec_data_well_formed(const bytevec_data *bv);
 bool atom_is_valid(unsigned atom);
 
@@ -724,8 +796,16 @@ void gc_lose_external_tracking(void);
 unsigned gc_tracked_external_count(bool young);
 
 // Write barrier: call when setting car/cdr/vector element of an old-gen cell
-// to a nursery value. This adds the cell to the remembered set.
-void write_barrier(unsigned target, unsigned value);
+// to a nursery value. This adds the cell to the remembered set. Only a
+// pointer from the old generation (between mmin and nursery_start) into the
+// nursery (between nursery_start and nursery_ptr) matters.
+void write_barrier_mark(unsigned target);
+static inline void write_barrier(unsigned target, unsigned value)
+{
+    if (value >= ctx.nursery_start && value < ctx.nursery_ptr &&
+        target < ctx.nursery_start && target >= ctx.mmin)
+        write_barrier_mark(target);
+}
 
 // Collect a nursery cell to old generation. Used by root providers during minor
 // GC; callers outside the collector should normally use gc()/minor_gc().
