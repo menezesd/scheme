@@ -9424,6 +9424,38 @@
                  (substring m (string-search-forward "arity-" m 0)
                             (string-length m))))
              (list (lambda () (arity-two 1)) (lambda () (arity-rest))))))
+(test "load skips a directory of the given name for NAME.scm, as MIT does" 'dir-scm
+      (let* ((base (temporary-file-path))
+             (path (string-append base ".scm")))
+        (make-directory base)
+        (call-with-output-file path (lambda (p) (write ''dir-scm p)))
+        (let ((r (load base)))
+          (delete-file path)
+          (delete-directory base)
+          r)))
+(test "load of an empty file returns the unspecific object in both engines" #t
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path (lambda (p) #t))
+        (let ((r (load path)))
+          (delete-file path)
+          (eq? r (if #f #f)))))
+(test "apply with only a procedure calls it with no arguments, as in MIT"
+      '(() 7 (1 . #f) "apply: too few arguments (expected 1, got 0)")
+      (list (apply list) (apply (lambda () 7)) (procedure-arity apply)
+            (arity-test-message (lambda () (apply)))))
+(test "#!optional arity: procedure-arity and both arity errors in both engines"
+      '((1 . 2)
+        "has been called with 3 arguments; it requires between 1 and 2 arguments."
+        "has been called with 0 arguments; it requires between 1 and 2 arguments.")
+      (let ()
+        (define (arity-opt a #!optional b) a)
+        (cons (procedure-arity arity-opt)
+              (map (lambda (thunk)
+                     (let ((m (arity-test-message thunk)))
+                       (substring m (string-search-forward "has been" m 0)
+                                  (string-length m))))
+                   (list (lambda () (arity-opt 1 2 3))
+                         (lambda () (arity-opt)))))))
 
 ;;; ============================================================================
 ;;; The unspecific object (MIT)

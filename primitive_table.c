@@ -310,7 +310,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PGETENV] = PRIM("get-environment-variable", 1, 1, 0),
 
     // Control
-    [PAPPLY] = PRIM("apply", 2, ANY, SPECIAL),
+    [PAPPLY] = PRIM("apply", 1, ANY, SPECIAL),
     [PCALLCC] = PRIM("call/cc", 1, 1, SPECIAL),
 
     // Misc

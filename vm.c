@@ -1923,7 +1923,12 @@ static bool vm_push_multiple_values(vm_state *vm, unsigned values,
 static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
                             bool tail)
 {
-    unsigned proc = argv[0]; // argc >= 2, checked by the caller
+    unsigned proc = argv[0]; // argc >= 1, checked by the caller
+    if (argc == 1) { // (apply f), as in MIT, is (f)
+        vm->sp -= 1;
+        vm_apply(vm, proc, 0, tail);
+        return true;
+    }
     unsigned last_list = argv[argc - 1];
     unsigned last_count = 0;
     if (!list_length_checked(last_list, &last_count, "apply")) {
@@ -2020,7 +2025,7 @@ static void vm_handle_load(vm_state *vm, unsigned argc, unsigned *argv)
     vm->code = driver;
     vm->ip = 0;
     vm->stack[vm->sp++] = forms;
-    vm->stack[vm->sp++] = 0; // value of an empty file
+    vm->stack[vm->sp++] = CELL_UNSPECIFIC; // value of an empty file
 }
 
 // call-with-values: run the producer in THIS VM rather than a nested one,

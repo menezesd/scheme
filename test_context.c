@@ -7398,10 +7398,10 @@ TEST(primitive_arity_checked_from_table)
     ASSERT_EQ(apply_primitive_argv(PMINUS, 0, argv), TOK_ERROR);
     ASSERT_STR_EQ(ctx.last_error, "-: requires at least one argument");
     // The engines check the control primitives' counts the same way.
-    ASSERT(primitive_check_argc(PAPPLY, 2));
-    ASSERT(!primitive_check_argc(PAPPLY, 1));
+    ASSERT(primitive_check_argc(PAPPLY, 1)); // MIT: (apply f) is (f)
+    ASSERT(!primitive_check_argc(PAPPLY, 0));
     ASSERT_STR_EQ(ctx.last_error,
-                  "apply: too few arguments (expected 2, got 1)");
+                  "apply: too few arguments (expected 1, got 0)");
     ASSERT(!primitive_check_argc(PINTERACTIONENV, 1));
     ASSERT_STR_EQ(ctx.last_error, "interaction-environment: too many "
                                   "arguments (expected at most 0)");

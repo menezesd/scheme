@@ -961,6 +961,10 @@ static void apply_apply(unsigned args, unsigned env, unsigned cont)
     GC_GUARD;
     unsigned proc = car(args);
     args = cdr(args);
+    if (!args) { // (apply f), as in MIT, is (f)
+        apply_function(proc, 0, env, cont);
+        return;
+    }
 
     gc_protect(&proc);
     gc_protect(&args);

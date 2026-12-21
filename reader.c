@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 // Current input port for reading (NULL means use stdin)
 static FILE *reader_port = NULL;
@@ -3097,13 +3098,27 @@ void reader_forget_port(FILE *port)
     }
 }
 
-// Open a file for load. Like MIT, a name that does not exist as given is
-// retried with ".scm" appended (unless it already ends in ".scm"). Returns
-// the stream and sets *opened_name to a malloc'd copy of the name opened.
+// fopen(name, "r"), except that a directory counts as no file: MIT does not
+// load one, and fopen succeeds on a directory on some systems.
+static FILE *open_load_candidate(const char *name)
+{
+    FILE *f = fopen(name, "r");
+    struct stat st;
+    if (f && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+        fclose(f);
+        return NULL;
+    }
+    return f;
+}
+
+// Open a file for load. Like MIT, a name that does not exist as given (or
+// names a directory) is retried with ".scm" appended (unless it already ends
+// in ".scm"). Returns the stream and sets *opened_name to a malloc'd copy of
+// the name opened.
 static FILE *open_load_file(const char *filename, char **opened_name)
 {
     *opened_name = NULL;
-    FILE *f = fopen(filename, "r");
+    FILE *f = open_load_candidate(filename);
     if (f) {
         *opened_name = checked_string_copy(filename);
         if (!*opened_name) {
@@ -3121,7 +3136,7 @@ static FILE *open_load_file(const char *filename, char **opened_name)
         return NULL;
     memcpy(with_ext, filename, len);
     memcpy(with_ext + len, ".scm", 5);
-    f = fopen(with_ext, "r");
+    f = open_load_candidate(with_ext);
     if (!f) {
         free(with_ext);
         return NULL;

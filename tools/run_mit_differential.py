@@ -1088,6 +1088,10 @@ PROBES.extend([
     "(load \"/nonexistent/vesper-load-probe\")",
     "(list (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'apply)) (lambda () (apply car))))) (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'cwv)) (lambda () (call-with-values 1))))) (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'ie)) (lambda () (interaction-environment 1))))))",
     "(map procedure-arity (list car (lambda (a b) a) (lambda (a . r) a) (lambda r r)))",
+    # A directory named like the file is not loaded; NAME.scm is.
+    "(let* ((base (string-append \"/tmp/vesper-load-dir-probe-\" (number->string (random 1000000000)))) (path (string-append base \".scm\"))) (make-directory base) (call-with-output-file path (lambda (p) (write ''dir-probe p))) (let ((r (load base))) (delete-file path) (delete-directory base) r))",
+    "(list (apply list) (apply (lambda () 7)) (procedure-arity apply))",
+    "(list (procedure-arity (lambda (a #!optional b) a)) (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (let ((m (condition/report-string e))) (substring m (string-search-forward \"has been\" m 0) (string-length m))))) (lambda () ((lambda (a #!optional b) a)))))))",
 ])
 
 PROBES.extend(mit_library_probes())
