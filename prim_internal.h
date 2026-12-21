@@ -695,7 +695,7 @@ static inline file_port *file_port_new(FILE *file, bool binary, bool input,
     port->input = input;
     port->owns_file = owns_file;
     port->filename = NULL;
-    port->flush_each_write = input || file_stream_is_interactive(file);
+    port->flush_each_write = input || file_port_stream_flushes_each_write(file);
     file_port_register(port);
     return port;
 }

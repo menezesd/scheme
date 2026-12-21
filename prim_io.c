@@ -171,11 +171,19 @@ static bool begin_file_port_text_write(FILE *fport, const char *name)
 
 // Ports with a live reader (terminals, pipes) get each write at once; a
 // regular file keeps its output buffered until a flush, close or exit, like
-// MIT's file ports. The transcript follows the console.
+// MIT's file ports. The transcript follows the console. A buffered port's
+// stdio still writes whenever its buffer fills (or, for a line-buffered
+// console, at each newline), so a failure there is reported here, once.
 static bool flush_output_and_transcript(FILE *fport, const char *name)
 {
-    if (!file_output_flushes_each_write(fport))
+    if (!file_output_flushes_each_write(fport)) {
+        if (ferror(fport)) {
+            clearerr(fport);
+            show_error("%s: write failed", name);
+            return false;
+        }
         return true;
+    }
     if (!flush_file_port(fport, name))
         return false;
     if (ctx.transcript && fport == ctx.current_output &&

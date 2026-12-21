@@ -602,10 +602,11 @@ bool checked_flex_size(size_t base_size, size_t count, size_t elem_size,
 
 void file_port_register(file_port *port);
 void file_port_unregister(file_port *port);
+void file_port_detach(file_port *port);
 bool file_port_is_registered(const file_port *port);
 bool file_port_is_binary_file(FILE *file);
 file_port *file_port_for_file(FILE *file);
-bool file_stream_is_interactive(FILE *file);
+bool file_port_stream_flushes_each_write(FILE *file);
 bool file_output_flushes_each_write(FILE *file);
 void flush_console_before_stderr(void);
 void string_port_register(string_port *port);

@@ -59,9 +59,7 @@ static unsigned close_port_arg(unsigned port, bool input)
         reader_forget_port(f);
         close_failed = fclose(f) != 0;
     }
-    if (file_port_well_formed(fp)) {
-        fp->file = NULL;
-    }
+    file_port_detach(fp);
     if (close_failed) {
         show_error("%s: close failed", name);
         return TOK_ERROR;

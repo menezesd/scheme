@@ -291,7 +291,7 @@ void file_port_register(file_port *port)
         return;
     ptr_registry_register(&file_port_registry, port, 0,
                           "file_port_register: malloc failed");
-    if (port->binary)
+    if (port->binary && port->file)
         binary_file_port_count++;
     file_port_cache_clear();
 }
@@ -301,8 +301,22 @@ void file_port_unregister(file_port *port)
     if (!ptr_registry_contains(&file_port_registry, port))
         return;
     ptr_registry_unregister(&file_port_registry, port);
+    if (port->binary && port->file)
+        binary_file_port_count--;
+    file_port_cache_clear();
+}
+
+// close-port leaves the port registered (its cell may still be used, and
+// the GC frees it later) but drops its stream. A closed binary port no
+// longer counts, so textual writes keep file_port_is_binary_file's fast
+// path.
+void file_port_detach(file_port *port)
+{
+    if (!ptr_registry_contains(&file_port_registry, port) || !port->file)
+        return;
     if (port->binary)
         binary_file_port_count--;
+    port->file = NULL;
     file_port_cache_clear();
 }
 
@@ -346,30 +360,106 @@ bool file_port_is_binary_file(FILE *file)
     return port && port->binary;
 }
 
-// True when output to FILE should be flushed after every write: a terminal,
-// pipe, socket or FIFO may have a reader waiting for it. A regular file, or a
-// device that is not a terminal (/dev/null), has none, so its output can stay
-// in the stdio buffer until a flush, close or exit.
-bool file_stream_is_interactive(FILE *file)
+// How output to a stream is flushed. A terminal, pipe, socket or FIFO may
+// have a reader waiting, so each write goes out at once. A regular file has
+// no such reader, and a device that is not a terminal (/dev/null) none at
+// all, so their output can stay in the stdio buffer until a flush, close or
+// exit.
+typedef enum {
+    STREAM_INTERACTIVE,
+    STREAM_REGULAR_FILE,
+    STREAM_SINK_DEVICE,
+} stream_kind;
+
+static stream_kind classify_stream(FILE *file, struct stat *st)
 {
     if (!file)
-        return true;
+        return STREAM_INTERACTIVE;
     int fd = fileno(file);
-    if (fd < 0)
-        return true;
-    struct stat st;
-    if (fstat(fd, &st) != 0)
-        return true;
-    if (S_ISREG(st.st_mode))
-        return false;
-    if (S_ISCHR(st.st_mode) && !isatty(fd))
-        return false;
-    return true;
+    if (fd < 0 || fstat(fd, st) != 0)
+        return STREAM_INTERACTIVE;
+    if (S_ISREG(st->st_mode))
+        return STREAM_REGULAR_FILE;
+    if (S_ISCHR(st->st_mode) && !isatty(fd))
+        return STREAM_SINK_DEVICE;
+    return STREAM_INTERACTIVE;
 }
 
-// Whether the console's standard output is buffered (see
-// file_stream_is_interactive); decided once, in init_keywords.
+// Whether the console's standard output is buffered; decided once, by
+// init_console_output.
 static bool console_output_buffered;
+
+static bool same_file_as_fd(const struct stat *st, int fd)
+{
+    struct stat other;
+    return fstat(fd, &other) == 0 && other.st_dev == st->st_dev &&
+           other.st_ino == st->st_ino;
+}
+
+// A port opened on the file standard output or standard error goes to
+// (/dev/stdout, or the file the console was redirected to) must keep its
+// output in order with the console's, so it gets each write at once, and the
+// console stops buffering from then on.
+bool file_port_stream_flushes_each_write(FILE *file)
+{
+    if (file == stdout || file == stderr)
+        return true;
+    struct stat st;
+    stream_kind kind = classify_stream(file, &st);
+    if (kind == STREAM_INTERACTIVE)
+        return true;
+    if (kind != STREAM_REGULAR_FILE)
+        return false;
+    if (same_file_as_fd(&st, STDOUT_FILENO)) {
+        if (console_output_buffered) {
+            fflush(stdout);
+            console_output_buffered = false;
+        }
+        return true;
+    }
+    return same_file_as_fd(&st, STDERR_FILENO);
+}
+
+// Buffered console output that a final flush could not write is reported,
+// and the exit status says the run failed, as it would have if the write
+// had failed while the program ran.
+static void check_console_output_at_exit(void)
+{
+    if (!console_output_buffered)
+        return;
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, ";Unable to write to standard output\n");
+        fflush(NULL);
+        _exit(EXIT_FAILURE);
+    }
+}
+
+// Console output to a terminal or pipe is flushed on every write. Output
+// redirected to a regular file is line-buffered: each completed line still
+// reaches the file at once, so a run killed by a signal keeps its output
+// (MIT flushes the console on every write), while a line built from several
+// writes costs one write(2). Output to /dev/null is fully buffered.
+static void init_console_output(void)
+{
+    static bool done;
+    if (done)
+        return;
+    done = true;
+    struct stat st;
+    switch (classify_stream(stdout, &st)) {
+    case STREAM_REGULAR_FILE:
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        console_output_buffered = true;
+        break;
+    case STREAM_SINK_DEVICE:
+        console_output_buffered = true;
+        break;
+    case STREAM_INTERACTIVE:
+        console_output_buffered = false;
+        break;
+    }
+    atexit(check_console_output_at_exit);
+}
 
 bool file_output_flushes_each_write(FILE *file)
 {
@@ -4431,7 +4521,7 @@ void init_keywords(void)
     ctx.current_output_cell = 0;
     ctx.current_error_cell = 0;
     ctx.transcript = NULL;
-    console_output_buffered = !file_stream_is_interactive(stdout);
+    init_console_output();
 
     // Initialize small integer cache (cells INT_CACHE_START to
     // INT_CACHE_START+255)

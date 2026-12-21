@@ -291,6 +291,7 @@ test-repl-exit: $(TARGET)
 		rm -f "$$scm" "$$scm.out" "$$scm.data"; \
 		[ "$$order" = "abcd" ] || { echo "FAIL: stdout and stderr out of order in one file (mode=$$mode): $$order"; exit 1; }; \
 		[ "$$kept" = "kept" ] || { echo "FAIL: exit lost buffered file-port output (mode=$$mode): $$kept"; exit 1; }; \
+		sh tools/test_output_flushing.sh ./$(TARGET) $$mode || exit 1; \
 	done
 	@echo "PASS: REPL exit codes, input boundaries, error reports and output order"
 
