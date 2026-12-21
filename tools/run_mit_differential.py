@@ -986,6 +986,43 @@ PROBES.extend([
 
 PROBES.extend(mit_library_probes())
 
+# Standard library fast paths: two-list loops for map/for-each/fold/fold-left,
+# inline pair tests in the single-list loops, C searches in the lset
+# operations for eq?/eqv?/equal?, ASCII digit-value/char->digit, the
+# string-builder, the sequence traversals, native string sorts and max/min.
+PROBES.extend([
+    "(let* ((seen '()) (result (%probe (lambda () (for-each (lambda (x) (set! seen (cons x seen))) '(1 2 . 3)))))) (list result seen))",
+    "(fold + 0 '(1 . 2))",
+    "(count odd? '(1 3 . 2))",
+    "(let ((xs (list 1 2 3))) (for-each (lambda (x) (set-cdr! xs 'end)) xs))",
+    "(let ((xs (list 1 2 3))) (fold (lambda (x acc) (set-cdr! xs 'end) (+ x acc)) 0 xs))",
+    "(list (map + '(1 2 3) '(1 2)) (map + '(1 2) (circular-list 10)) (map + '(1 2) '(1 2 . tail)) (map + '(1 2 3) '(1 1 1) '(3 4 5 6)))",
+    "(map + '(1 2) '(1 . tail))",
+    "(let ((seen '())) (for-each (lambda (a b) (set! seen (cons (+ a b) seen))) '(0 1 2) (circular-list 1)) seen)",
+    "(for-each + '(1 . tail) '(1 2))",
+    "(list (fold cons* '() '(a b c) '(1 2 3)) (fold + 0 '(1 2) '(1 2 3)) (fold-left list '() '(a b) '(1 2 3)) (fold-right cons* '() '(a b) '(1 2 3) '(x y)))",
+    "(fold + 0 '(1) '(1 . tail))",
+    "(fold-left + 0 '(1) '(1 . tail))",
+    "(list (any (lambda (a b) (and (> a b) a)) '(1 5 2) '(2 3 4)) (every < '(1 2) '(2 3) '(3 4)) (count < '(1 5 2) '(2 3 4)) (filter-map (lambda (a b) (and (odd? (+ a b)) (+ a b))) '(1 2 3) '(4 5 5)) (append-map list '(a b) '(1 2)))",
+    "(let ((k #f) (results '())) (let ((r (map (lambda (a b) (if (= a 2) (call/cc (lambda (c) (set! k c) (* a b))) a)) '(1 2 3) '(1 1 1)))) (set! results (cons r results)) (if (= (length results) 1) (k 9)) results))",
+    "(list (lset-intersection eqv? '(1 2 3 2 4) '(2 3) '(3 2 5)) (lset-difference eq? '(a b c d) '(b) '(c)) (lset-union eqv? '(1 2 3 4) '(5 1) '(4)) (lset-union equal? (list \"x\") (list \"y\" (string #\\x))) (lset-adjoin eqv? '(1 2 3) 2 3 4))",
+    "(list (lset= eq? '(a b) '(b a)) (lset<= eqv? '(1 2) '(2)) (lset<= equal? '(\"a\") '(\"b\" \"a\")))",
+    "(list (lset-difference = '(1. 2. 3.) '(2 3)) (lset-intersection (lambda (a b) (> a b)) '(1 2 3) '(1)) (lset-adjoin (lambda (a b) (eq? a b)) '(a b) 'c 'a))",
+    "(list (last '(1 2 3)) (last '(1 2 . 3)) (except-last-pair! (list 1 2 3)) (append! (list 1) '(2 . 3)) (dotted-list? '(1 . 2)) (dotted-list? '(1 2)) (dotted-list? (circular-list 1)))",
+    "(map digit-value (list #\\0 #\\5 #\\9 #\\a #\\x (integer->char #x669) (integer->char #xFF13) (integer->char #x1D7D0)))",
+    "(list (char->digit #\\7) (char->digit #\\8 8) (char->digit #\\f 16) (char->digit #\\F 16) (char->digit #\\Z 36) (char->digit #\\z 35) (char->digit #\\@ 36) (char->digit (integer->char #x669) 10))",
+    "(let ((b (string-builder)) (s (string-copy \"cd\"))) (b #\\a) (b #\\b) (b s) (b \"\") (b #\\x) (b \"yz\") (string-set! s 0 #\\!) (let ((r (b))) (list r (b 'count) (string-length (b 'mutable)))))",
+    "(list (string-map char-upcase \"abc\") (string-map (lambda (a b) (if (char<? a b) a b)) \"axe\" \"dd\") (vector-map + #(1 2 3) #(4 5)) (let ((seen '())) (vector-for-each (lambda (a b) (set! seen (cons (+ a b) seen))) #(0 1) #(1 2 3)) seen) (let ((seen '())) (string-for-each (lambda (a b) (set! seen (cons (list a b) seen))) \"ab\" \"xyz\") seen))",
+    "(string-map (lambda (c) 1) \"ab\")",
+    "(let* ((strings (map (lambda (i) (number->string (modulo (* i 7) 5))) (iota 40))) (sorted (sort strings string<?))) (list sorted (every eq? sorted (sort strings (lambda (a b) (string<? a b)))) (sort (list \"b\" \"c\" \"a\") string>?)))",
+    "(let ((v (vector \"b\" \"c\" \"a\"))) (sort! v string<?) v)",
+    "(sort (list \"b\" 1) string<?)",
+    "(list (apply max (iota 1000)) (apply min (iota 1000)) (max 1 2 3 4 5.) (min 5 4 3 2 1.) (max 1/3 1/2 -1) (max (expt 10 29) 1e30 -inf.0) (max 1 +nan.0 +inf.0) (min 3 +nan.0 1/2))",
+    "(max 1 2 'x 3)",
+    "(let ((loop 3)) (list (let loop ((i loop) (acc '())) (if (= i 0) acc (loop (- i 1) (cons i acc)))) (let loop () 5)))",
+    "(let loop ((i 0)) (if (< i 2) (loop)))",
+])
+
 
 def exact_zero_product_probes():
     """Check exactness and non-finite components across factor orderings."""

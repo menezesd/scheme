@@ -505,3 +505,60 @@ unsigned string_compare(unsigned argc, unsigned *argv, cmp_op op,
     }
     return ctx.atom_true;
 }
+
+// (%max-min first rest max?): max (or min) of first and the list rest, with
+// the semantics stdlib.scm's %min/max documents. NaN is missing data, the
+// last of equal operands wins for max and the first for min (signed zeros),
+// and an inexact argument makes the result inexact once at the end. Returns
+// #f when an argument is not an exact or inexact real, so the Scheme
+// definition can report it as it always has.
+static bool is_plain_real(unsigned x)
+{
+    return IS_EXACT_INT(x) || IS_RATIONAL(x) || IS_INEXACT(x);
+}
+
+static bool is_nan_real(unsigned x)
+{
+    return IS_INEXACT(x) && isnan(to_double(x));
+}
+
+unsigned prim_max_min(unsigned argc, unsigned *argv)
+{
+    (void)argc;
+    bool is_max = argv[2] != CELL_ATOM_FALSE;
+    const char *name = is_max ? "max" : "min";
+    unsigned best = argv[0];
+    if (!is_plain_real(best))
+        return CELL_ATOM_FALSE;
+    for (unsigned p = argv[1]; p; p = cdr(p)) {
+        if (!IS_PAIR(p) || !is_plain_real(car(p)))
+            return CELL_ATOM_FALSE;
+    }
+    // Real comparisons never allocate, so best stays valid until the end.
+    bool any_inexact = IS_INEXACT(best);
+    bool best_nan = is_nan_real(best);
+    for (unsigned p = argv[1]; p; p = cdr(p)) {
+        unsigned next = car(p);
+        if (IS_INEXACT(next)) {
+            any_inexact = true;
+            if (isnan(to_double(next)))
+                continue;
+        }
+        if (best_nan) {
+            best = next;
+            best_nan = false;
+            continue;
+        }
+        bool greater;
+        int64_t a, b;
+        if (exact_int64_value(best, &a) && exact_int64_value(next, &b))
+            greater = a > b;
+        else if (!compare_number_pair(best, next, CMP_GT, name, &greater))
+            return TOK_ERROR;
+        if (is_max ? !greater : greater)
+            best = next;
+    }
+    if (any_inexact && !IS_INEXACT(best))
+        return store_inexact(to_double(best));
+    return best;
+}

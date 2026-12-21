@@ -471,6 +471,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PCONCATENATE] = PRIM("%concatenate", 1, 1, BOOTSTRAP),
     [PSTRINGCONCATENATE] = PRIM("%string-concatenate", 1, 1, BOOTSTRAP),
     [PVECSPLICE] = PRIM("%quasiquote-vector-splice", 1, 1, BOOTSTRAP),
+    [PSORTSTRINGS] = PRIM("%sort-strings", 2, 2, BOOTSTRAP),
+    [PMAXMIN] = PRIM("%max-min", 3, 3, BOOTSTRAP | FIXNUM_ARGS),
 
     // Introspection
     [PPROCARITY] = PRIM("procedure-arity", 1, 1, 0),

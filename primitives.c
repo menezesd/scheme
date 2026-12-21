@@ -1846,6 +1846,8 @@ static unsigned apply_numeric_compare_primitive(unsigned prim_id,
         return numeric_compare(argc, argv, CMP_LE);
     case PGEQ:
         return numeric_compare(argc, argv, CMP_GE);
+    case PMAXMIN:
+        return prim_max_min(argc, argv);
     default:
         show_error("numeric comparison primitive: unsupported id %u",
                    prim_id);
@@ -1898,6 +1900,8 @@ static unsigned apply_list_primitive(unsigned prim_id, unsigned argc,
         return prim_reverse(argc, argv);
     case PSORTFIXNUMS:
         return prim_sort_fixnums(argc, argv);
+    case PSORTSTRINGS:
+        return prim_sort_strings(argc, argv);
     case PIOTAFIXNUMS:
         return prim_iota_fixnums(argc, argv);
     case PLISTCOPY:
@@ -3495,6 +3499,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PGT:
     case PLEQ:
     case PGEQ:
+    case PMAXMIN:
         return apply_numeric_compare_primitive(prim_id, argc, argv);
 
     // Logic
@@ -3516,6 +3521,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PCONCATENATE:
     case PREVERSE:
     case PSORTFIXNUMS:
+    case PSORTSTRINGS:
     case PIOTAFIXNUMS:
     case PLISTCOPY:
     case PLASTPAIR:

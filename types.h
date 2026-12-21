@@ -878,6 +878,8 @@ enum primitive_id {
     PCONCATENATE,
     PSTRINGCONCATENATE,
     PFRESHLINE,
+    PSORTSTRINGS,
+    PMAXMIN,
     PRIM_COUNT // Total number of primitives
 };
 

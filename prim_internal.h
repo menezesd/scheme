@@ -817,6 +817,7 @@ unsigned prim_mult(unsigned argc, unsigned *argv);
 unsigned prim_div(unsigned argc, unsigned *argv);
 unsigned prim_modulo(unsigned argc, unsigned *argv);
 unsigned numeric_compare(unsigned argc, unsigned *argv, cmp_op op);
+unsigned prim_max_min(unsigned argc, unsigned *argv);
 
 // Convert an inexact real to an exact integer or rational (exactly).
 // Errors on inf/nan. Defined in prim_numtower.c.
@@ -1443,6 +1444,7 @@ unsigned prim_append(unsigned argc, unsigned *argv);
 unsigned prim_concatenate(unsigned lists);
 unsigned prim_reverse(unsigned argc, unsigned *argv);
 unsigned prim_sort_fixnums(unsigned argc, unsigned *argv);
+unsigned prim_sort_strings(unsigned argc, unsigned *argv);
 unsigned prim_iota_fixnums(unsigned argc, unsigned *argv);
 // PCAAR..PCDDDDR
 unsigned prim_cxr(unsigned prim_id, unsigned argc, unsigned *argv);

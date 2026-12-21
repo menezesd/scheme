@@ -147,6 +147,90 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
     return result;
 }
 
+// (%sort-strings list descending?): a fresh list of the strings in list,
+// stably sorted by string<? (or string>?), when list is a proper list of
+// strings; #f otherwise, so the caller falls back to the general merge sort.
+// string<? compares the UTF-8 bytes with strcmp, which orders by code point;
+// the sort uses the same comparison. Unlike fixnums, equal strings are
+// distinguishable, so the merge takes from the right run only when its head
+// is strictly less, as the Scheme merge sort does.
+typedef struct {
+    const char *text;
+    unsigned cell;
+} string_sort_entry;
+
+static void merge_sort_strings(string_sort_entry *items,
+                               string_sort_entry *scratch, size_t n,
+                               bool descending)
+{
+    if (n < 2)
+        return;
+    size_t half = n / 2;
+    merge_sort_strings(items, scratch, half, descending);
+    merge_sort_strings(items + half, scratch, n - half, descending);
+    size_t left = 0, right = half, out = 0;
+    while (left < half && right < n) {
+        int cmp = strcmp(items[right].text, items[left].text);
+        if (descending ? cmp > 0 : cmp < 0)
+            scratch[out++] = items[right++];
+        else
+            scratch[out++] = items[left++];
+    }
+    while (left < half)
+        scratch[out++] = items[left++];
+    // Any rest of the right run is already in place.
+    memcpy(items, scratch, out * sizeof(*items));
+}
+
+static const char *sortable_string_text(unsigned value)
+{
+    if (!IS_STRING(value))
+        return NULL;
+    const char *s = GET_STRING_PTR(value);
+    if (!s || (!string_cell_is_view(value) && !string_is_registered(s)))
+        return NULL;
+    return s;
+}
+
+unsigned prim_sort_strings(unsigned argc, unsigned *argv)
+{
+    (void)argc;
+    unsigned list = argv[0];
+    bool descending = argv[1] != CELL_ATOM_FALSE;
+    unsigned count = 0;
+    for (unsigned p = list; p; p = cdr(p)) {
+        if (!IS_PAIR(p) || !sortable_string_text(car(p)) ||
+            ++count > 100000000u)
+            return CELL_ATOM_FALSE;
+    }
+    if (count == 0)
+        return 0;
+    string_sort_entry *items = malloc(2 * (size_t)count * sizeof(*items));
+    if (!items)
+        return CELL_ATOM_FALSE;
+
+    // Build the result's spine first: once it exists nothing allocates, so
+    // the cells and text pointers gathered below stay valid while sorting.
+    GC_GUARD;
+    gc_protect(&list);
+    unsigned result = 0;
+    gc_protect(&result);
+    for (unsigned i = 0; i < count; i++)
+        result = alloc_cons(0, result);
+
+    unsigned i = 0;
+    for (unsigned p = list; p; p = cdr(p), i++) {
+        items[i].cell = car(p);
+        items[i].text = GET_STRING_PTR(items[i].cell);
+    }
+    merge_sort_strings(items, items + count, count, descending);
+    i = 0;
+    for (unsigned p = result; p; p = cdr(p), i++)
+        cell_set_car(p, items[i].cell);
+    free(items);
+    return result;
+}
+
 // (%iota-fixnums count start step): the list start, start+step, ... when
 // the arguments and every element fit fixnums; #f otherwise, so the caller
 // falls back to the general iota. Procedure arguments may be boxed integers.
