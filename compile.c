@@ -4397,7 +4397,7 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     compile_lambda(lambda_expr, cctx);
     procedure_name_expr = 0;
     emit(cctx, OP_DUP);
-    emit2(cctx, OP_SET_VOID, CELL_ID(name));
+    emit4(cctx, OP_SET_VOID, CELL_ID(name), IC_UNCACHED, IC_UNCACHED);
     emit2(cctx, OP_CALL, argc);
 
     cctx->env = saved_env;
@@ -4680,7 +4680,8 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
         unsigned binding = car(b);
         gc_protect(&binding);
         compile_named_value(cadr(binding), car(binding), cctx);
-        emit2(cctx, OP_SET, CELL_ID(car(binding)));
+        emit4(cctx, OP_SET, CELL_ID(car(binding)), IC_UNCACHED,
+              IC_UNCACHED);
         emit(cctx, OP_POP); // Discard set! result
         gc_unprotect(1);
     }
@@ -5086,7 +5087,7 @@ static compile_result compile_set(unsigned expr, compile_ctx *cctx)
         emit2(cctx, OP_LOCAL_SET, (unsigned)local_slot);
         return dynamic_result();
     }
-    emit2(cctx, OP_SET, var_id);
+    emit4(cctx, OP_SET, var_id, IC_UNCACHED, IC_UNCACHED);
 
     return dynamic_result();
 }

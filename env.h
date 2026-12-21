@@ -83,6 +83,13 @@ bool env_binding_list_acyclic(unsigned vars);
 // Set an existing variable (error if not found)
 unsigned setvar(int64_t var, unsigned aval, unsigned env);
 
+// What setvar does once it has found var's value cell, in a frame that is
+// not immutable: assign aval through it (or through the binding it refers
+// to, for an alias) and return the previous value, or TOK_ERROR if the cell
+// is malformed. For the VM's set! cache, which finds the cell itself.
+unsigned env_assign_binding_cell(int64_t var, unsigned val_cell,
+                                 unsigned aval);
+
 // Look up a variable (prints error if not found). TOK_ERROR, with an
 // "Unassigned variable" error, if it is bound to CELL_UNASSIGNED.
 unsigned lookup(int64_t var, unsigned env);
@@ -226,6 +233,8 @@ unsigned syntax_environment(unsigned source);
 // Mark an environment root as immutable and query that marker.
 void mark_immutable_environment(unsigned env);
 bool environment_is_immutable(unsigned env);
+// The same test for an environment's frame (the car of its first link).
+bool env_frame_is_immutable(unsigned frame);
 bool env_binding_is_immutable(int64_t var, unsigned env);
 
 // The environment to consult for the exception machinery's state:

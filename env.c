@@ -303,6 +303,13 @@ bool environment_is_immutable(unsigned env)
     unsigned next = 0;
     if (!env_frame(env, &frame, &next))
         return false;
+    return env_frame_is_immutable(frame);
+}
+
+bool env_frame_is_immutable(unsigned frame)
+{
+    if (!IS_PAIR(frame))
+        return false;
     unsigned vars = car(frame);
     // The marker, when present, is always the FIRST entry:
     // mark_immutable_environment conses it onto the front of the binding
@@ -347,6 +354,11 @@ void mark_immutable_environment(unsigned env)
     new_vals = alloc_cons(marker_value, vals);
     cell_set_car(frame, new_vars);
     cell_set_cdr(frame, new_vals);
+    // The VM's set! caches (vm.c, ic_set) check immutability only when they
+    // resolve a binding, so retire every entry: one resolved before the mark
+    // would otherwise keep assigning the frame's bindings. Like a collection,
+    // this changes every binding stamp.
+    env_gc_epoch++;
 }
 
 unsigned exception_state_env(unsigned fallback)
@@ -980,6 +992,18 @@ static void show_variable_error(const char *what, int64_t var)
         show_error("%s: <invalid id %ld>", what, (long)var);
 }
 
+unsigned env_assign_binding_cell(int64_t var, unsigned val_cell,
+                                 unsigned aval)
+{
+    // Only a cell holding a primitive can be one a stable guard depends on:
+    // whatever replaced the primitive before demoted the name already. So
+    // assigning a let or letrec variable, or a named let's loop, leaves
+    // guards alone.
+    if (IS_PAIR(val_cell) && IS_BUILTIN(car(val_cell)))
+        note_primitive_rebinding(var);
+    return set_binding_value(val_cell, aval);
+}
+
 unsigned setvar(int64_t var, unsigned aval, unsigned env)
 {
     if (!env_chain_acyclic(env))
@@ -998,13 +1022,7 @@ unsigned setvar(int64_t var, unsigned aval, unsigned env)
                 show_error("set!: environment is immutable");
                 return TOK_ERROR;
             }
-            // Only a cell holding a primitive can be one a stable guard
-            // depends on: whatever replaced the primitive before demoted the
-            // name already. So assigning a let or letrec variable, or a
-            // named let's loop, leaves guards alone.
-            if (IS_PAIR(val_cell) && IS_BUILTIN(car(val_cell)))
-                note_primitive_rebinding(var);
-            return set_binding_value(val_cell, aval);
+            return env_assign_binding_cell(var, val_cell, aval);
         }
         env = next;
     }

@@ -65,7 +65,9 @@ unsigned instruction_size(unsigned op)
         return 8;
     case OP_RECURSE:
     case OP_LOOKUP:
-        return 4; // opcode + sym_id + cached_depth + cached_offset
+    case OP_SET:
+    case OP_SET_VOID:
+        return 4; // opcode + sym_id + two inline cache words (vm.c)
     case OP_NUMEQ_JUMPIFNOT:
     case OP_NUMEQ_INT_JUMPIFNOT:
     case OP_LT_JUMPIFNOT:
@@ -82,8 +84,6 @@ unsigned instruction_size(unsigned op)
     case OP_RESERVE_LOCALS:
     case OP_CONST:
     case OP_DEFINE:
-    case OP_SET:
-    case OP_SET_VOID:
     case OP_CLOSURE:
     case OP_CALL:
     case OP_TAILCALL:
@@ -525,11 +525,11 @@ void peephole_optimize(code_object *code)
         }
 
         // Use the void assignment when the assigned value is discarded.
-        if ((op == OP_SET || op == OP_LOCAL_SET) && i + 2 < len &&
-            c[i + 2] == OP_POP && !is_jump_target[i + 2]) {
+        if ((op == OP_SET || op == OP_LOCAL_SET) && i + size < len &&
+            c[i + size] == OP_POP && !is_jump_target[i + size]) {
             c[i] = op == OP_SET ? OP_SET_VOID : OP_LOCAL_SET_VOID;
-            remove[i + 2] = true;
-            i += 2;
+            remove[i + size] = true;
+            i += size;
             continue;
         }
 
@@ -845,6 +845,8 @@ void disassemble(code_object *code, const char *name)
             printf(" %u", code->code[start + 1]);
             break;
         case OP_LOOKUP:
+        case OP_SET:
+        case OP_SET_VOID:
             printf(" %s", disassemble_atom_name(code->code[start + 1]));
             if (code->code[start + 2] != 0xFFFFFFFF)
                 printf(" [ic=%u]", code->code[start + 2]);
@@ -852,8 +854,6 @@ void disassemble(code_object *code, const char *name)
                 printf(" [uncached]");
             break;
         case OP_DEFINE:
-        case OP_SET:
-        case OP_SET_VOID:
         case OP_DEFSYNTAX:
             printf(" %s", disassemble_atom_name(code->code[start + 1]));
             break;

@@ -5083,29 +5083,37 @@ TEST(vm_set_and_set_void_preserve_stack_effects)
     ASSERT(defvar(name, ctx.atom_false, env) != TOK_ERROR);
     unsigned sym = (unsigned)CELL_ID(name);
 
-    code_object *code = code_new();
-    ASSERT(code != NULL);
-    unsigned first = code_add_const(code, store(17));
-    unsigned second = code_add_const(code, store(42));
-    const unsigned words[] = {
-        OP_CONST, first, OP_SET, sym,
-        OP_CONST, second, OP_SET_VOID, sym,
-        OP_HALT,
-    };
-    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
-        code_emit(code, words[i]);
+    // Two copies: each runs in one top-level environment, as compiled code
+    // does, so the set! caches (vm.c, ic_set) are never asked to tell two
+    // unrelated environments apart.
+    code_object *codes[2];
+    for (unsigned c = 0; c < 2; c++) {
+        code_object *code = code_new();
+        ASSERT(code != NULL);
+        unsigned first = code_add_const(code, store(17));
+        unsigned second = code_add_const(code, store(42));
+        const unsigned words[] = {
+            OP_CONST, first, OP_SET, sym, 0xFFFFFFFF, 0xFFFFFFFF,
+            OP_CONST, second, OP_SET_VOID, sym, 0xFFFFFFFF, 0xFFFFFFFF,
+            OP_HALT,
+        };
+        for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+            code_emit(code, words[i]);
+        codes[c] = code;
+    }
 
     vm_state vm;
     vm_init(&vm);
-    unsigned result = vm_run(&vm, code, env);
+    unsigned result = vm_run(&vm, codes[0], env);
     ASSERT_EQ(vm.sp, 1);
     ASSERT_EQ(result, ctx.atom_false); // set! returns the previous value
     ASSERT(deep_equal(lookup(sym, env), MAKE_FIXNUM(42)));
-    ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
+    ASSERT_EQ(vm_run(&vm, codes[1], empty_environment()), TOK_ERROR);
     ASSERT_STR_EQ(ctx.last_error, "VM error: Unbound variable: vm-set-test");
     ASSERT_EQ(vm.sp, 0);
     vm_free(&vm);
-    code_free(code);
+    code_free(codes[0]);
+    code_free(codes[1]);
     PASS();
 }
 
@@ -5120,6 +5128,8 @@ TEST(vm_stack_underflow_does_not_mutate_environment)
     ASSERT(set_code != NULL);
     code_emit(set_code, OP_SET);
     code_emit(set_code, (unsigned)CELL_ID(existing));
+    code_emit(set_code, 0xFFFFFFFF);
+    code_emit(set_code, 0xFFFFFFFF);
     code_emit(set_code, OP_HALT);
 
     vm_state vm;
@@ -5934,6 +5944,212 @@ static unsigned make_test_bytecode_closure(code_object *code, unsigned env)
     gc_unprotect(1);
     CELL_TYPE(closure) = BT_VMCLOSURE;
     return closure;
+}
+
+// SET sym, through its inline cache (vm.c, ic_set), assigning the value in
+// constant 0; the instruction pushes the old value, which the run returns.
+static code_object *make_test_set_code(int64_t sym_id)
+{
+    code_object *code = code_new();
+    if (!code)
+        return NULL;
+    code_add_const(code, MAKE_FIXNUM(0));
+    code_emit(code, OP_CONST);
+    code_emit(code, 0);
+    code_emit(code, OP_SET);
+    code_emit(code, (unsigned)sym_id);
+    code_emit(code, TEST_IC_UNCACHED);
+    code_emit(code, TEST_IC_UNCACHED);
+    code_emit(code, OP_HALT);
+    return code;
+}
+
+// Run it to assign value; the old value as test_lookup_int reports one.
+static int64_t test_set_int(code_object *code, unsigned env, int64_t value)
+{
+    code->constants[0] = MAKE_FIXNUM(value);
+    return test_lookup_int(code, env);
+}
+
+static int64_t test_binding_int(unsigned var, unsigned env)
+{
+    unsigned value = lookup_silent(CELL_ID(var), env);
+    if (IS_FIXNUM(value))
+        return FIXNUM_VALUE(value);
+    return IS_CELL(value) && CELL_TYPE(value) == BT_NUM ? CELL_ID(value) : -2;
+}
+
+TEST(vm_set_cache_sees_define_in_frame_it_passed)
+{
+    GC_GUARD;
+    unsigned x = atom_from_string("ic-set-shadowed-later");
+    unsigned y = atom_from_string("ic-set-frame-var");
+    gc_protect(&x);
+    gc_protect(&y);
+    unsigned global = empty_environment();
+    gc_protect(&global);
+    defvar(x, store(1), global);
+    unsigned env = push_test_frame(y, store(0), global);
+    gc_protect(&env);
+    code_object *code = make_test_set_code(CELL_ID(x));
+    ASSERT(code != NULL);
+
+    ASSERT_EQ(test_set_int(code, env, 10), 1);
+    ASSERT_EQ(test_set_int(code, env, 11), 10);
+    ASSERT_EQ(test_binding_int(x, global), 11);
+    // An internal define after the instruction cached the outer binding:
+    // set! now assigns the new one and leaves the outer one alone.
+    defvar(x, store(2), env);
+    ASSERT_EQ(test_set_int(code, env, 12), 2);
+    ASSERT_EQ(test_set_int(code, env, 13), 12);
+    ASSERT_EQ(test_binding_int(x, env), 13);
+    ASSERT_EQ(test_binding_int(x, global), 11);
+    // Another activation, without the define, assigns the outer binding.
+    unsigned other = push_test_frame(y, store(0), global);
+    gc_protect(&other);
+    ASSERT_EQ(test_set_int(code, other, 14), 11);
+    ASSERT_EQ(test_set_int(code, env, 15), 13);
+    ASSERT_EQ(test_binding_int(x, global), 14);
+    ASSERT_EQ(test_binding_int(x, env), 15);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_set_cache_writes_through_binding_references)
+{
+    GC_GUARD;
+    unsigned target = atom_from_string("ic-set-alias-target");
+    unsigned alias = atom_from_string("ic-set-alias");
+    gc_protect(&target);
+    gc_protect(&alias);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    defvar(target, store(1), env);
+    unsigned cell = env_find_binding_cell(CELL_ID(target), env);
+    defvar_alias(alias, target, cell, env);
+    code_object *code = make_test_set_code(CELL_ID(alias));
+    ASSERT(code != NULL);
+
+    ASSERT_EQ(test_set_int(code, env, 2), 1);
+    ASSERT_EQ(test_binding_int(target, env), 2);
+    ASSERT_EQ(test_set_int(code, env, 3), 2); // the cached path
+    ASSERT_EQ(test_binding_int(target, env), 3);
+    defvar(alias, store(4), env); // replaces the reference itself
+    ASSERT_EQ(test_set_int(code, env, 5), 4);
+    ASSERT_EQ(test_binding_int(alias, env), 5);
+    ASSERT_EQ(test_binding_int(target, env), 3);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_set_cache_refuses_an_immutable_environment)
+{
+    GC_GUARD;
+    unsigned x = atom_from_string("ic-set-immutable");
+    gc_protect(&x);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    defvar(x, store(1), env);
+    code_object *code = make_test_set_code(CELL_ID(x));
+    ASSERT(code != NULL);
+
+    ASSERT_EQ(test_set_int(code, env, 2), 1);
+    ASSERT_EQ(test_set_int(code, env, 3), 2);
+    // Marked after the instruction cached the binding.
+    mark_immutable_environment(env);
+    ASSERT_EQ(test_set_int(code, env, 4), -1);
+    ASSERT_EQ(test_set_int(code, env, 5), -1);
+    ASSERT_EQ(test_binding_int(x, env), 3);
+    code_free(code);
+
+    // Reached through a nested frame, from more than one activation.
+    unsigned y = atom_from_string("ic-set-immutable-frame-var");
+    gc_protect(&y);
+    unsigned inner = push_test_frame(y, store(0), env);
+    gc_protect(&inner);
+    unsigned other = push_test_frame(y, store(0), env);
+    gc_protect(&other);
+    code = make_test_set_code(CELL_ID(x));
+    ASSERT(code != NULL);
+    ASSERT_EQ(test_set_int(code, inner, 6), -1);
+    ASSERT_EQ(test_set_int(code, other, 7), -1);
+    ASSERT_EQ(test_set_int(code, inner, 8), -1);
+    ASSERT_EQ(test_binding_int(x, env), 3);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_set_cache_demotes_a_primitive_guard)
+{
+    GC_GUARD;
+    unsigned f = atom_from_string("ic-set-guarded");
+    gc_protect(&f);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    defvar(f, store(1), env);
+    code_object *code = make_test_set_code(CELL_ID(f));
+    ASSERT(code != NULL);
+    ASSERT_EQ(test_set_int(code, env, 2), 1); // fills the cache
+
+    // The cached cell comes to hold a primitive that a guard relies on.
+    unsigned prim = mk_primop(PPLUS);
+    gc_protect(&prim);
+    ASSERT(setvar(CELL_ID(f), prim, env) != TOK_ERROR);
+    env_note_primitive_guard(CELL_ID(f), env);
+    ASSERT(env_primitive_guard_stable(CELL_ID(f)));
+    ASSERT_EQ(test_set_int(code, env, 3), -2); // the primitive
+    ASSERT(!env_primitive_guard_stable(CELL_ID(f)));
+    ASSERT_EQ(test_binding_int(f, env), 3);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_set_cache_assigns_an_unassigned_binding)
+{
+    GC_GUARD;
+    unsigned x = atom_from_string("ic-set-unassigned");
+    gc_protect(&x);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    defvar(x, CELL_UNASSIGNED, env);
+    code_object *code = make_test_set_code(CELL_ID(x));
+    ASSERT(code != NULL);
+    code->constants[0] = MAKE_FIXNUM(1);
+    ASSERT_EQ(run_test_lookup(code, env), CELL_UNSPECIFIC);
+    ASSERT_EQ(test_binding_int(x, env), 1);
+    unsigned cell = env_find_binding_cell(CELL_ID(x), env);
+    cell_set_car(cell, CELL_UNASSIGNED);
+    ASSERT_EQ(run_test_lookup(code, env), CELL_UNSPECIFIC); // cached
+    ASSERT_EQ(test_binding_int(x, env), 1);
+    code_free(code);
+    PASS();
+}
+
+TEST(vm_set_cache_is_retired_by_a_collection)
+{
+    // The cell an entry holds is not a root. Root the environment and the
+    // code (through a closure, which the code sweep traces), collect, and
+    // assign again: the moved binding must be the one assigned.
+    GC_GUARD;
+    unsigned x = atom_from_string("ic-set-across-gc");
+    gc_protect(&x);
+    unsigned env = empty_environment();
+    gc_protect(&env);
+    defvar(x, store(1), env);
+    code_object *code = make_test_set_code(CELL_ID(x));
+    ASSERT(code != NULL);
+    unsigned closure = make_test_bytecode_closure(code, env);
+    gc_protect(&closure);
+
+    for (int64_t i = 2; i < 6; i++) {
+        ASSERT_EQ(test_set_int(code, env, i), i - 1);
+        ASSERT_EQ(test_binding_int(x, env), i);
+        if (i % 2)
+            gc(0);
+        else
+            minor_gc(0);
+    }
+    PASS();
 }
 
 TEST(vm_rest_call_keeps_captured_environment_during_gc)
@@ -8928,6 +9144,12 @@ int main(void)
     RUN_TEST(vm_lookup_cache_is_dropped_by_collections);
     RUN_TEST(vm_lookup_cache_follows_binding_references);
     RUN_TEST(vm_lookup_cache_entry_belongs_to_one_instruction);
+    RUN_TEST(vm_set_cache_sees_define_in_frame_it_passed);
+    RUN_TEST(vm_set_cache_writes_through_binding_references);
+    RUN_TEST(vm_set_cache_refuses_an_immutable_environment);
+    RUN_TEST(vm_set_cache_demotes_a_primitive_guard);
+    RUN_TEST(vm_set_cache_assigns_an_unassigned_binding);
+    RUN_TEST(vm_set_cache_is_retired_by_a_collection);
     RUN_TEST(vm_call_closure_rejects_invalid_bytecode);
     RUN_TEST(vm_rest_call_keeps_captured_environment_during_gc);
     RUN_TEST(vm_frame_overflow_does_not_enter_the_callee);

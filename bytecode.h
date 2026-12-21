@@ -44,7 +44,8 @@ enum opcode {
     OP_LOOKUP, // Variable lookup: LOOKUP sym_id cache cache -> push
                // lookup(sym_id, env); the cache words are vm.c's (ic_lookup)
     OP_DEFINE, // Define variable: DEFINE sym_id -> pop val, defvar(sym_id, val)
-    OP_SET,    // Set variable: SET sym_id -> pop val, setvar(sym_id, val)
+    OP_SET,    // Set variable: SET sym_id cache cache -> pop val,
+               // setvar(sym_id, val), push the old value (vm.c, ic_set)
     OP_DEFINE_ALIAS, // Define alias: DEFINE_ALIAS alias_id target_id
                      // (target resolved in the runtime env at execution)
     OP_DEFINE_ALIAS_REF, // Define alias to a binding resolved at compile
@@ -172,7 +173,7 @@ enum opcode {
     OP_ABS,     // Absolute value: pop n, push (abs n)
 
     // Fused opcodes for reduced dispatch
-    OP_SET_VOID,          // Set variable, discard old value: SET_VOID sym_id
+    OP_SET_VOID,          // SET without the push: SET_VOID sym_id cache cache
     OP_NUMEQ_JUMPIFNOT,  // pop b,a, jump if a!=b
     OP_LT_JUMPIFNOT,     // pop b,a, jump if !(a<b)
     OP_GT_JUMPIFNOT,     // pop b,a, jump if !(a>b)
@@ -309,8 +310,9 @@ typedef struct code_object {
     // check saved instruction pointers without decoding the code again.
     // Runtime specialization and inline-cache writes preserve word widths.
     unsigned char *instruction_boundaries;
-    // Inline variable caches (vm.c, ic_lookup): the first cache word of a
-    // lookup instruction indexes this array once the instruction has run.
+    // Inline variable caches (vm.c, ic_lookup and ic_set): the first cache
+    // word of a lookup or assignment instruction indexes this array once the
+    // instruction has run.
     struct vm_ic_entry *ic_entries;
     unsigned ic_len;
     unsigned ic_cap;

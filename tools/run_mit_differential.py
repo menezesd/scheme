@@ -69,6 +69,8 @@ PROBES = [
     "(list (if #f #f) (cond (#f 1)) (case 1 ((2) 3)) (vector-fill! (make-vector 1) 0) (for-each car '()))",
     "(let ((p (list 1)) (v (vector 1)) (h (make-equal-hash-table))) (list (set-car! p 2) (vector-set! v 0 2) (hash-table-set! h 1 2) (write-string \"\")))",
     "(let* ((x 1) (old (set! x 2))) (list old x))",
+    "(let () (define (make flag) (let ((x 0)) (define (inc) (set! x (+ x 1)) x) (if flag (begin (inc) (inc))) inc)) (let* ((a (make #t)) (b (make #f)) (r1 (a)) (r2 (b)) (r3 (a)) (r4 (b)) (r5 (b))) (list r1 r2 r3 r4 r5)))",
+    "(let loop ((i 0) (acc '())) (if (= i 3) (reverse acc) (let ((x i)) (define (bump!) (set! x (* x 10)) x) (let* ((p (bump!)) (q (bump!))) (loop (+ i 1) (cons (list p q) acc))))))",
     "(list (do ((i 0 (+ i 1))) ((memv i '(2)))) (do ((i 0 (+ i 1))) ((= i 3))))",
     "(let ((h (make-equal-hash-table))) (hash-table-set! h 1 2) (let* ((a (hash-table-delete! h 1)) (b (hash-table-delete! h 1))) (list a b)))",
     "(list #\\altmode #\\U+41 #\\rubout #\\linefeed #\\nul (integer->char 1) (integer->char 8364) (integer->char 160))",

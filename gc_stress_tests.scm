@@ -1511,6 +1511,28 @@
          (list (any 1) (lset-union eq? '(a) '(b)) gs-counter gs-sys-only)))
 (set! any gs-saved-any)
 
+;; set! through the VM's inline cache writes the value cell it cached, and
+;; that cell is not a collector root: every collection moves it and must
+;; retire the entry. Each assignment boxes its value, so a stressed run
+;; collects between the lookup and the write as well. Defining the stdlib
+;; name in the user frame half way must redirect the same instruction.
+(define gs-set-user 0)
+(eval '(define gs-set-sys 0) system-global-environment)
+(define (gs-set-loop n)
+  (let ((local 0))
+    (do ((i 0 (+ i 1))) ((= i n) local)
+      (set! gs-set-user (+ gs-set-user 1))
+      (set! gs-set-sys (+ gs-set-sys 2))
+      (set! local (+ local 3))
+      (list-copy '(1 2 3)))))
+(define gs-set-first (gs-set-loop 50))
+(define gs-set-sys 1000)
+(define gs-set-second (gs-set-loop 50))
+(check "set! in a loop assigns the moved binding under collection"
+       '(150 150 100 1100 100)
+       (list gs-set-first gs-set-second gs-set-user gs-set-sys
+             (eval 'gs-set-sys system-global-environment)))
+
 ;; A user macro's alias of a stdlib name is moved, in place, onto the binding
 ;; a later top-level define gives the user frame. The alias is old by then
 ;; and the new binding young, so the move has to reach the collector's

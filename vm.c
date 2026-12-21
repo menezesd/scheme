@@ -392,12 +392,13 @@ static unsigned vm_numeq_zero(unsigned *n)
 // Inline Cached Lookup
 // ============================================================================
 //
-// OP_LOOKUP and OP_GUARD_PRIMITIVE each carry two cache
-// words. The compiler sets the first to 0xFFFFFFFF; once the instruction has
-// run it indexes code->ic_entries, whose entry records where the last full
-// lookup found the binding - its value cell, the frame holding it, and that
-// frame's depth and offset - with the environment it was found from and the
-// name's binding stamp at the time (env.h). The second word is unused.
+// OP_LOOKUP and OP_GUARD_PRIMITIVE (and OP_SET and OP_SET_VOID, see ic_set)
+// each carry two cache words. The compiler sets the first to 0xFFFFFFFF;
+// once the instruction has run it indexes code->ic_entries, whose entry
+// records where the last full lookup found the binding - its value cell,
+// the frame holding it, and that frame's depth and offset - with the
+// environment it was found from and the name's binding stamp at the time
+// (env.h). The second word is unused.
 //
 // While the stamp is unchanged, none of the frames the entry was validated
 // against has gained a binding for the name, and no collection has moved a
@@ -646,6 +647,25 @@ static struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word)
     return e;
 }
 
+// Record site, resolved under stamp, as the entry for the cache word.
+static void ic_fill(code_object *code, unsigned word, int64_t symbol,
+                    uint64_t stamp, const struct vm_ic_entry *site)
+{
+    struct vm_ic_entry *e = ic_entry_for(code, word);
+    if (!e)
+        return;
+    e->stamp = stamp;
+    e->env = site->env;
+    e->frame = site->frame;
+    e->cell = site->cell;
+    e->depth = site->depth;
+    e->offset = site->offset;
+    e->probe = env_binding_dynamic(symbol);
+    e->outer = site->outer && !e->probe;
+    if (e->probe)
+        env_note_binding_cached(symbol);
+}
+
 __attribute__((noinline)) static unsigned
 ic_lookup_miss(code_object *code, unsigned word, int64_t symbol, unsigned env)
 {
@@ -655,19 +675,7 @@ ic_lookup_miss(code_object *code, unsigned word, int64_t symbol, unsigned env)
     unsigned value = ic_resolve(symbol, env, &site, &cacheable);
     if (value == TOK_ERROR || !cacheable)
         return value;
-    struct vm_ic_entry *e = ic_entry_for(code, word);
-    if (e) {
-        e->stamp = stamp;
-        e->env = site.env;
-        e->frame = site.frame;
-        e->cell = site.cell;
-        e->depth = site.depth;
-        e->offset = site.offset;
-        e->probe = env_binding_dynamic(symbol);
-        e->outer = site.outer && !e->probe;
-        if (e->probe)
-            env_note_binding_cached(symbol);
-    }
+    ic_fill(code, word, symbol, stamp, &site);
     return value;
 }
 
@@ -782,6 +790,91 @@ static inline unsigned ic_lookup(code_object *code, unsigned word,
         }
     }
     return ic_lookup_slow(code, word, symbol, env);
+}
+
+// ============================================================================
+// Inline Cached Assignment
+// ============================================================================
+//
+// OP_SET and OP_SET_VOID carry the same two cache words as OP_LOOKUP, and
+// their entries mean the same thing: the cell is the value cell set! would
+// find, valid while the stamp is unchanged. Assignment then writes through
+// that cell exactly as setvar does once it has found it
+// (env_assign_binding_cell): through to the target of an alias, demoting a
+// primitive's guards when the cell held one. Unlike a lookup, an unassigned
+// cell is no reason to leave the cache - set! of a letrec variable before
+// its initializer has run is allowed.
+//
+// setvar refuses a binding found in an immutable environment, so such a
+// binding is never cached: the miss path checks the frame before filling the
+// entry, and leaves the assignment, and its error, to setvar. Marking a frame
+// immutable later changes every stamp (mark_immutable_environment). A
+// revalidation that moves an entry to another activation of its frame
+// checks that frame again.
+//
+// The cell an entry holds is not a GC root, and a collection may move it;
+// like every stamp, the entry's is stale after one. The caller must
+// therefore consult the cache only after anything that can allocate - boxing
+// the value being stored - and must not allocate between that and the write.
+
+// The value cell to assign, or 0 if the cache cannot vouch for one.
+static inline unsigned ic_set_cell(code_object *code, unsigned word,
+                                   int64_t symbol, unsigned env)
+{
+    unsigned idx = code->code[word];
+    if (__builtin_expect(idx < code->ic_len, 1)) {
+        struct vm_ic_entry *e = &code->ic_entries[idx];
+        if (__builtin_expect(e->word == word &&
+                                 e->stamp == env_binding_stamp(symbol),
+                             1)) {
+            if (__builtin_expect(e->env == env || e->outer, 1))
+                return e->cell;
+            unsigned frame = e->frame;
+            unsigned cell = ic_revalidate(e, symbol, env);
+            if (!cell || e->frame == frame || !env_frame_is_immutable(e->frame))
+                return cell;
+            // The entry now describes a binding set! must refuse. Stamps
+            // only grow, so this one will never match again.
+            e->stamp = env_binding_stamp(symbol) - 1;
+        }
+    }
+    return 0;
+}
+
+// set! without a usable entry: resolve the binding as setvar would, fill
+// the entry, and assign. Anything the cache would not keep - no binding, a
+// malformed frame on the way, an immutable one holding it - goes to setvar,
+// which assigns or reports the error. Returns the old value or TOK_ERROR.
+__attribute__((noinline)) static unsigned
+ic_set_miss(code_object *code, unsigned word, int64_t symbol, unsigned env,
+            unsigned val)
+{
+    uint64_t stamp = env_binding_stamp(symbol);
+    struct vm_ic_entry site;
+    bool cacheable = true;
+    unsigned found = ic_resolve(symbol, env, &site, &cacheable);
+    if (found == TOK_ERROR || !cacheable || env_frame_is_immutable(site.frame))
+        return setvar(symbol, val, env);
+    ic_fill(code, word, symbol, stamp, &site);
+    return env_assign_binding_cell(symbol, site.cell, val);
+}
+
+// Assign val (boxed) to symbol from env through the cache whose first word
+// is code->code[word], as setvar(symbol, val, env) would. Returns the old
+// value, or TOK_ERROR with the error shown.
+static inline unsigned ic_set(code_object *code, unsigned word, int64_t symbol,
+                              unsigned env, unsigned val)
+{
+    unsigned cell = ic_set_cell(code, word, symbol, env);
+    if (__builtin_expect(cell != 0, 1)) {
+        unsigned old = car(cell);
+        if (__builtin_expect(!IS_BINDING_REF(old) && !IS_BUILTIN(old), 1)) {
+            cell_set_car(cell, val);
+            return old;
+        }
+        return env_assign_binding_cell(symbol, cell, val);
+    }
+    return ic_set_miss(code, word, symbol, env, val);
 }
 
 // Global VM state for GC integration
@@ -2664,12 +2757,16 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_SET:
         case OP_SET_VOID: {
-            int64_t sym_id = vm->code->code[vm->ip++];
+            int64_t sym_id = vm->code->code[vm->ip];
+            unsigned cache_word = vm->ip + 1;
+            vm->ip += 3;
             unsigned val = vm_pop(vm);
             if (vm->error)
                 break;
+            // Boxing can collect, which retires the cache entry: consult
+            // it only afterwards (see ic_set).
             val = ensure_boxed(val);
-            unsigned old = setvar(sym_id, val, vm->env);
+            unsigned old = ic_set(vm->code, cache_word, sym_id, vm->env, val);
             if (old == TOK_ERROR)
                 VM_ERROR_BREAK(vm, ctx.last_error[0] ? ctx.last_error
                                                   : "unbound variable in set!");
