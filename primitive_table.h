@@ -26,7 +26,7 @@
 // together with PRIM_PURE (the table's FOLD shorthand sets both).
 #define PRIM_FOLDABLE (1u << 2)
 // Control primitive (apply, call/cc, eval, ...) that both engines apply
-// themselves, checking its argument count with their own messages;
+// themselves, after checking its argument count with primitive_check_argc;
 // apply_primitive_argv refuses it.
 #define PRIM_SPECIAL (1u << 3)
 // Reports a wrong argument count itself, with a message that predates the

@@ -947,11 +947,9 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
     if (!list_length_checked(args, &argc, "closure arguments"))
         return TOK_ERROR;
 
-    if ((code->has_rest ? argc < code->arity : argc != code->arity) ||
-        (code->optional_max_plus_one && argc >= code->optional_max_plus_one)) {
+    if (!procedure_accepts(closure, argc)) {
         char message[256];
-        format_arity_error(message, sizeof(message), closure, argc,
-                           code->arity, code->has_rest);
+        format_arity_error(message, sizeof(message), closure, argc);
         show_error("%s", message);
         return TOK_ERROR;
     }
@@ -1685,35 +1683,24 @@ void backtrace_lambda_label(char *buf, size_t size, const char *name,
     label_append(buf, size, &len, ")");
 }
 
-void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc,
-                        unsigned required, bool rest)
+void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc)
 {
+    unsigned min = 0, max = 0;
+    bool bounded = true;
+    procedure_arity_bounds(proc, &min, &max, &bounded);
     char repr[160];
     format_object_repr(repr, sizeof(repr), proc);
-    unsigned optional_max = 0;
-    bool bounded_optional = false;
-    if (is_bytecode_closure_object(proc)) {
-        const code_object *code = GET_CLOSURE_CODE(proc);
-        if (code->optional_max_plus_one) {
-            optional_max = code->optional_max_plus_one - 1;
-            bounded_optional = true;
-        }
-    } else if (IS_FUNCTION(proc)) {
-        bounded_optional = lowered_optional_max_arity(car(proc), &optional_max);
-    }
-    if (bounded_optional) {
-        snprintf(buf, size,
-                 "The procedure %s has been called with %u argument%s; it "
-                 "requires between %u and %u arguments.",
-                 repr, argc, argc == 1 ? "" : "s", required, optional_max);
-    } else {
-        snprintf(buf, size,
-                 "The procedure %s has been called with %u argument%s; it "
-                 "requires %s%u argument%s.",
-                 repr, argc, argc == 1 ? "" : "s",
-                 rest ? "at least " : "exactly ", required,
-                 required == 1 ? "" : "s");
-    }
+    char requires[64];
+    if (bounded && min != max)
+        snprintf(requires, sizeof(requires), "between %u and %u arguments",
+                 min, max);
+    else
+        snprintf(requires, sizeof(requires), "%s%u argument%s",
+                 bounded ? "exactly " : "at least ", min, min == 1 ? "" : "s");
+    snprintf(buf, size,
+             "The procedure %s has been called with %u argument%s; it "
+             "requires %s.",
+             repr, argc, argc == 1 ? "" : "s", requires);
 }
 
 // A call with the wrong number of arguments. Out of line and cold, so the
@@ -1721,11 +1708,10 @@ void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc,
 // to its message until the error is dispatched, which copies it into the
 // error object, so the message lives in a static buffer.
 static __attribute__((noinline, cold)) void
-vm_arity_error(vm_state *vm, unsigned fn, unsigned argc, const code_object *code)
+vm_arity_error(vm_state *vm, unsigned fn, unsigned argc)
 {
     static char message[256];
-    format_arity_error(message, sizeof(message), fn, argc, code->arity,
-                       code->has_rest);
+    format_arity_error(message, sizeof(message), fn, argc);
     VM_ERROR(vm, message);
 }
 
@@ -1834,13 +1820,8 @@ static bool vm_signal_error(vm_state *vm, const char *msg)
 // silently) from a user handler (R7RS violation). The stdlib raise is
 // (raise-now obj); raise-now itself never returns normally - the marker
 // terminates, or a handler that jumps to a continuation replaces this frame.
-static void vm_handle_raise(vm_state *vm, unsigned argc)
+static void vm_handle_raise(vm_state *vm)
 {
-    if (argc != 1) {
-        vm->sp -= argc;
-        VM_ERROR(vm, "raise: expected 1 argument");
-        return;
-    }
     unsigned handler = lookup_silent(intern("*current-exception-handler*"),
                                      exception_state_env(vm->env));
     if (handler == TOK_ERROR) {
@@ -1880,13 +1861,8 @@ static void vm_handle_raise(vm_state *vm, unsigned argc)
 // inner VM's HALT. Run in place, both are ordinary frames of one VM.
 static void vm_handle_eval(vm_state *vm, unsigned argc, unsigned *argv)
 {
-    // R7RS (and MIT Scheme, and the CPS interpreter) require the
-    // environment argument.
-    if (argc != 2) {
-        vm->sp -= argc;
-        VM_ERROR(vm, "eval: expected 2 arguments");
-        return;
-    }
+    // R7RS (and MIT Scheme) require the environment argument; the table
+    // gives eval exactly 2.
     unsigned expr = argv[0];
     unsigned eval_env = argv[1];
     vm->sp -= argc;
@@ -1947,12 +1923,7 @@ static bool vm_push_multiple_values(vm_state *vm, unsigned values,
 static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
                             bool tail)
 {
-    if (argc < 2) {
-        VM_ERROR(vm, "apply: expected at least 2 arguments");
-        return false;
-    }
-
-    unsigned proc = argv[0];
+    unsigned proc = argv[0]; // argc >= 2, checked by the caller
     unsigned last_list = argv[argc - 1];
     unsigned last_count = 0;
     if (!list_length_checked(last_list, &last_count, "apply")) {
@@ -2019,109 +1990,24 @@ static code_object *get_load_driver_code(void)
     return code;
 }
 
-static FILE *vm_open_load_file(const char *filename, char **opened_name)
-{
-    *opened_name = NULL;
-    FILE *f = fopen(filename, "r");
-    if (f) {
-        *opened_name = checked_string_copy(filename);
-        return f;
-    }
-    // Try with .scm appended, unless the name already ends in .scm
-    size_t len = strlen(filename);
-    if ((len >= 4 && strcmp(filename + len - 4, ".scm") == 0) ||
-        len > SIZE_MAX - 5)
-        return NULL;
-    char *with_ext = checked_malloc_flex(0, len + 5, 1);
-    if (!with_ext)
-        return NULL;
-    memcpy(with_ext, filename, len);
-    memcpy(with_ext + len, ".scm", 5);
-    f = fopen(with_ext, "r");
-    if (!f) {
-        free(with_ext);
-        return NULL;
-    }
-    *opened_name = with_ext;
-    return f;
-}
-
 // (load filename): read every form up front (as the interpreter does), then
 // hand them to the load driver, which evaluates them one at a time in the
 // current environment. Each form is compiled only when its turn comes, so a
 // macro defined by one form is visible to the next.
 static void vm_handle_load(vm_state *vm, unsigned argc, unsigned *argv)
 {
-    if (argc != 1) {
-        vm->sp -= argc;
-        VM_ERROR(vm, "load: expected 1 argument");
-        return;
-    }
     unsigned filename_cell = argv[0];
     vm->sp -= argc;
-    if (!IS_STRING(filename_cell)) {
-        VM_ERROR(vm, "load: expected string argument");
-        return;
-    }
     code_object *driver = get_load_driver_code();
     if (!driver) {
         VM_ERROR(vm, "load: out of memory");
         return;
     }
-    char *filename_arg = require_string_ptr(filename_cell, "load");
-    if (!filename_arg) {
-        VM_ERROR(vm, ctx.last_error);
-        return;
-    }
-    char *filename = checked_string_copy(filename_arg);
-    if (!filename) {
-        VM_ERROR(vm, "load: out of memory");
-        return;
-    }
-    char *opened_name = NULL;
-    FILE *f = vm_open_load_file(filename, &opened_name);
-    if (!f) {
-        show_error("load: cannot open file: %s", filename);
-        free(filename);
-        VM_ERROR(vm, ctx.last_error);
-        return;
-    }
-    free(filename);
-
-    const char *old_filename = reader_get_filename();
-    reader_set_filename(opened_name ? opened_name : "<load>");
-    reader_reset_position();
-
     GC_GUARD;
-    unsigned forms = 0, forms_tail = 0;
+    unsigned forms = 0;
     gc_protect(&forms);
-    gc_protect(&forms_tail);
-    bool failed = false;
-    for (;;) {
-        unsigned expr = read_obj_port(f);
-        if (expr == TOK_ERROR) {
-            failed = true;
-            break;
-        }
-        if (is_eof_object(expr))
-            break;
-        if (expr == TOK_CLOSE || expr == TOK_DOT) {
-            show_error("load: unexpected reader token");
-            failed = true;
-            break;
-        }
-        list_append(&forms, &forms_tail, expr);
-    }
-    reader_forget_port(f);
-    if (fclose(f) != 0 && !failed) {
-        show_error("load: close failed");
-        failed = true;
-    }
-    reader_set_filename(old_filename);
-    reader_reset_position();
-    free(opened_name);
-    if (failed) {
-        VM_ERROR(vm, ctx.last_error[0] ? ctx.last_error : "load failed");
+    if (!reader_read_file_forms(filename_cell, &forms)) {
+        VM_ERROR(vm, ctx.last_error);
         return;
     }
 
@@ -2146,11 +2032,6 @@ static void vm_handle_load(vm_state *vm, unsigned argc, unsigned *argv)
 static void vm_handle_call_with_values(vm_state *vm, unsigned argc,
                                        unsigned *argv, bool tail)
 {
-    if (argc != 2) {
-        vm->sp -= argc;
-        VM_ERROR(vm, "call-with-values: expected 2 arguments");
-        return;
-    }
     unsigned producer = argv[0];
     unsigned consumer = argv[1];
     vm->sp -= argc;
@@ -2205,6 +2086,14 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
                                        unsigned argc, unsigned *argv,
                                        bool tail)
 {
+    // The control primitives' argument counts come from primitive_table.c,
+    // checked here as apply_primitive_argv checks the others'.
+    if (primitive_has_flag(prim_id, PRIM_SPECIAL) &&
+        !primitive_check_argc((unsigned)prim_id, argc)) {
+        vm->sp -= argc;
+        vm_signal_error(vm, ctx.last_error);
+        return true;
+    }
     switch (prim_id) {
     case PLIST:
         vm_build_stack_list(vm, argc);
@@ -2235,11 +2124,6 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
     }
     case PCALLCC: {
         // call/cc: pass continuation to procedure
-        if (argc != 1) {
-            vm->sp -= argc;
-            VM_ERROR(vm, "call/cc: expected 1 argument");
-            return true;
-        }
         GC_GUARD;
         unsigned proc = argv[0];
         vm->sp -= argc;
@@ -2254,7 +2138,7 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         vm_handle_apply(vm, argc, argv, tail);
         return true;
     case PRAISENOW:
-        vm_handle_raise(vm, argc);
+        vm_handle_raise(vm);
         return true;
     case PCALLWITHVALUES:
         vm_handle_call_with_values(vm, argc, argv, tail);
@@ -2263,11 +2147,6 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         vm_handle_eval(vm, argc, argv);
         return true;
     case PINTERACTIONENV:
-        vm->sp -= argc;
-        if (argc != 0) {
-            VM_ERROR(vm, "interaction-environment: expected 0 arguments");
-            return true;
-        }
         vm_push(vm, exception_state_env(vm->env));
         return true;
     case PLOAD:
@@ -2334,8 +2213,8 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         unsigned *argv = &vm->stack[vm->sp - argc];
 
         // First-class uses of call/cc, apply, call-with-values, eval, ...
-        // (apply_primitive_argv rejects them as "should be handled in
-        // apply_function").
+        // (apply_primitive_argv rejects them: "must be applied by the
+        // evaluator").
         if (vm_apply_special_primitive(vm, prim_id, argc, argv, tail))
             return;
 
@@ -2347,17 +2226,12 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
     if (code) {
         unsigned closure_env = GET_CLOSURE_ENV(fn);
 
-        // Check arity
-        if (!code->has_rest && argc != code->arity) {
-            vm_arity_error(vm, fn, argc, code);
-            return;
-        }
-        if (code->has_rest && argc < code->arity) {
-            vm_arity_error(vm, fn, argc, code);
-            return;
-        }
-        if (code->optional_max_plus_one && argc >= code->optional_max_plus_one) {
-            vm_arity_error(vm, fn, argc, code);
+        // Check arity (procedure_accepts, inlined for the call path). The
+        // code object was checked on its first call (see `verified`).
+        if ((code->has_rest ? argc < code->arity : argc != code->arity) ||
+            (code->optional_max_plus_one &&
+             argc >= code->optional_max_plus_one)) {
+            vm_arity_error(vm, fn, argc);
             return;
         }
 

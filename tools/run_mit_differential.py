@@ -1080,6 +1080,14 @@ PROBES.extend([
     "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:bad-range-argument 5 #f)))))",
     "(call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (condition/report-string e))) (lambda () (error:bad-range-argument 5 'foo)))))",
     "(error:wrong-type-argument 5 'foo)",
+# load: a name that does not exist is retried with ".scm" appended, in both
+# Vesper engines as in MIT; a wrong argument count to a control primitive is
+# an error. procedure-arity agrees for each kind of procedure.
+PROBES.extend([
+    "(let* ((base (string-append \"/tmp/vesper-load-probe-\" (number->string (random 1000000000)))) (path (string-append base \".scm\"))) (call-with-output-file path (lambda (p) (write '(define load-probe-value 42) p) (write '(+ load-probe-value 1) p))) (let ((r (load base))) (delete-file path) r))",
+    "(load \"/nonexistent/vesper-load-probe\")",
+    "(list (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'apply)) (lambda () (apply car))))) (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'cwv)) (lambda () (call-with-values 1))))) (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'ie)) (lambda () (interaction-environment 1))))))",
+    "(map procedure-arity (list car (lambda (a b) a) (lambda (a . r) a) (lambda r r)))",
 ])
 
 PROBES.extend(mit_library_probes())

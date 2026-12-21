@@ -641,11 +641,17 @@ void backtrace_print_pending(void);
 // A frame of the stdlib's exception and control machinery (raise, error,
 // with-exception-handler, ...), which a backtrace leaves out.
 bool backtrace_hides(const char *name, const char *file);
-// The message for calling proc with argc arguments when it takes `required`
-// (at least, with a rest parameter): "f: expected 2 arguments, got 1", the
-// procedure written as #[compound-procedure 12] when it has no name.
-void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc,
-                        unsigned required, bool rest);
+// The argument counts procedure proc accepts (builtin, bytecode or
+// interpreted closure, or continuation): at least *min and, when *bounded, at
+// most *max. Returns false with ctx.last_error set if proc is not a
+// procedure. procedure_accepts is false for a non-procedure too.
+bool procedure_arity_bounds(unsigned proc, unsigned *min, unsigned *max,
+                            bool *bounded);
+bool procedure_accepts(unsigned proc, unsigned argc);
+// MIT's message for calling proc with argc arguments it does not accept:
+// "The procedure #[compound-procedure 12 f] has been called with 1 argument;
+// it requires exactly 2 arguments."
+void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc);
 // Append a procedure's lambda list, (name a b . rest) or (lambda (a b)), to
 // buf.
 void backtrace_lambda_label(char *buf, size_t size, const char *name,

@@ -3096,3 +3096,94 @@ void reader_forget_port(FILE *port)
         reader_history_len = 0;
     }
 }
+
+// Open a file for load. Like MIT, a name that does not exist as given is
+// retried with ".scm" appended (unless it already ends in ".scm"). Returns
+// the stream and sets *opened_name to a malloc'd copy of the name opened.
+static FILE *open_load_file(const char *filename, char **opened_name)
+{
+    *opened_name = NULL;
+    FILE *f = fopen(filename, "r");
+    if (f) {
+        *opened_name = checked_string_copy(filename);
+        if (!*opened_name) {
+            fclose(f);
+            return NULL;
+        }
+        return f;
+    }
+    size_t len = strlen(filename);
+    if ((len >= 4 && strcmp(filename + len - 4, ".scm") == 0) ||
+        len > SIZE_MAX - 5)
+        return NULL;
+    char *with_ext = checked_malloc_flex(0, len + 5, 1);
+    if (!with_ext)
+        return NULL;
+    memcpy(with_ext, filename, len);
+    memcpy(with_ext + len, ".scm", 5);
+    f = fopen(with_ext, "r");
+    if (!f) {
+        free(with_ext);
+        return NULL;
+    }
+    *opened_name = with_ext;
+    return f;
+}
+
+bool reader_read_file_forms(unsigned filename_cell, unsigned *forms_out)
+{
+    *forms_out = 0;
+    const char *arg = require_string_ptr(filename_cell, "load");
+    if (!arg)
+        return false;
+    // Copy the name: the string cell is not rooted while the file is read.
+    char *filename = checked_string_copy(arg);
+    if (!filename)
+        return false;
+    char *opened_name = NULL;
+    FILE *f = open_load_file(filename, &opened_name);
+    if (!f) {
+        show_error("load: cannot open file: %s", filename);
+        free(filename);
+        return false;
+    }
+    free(filename);
+
+    const char *old_filename = reader_get_filename();
+    reader_set_filename(opened_name);
+    reader_reset_position();
+
+    GC_GUARD;
+    unsigned forms = 0, forms_tail = 0;
+    gc_protect(&forms);
+    gc_protect(&forms_tail);
+    bool ok = true;
+    for (;;) {
+        unsigned expr = read_obj_port(f);
+        if (expr == TOK_ERROR) {
+            ok = false;
+            break;
+        }
+        if (is_eof_object(expr))
+            break;
+        if (expr == TOK_CLOSE || expr == TOK_DOT) {
+            show_error("load: unexpected reader token");
+            ok = false;
+            break;
+        }
+        list_append(&forms, &forms_tail, expr);
+    }
+    reader_forget_port(f);
+    if (fclose(f) != 0 && ok) {
+        show_error("load: close failed");
+        ok = false;
+    }
+    reader_set_filename(old_filename);
+    reader_reset_position();
+    free(opened_name);
+    if (ok)
+        *forms_out = forms;
+    else if (!ctx.last_error[0])
+        show_error("load failed");
+    return ok;
+}

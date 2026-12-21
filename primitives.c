@@ -3569,39 +3569,12 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
     }
 }
 
+// The control primitives (PRIM_SPECIAL) are applied by the engines
+// themselves, never through apply_primitive_argv.
 static unsigned unsupported_special_primitive(unsigned prim_id)
 {
-    const char *message = NULL;
-    switch (prim_id) {
-    case PAPPLY:
-        message = "apply: internal error - should be handled in apply_function";
-        break;
-    case PLOAD:
-        message = "load: internal error - should be handled in apply_function";
-        break;
-    case PCALLCC:
-        message = "call/cc must be called as a function, not a primitive";
-        break;
-    case PCALLWITHVALUES:
-        message = "call-with-values: internal error - should be handled in "
-                  "apply_function";
-        break;
-    case PEVAL:
-        message = "eval: internal error - should be handled in apply_function";
-        break;
-    case PINTERACTIONENV:
-        message = "interaction-environment: internal error - should be "
-                  "handled in apply_function";
-        break;
-    case PRAISENOW:
-        message = "raise-now: internal error - should be handled in "
-                  "apply_function";
-        break;
-    default:
-        message = "primitive: unsupported special primitive";
-        break;
-    }
-    show_error("%s", message);
+    show_error("%s: must be applied by the evaluator",
+               primitive_table[prim_id].name);
     return TOK_ERROR;
 }
 
@@ -4027,6 +4000,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PCALLWITHVALUES:
     case PEVAL:
     case PINTERACTIONENV:
+    case PRAISENOW:
         return unsupported_special_primitive(prim_id);
 
     // ========================================================================
@@ -4083,6 +4057,21 @@ static bool primitive_argc_ok(const primitive_info *info, unsigned argc)
            (argc <= info->max_args || info->max_args == PRIM_ARGS_ANY);
 }
 
+bool primitive_check_argc(unsigned prim_id, unsigned argc)
+{
+    const primitive_info *info = primitive_info_for(prim_id);
+    if (!info) {
+        show_error("unknown primitive: %u", prim_id);
+        return false;
+    }
+    if (primitive_argc_ok(info, argc))
+        return true;
+    check_argc(argc, info->min_args,
+               info->max_args == PRIM_ARGS_ANY ? (unsigned)-1 : info->max_args,
+               primitive_error_name(info));
+    return false;
+}
+
 unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
 {
     if (argc > 0 && !argv) {
@@ -4097,10 +4086,7 @@ unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
     const primitive_info *info = &primitive_table[prim_id];
     if (!primitive_argc_ok(info, argc) &&
         !(info->flags & (PRIM_OWN_ARITY | PRIM_SPECIAL))) {
-        check_argc(argc, info->min_args,
-                   info->max_args == PRIM_ARGS_ANY ? (unsigned)-1
-                                                   : info->max_args,
-                   primitive_error_name(info));
+        primitive_check_argc(prim_id, argc); // reports the count
         return TOK_ERROR;
     }
 

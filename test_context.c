@@ -7397,6 +7397,17 @@ TEST(primitive_arity_checked_from_table)
     // A primitive that reports its own count keeps its message.
     ASSERT_EQ(apply_primitive_argv(PMINUS, 0, argv), TOK_ERROR);
     ASSERT_STR_EQ(ctx.last_error, "-: requires at least one argument");
+    // The engines check the control primitives' counts the same way.
+    ASSERT(primitive_check_argc(PAPPLY, 2));
+    ASSERT(!primitive_check_argc(PAPPLY, 1));
+    ASSERT_STR_EQ(ctx.last_error,
+                  "apply: too few arguments (expected 2, got 1)");
+    ASSERT(!primitive_check_argc(PINTERACTIONENV, 1));
+    ASSERT_STR_EQ(ctx.last_error, "interaction-environment: too many "
+                                  "arguments (expected at most 0)");
+    // ...and refuse to apply them as ordinary primitives.
+    ASSERT_EQ(apply_primitive_argv(PEVAL, 2, argv), TOK_ERROR);
+    ASSERT_STR_EQ(ctx.last_error, "eval: must be applied by the evaluator");
     // Any number of arguments, including more than PRIM_ARGS_ANY.
     unsigned many[300];
     for (unsigned i = 0; i < 300; i++)

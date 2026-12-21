@@ -37,6 +37,7 @@
 #include "eval.h"
 #include "bytecode.h"
 #include "eval_internal.h"
+#include "primitive_table.h"
 #include "reader.h"
 #include "writer.h"
 #include <stdlib.h>
@@ -957,11 +958,6 @@ static void apply_cont_step(void)
 // (apply proc arg1 arg2 ... arglist) - prepend args to arglist
 static void apply_apply(unsigned args, unsigned env, unsigned cont)
 {
-    if (!args || !cdr(args)) {
-        show_error("apply expects at least two arguments");
-        cps_signal_current_error(env, cont);
-        return;
-    }
     GC_GUARD;
     unsigned proc = car(args);
     args = cdr(args);
@@ -996,72 +992,12 @@ static void apply_apply(unsigned args, unsigned env, unsigned cont)
 // (load filename): read the whole file, then evaluate its forms in env.
 static void apply_load(unsigned args, unsigned env, unsigned cont)
 {
-    if (!args || cdr(args)) {
-        show_error("load expects exactly one argument");
-        cps_signal_current_error(env, cont);
-        return;
-    }
-    unsigned filename_arg = car(args);
-    if (!IS_STRING(filename_arg)) {
-        show_error("load: expected string argument");
-        cps_signal_current_error(env, cont);
-        return;
-    }
-    const char *filename = GET_STRING_PTR(filename_arg);
-    if (!string_is_registered(filename)) {
-        show_error("load: invalid string");
-        cps_signal_current_error(env, cont);
-        return;
-    }
-    const char *old_filename = reader_get_filename();
-    char *filename_copy = checked_string_copy(filename);
-    if (!filename_copy) {
-        show_error("load: out of memory");
-        cps_signal_current_error(env, cont);
-        return;
-    }
-    FILE *f = fopen(filename, "r");
-    if (!f) {
-        show_error("load: cannot open file: %s", filename);
-        free(filename_copy);
-        cps_signal_current_error(env, cont);
-        return;
-    }
-    reader_set_filename(filename_copy);
-    reader_reset_position();
-
-    unsigned exprs = 0, exprs_tail = 0;
-    bool load_failed = false;
     GC_GUARD;
+    unsigned exprs = 0;
     gc_protect(&exprs);
-    gc_protect(&exprs_tail);
     gc_protect(&env);
     gc_protect(&cont);
-    for (;;) {
-        unsigned expr = read_obj_port(f);
-        if (expr == TOK_ERROR) {
-            load_failed = true;
-            break;
-        }
-        if (is_eof_object(expr))
-            break;
-        if (expr == TOK_CLOSE || expr == TOK_DOT) {
-            show_error("load: unexpected reader token");
-            load_failed = true;
-            break;
-        }
-        list_append(&exprs, &exprs_tail, expr);
-    }
-    reader_forget_port(f);
-    if (fclose(f) != 0) {
-        show_error("load: close failed");
-        load_failed = true;
-    }
-    reader_set_filename(old_filename);
-    reader_reset_position();
-    free(filename_copy);
-
-    if (load_failed) {
+    if (!reader_read_file_forms(car(args), &exprs)) {
         cps_signal_current_error(env, cont);
         return;
     }
@@ -1092,13 +1028,21 @@ static void apply_load(unsigned args, unsigned env, unsigned cont)
 static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
                           unsigned cont)
 {
-    // Special handling for call/cc
-    if (prim_id == PCALLCC) {
-        if (!args || cdr(args)) {
-            show_error("call/cc expects exactly one argument");
+    // The control primitives' argument counts come from primitive_table.c,
+    // checked here as apply_primitive_argv checks the others'. gc-flip is an
+    // ordinary primitive that the interpreter applies itself.
+    if (primitive_has_flag(prim_id, PRIM_SPECIAL) || prim_id == PGCFLIP) {
+        unsigned argc = 0;
+        for (unsigned a = args; a; a = cdr(a)) // built by the evaluator
+            argc++;
+        if (!primitive_check_argc((unsigned)prim_id, argc)) {
             cps_signal_current_error(env, cont);
             return;
         }
+    }
+
+    // Special handling for call/cc
+    if (prim_id == PCALLCC) {
         GC_GUARD;
         unsigned proc = car(args);
         gc_protect(&proc);
@@ -1116,11 +1060,6 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
 
     // Special handling for call-with-values
     if (prim_id == PCALLWITHVALUES) {
-        if (!args || !cdr(args) || cddr(args)) {
-            show_error("call-with-values expects exactly two arguments");
-            cps_signal_current_error(env, cont);
-            return;
-        }
         GC_GUARD;
         unsigned producer = car(args);
         unsigned consumer = cadr(args);
@@ -1143,11 +1082,6 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
     // (R7RS violation). Cannot go through apply_primitive - raising is
     // engine machinery, not a pure primitive.
     if (prim_id == PRAISENOW) {
-        if (!args || cdr(args)) {
-            show_error("raise expects exactly one argument");
-            cps_signal_current_error(env, cont);
-            return;
-        }
         unsigned obj = car(args);
         unsigned handler = lookup_silent(
             intern("*current-exception-handler*"),
@@ -1171,11 +1105,6 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
 
     // Special handling for eval
     if (prim_id == PEVAL) {
-        if (!args || !cdr(args) || cddr(args)) {
-            show_error("eval expects exactly two arguments");
-            cps_signal_current_error(env, cont);
-            return;
-        }
         // The expression is evaluated directly in the environment it
         // was given. The caller's exception handlers stay in effect
         // without any help from here: the exception machinery reads them
@@ -1190,11 +1119,6 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
 
     // Special handling for interaction-environment
     if (prim_id == PINTERACTIONENV) {
-        if (args) {
-            show_error("interaction-environment expects no arguments");
-            cps_signal_current_error(env, cont);
-            return;
-        }
         // The interaction environment is the top-level environment, not
         // a lexical frame around the call site.  In standalone harnesses
         // ctx.global_environment is unset, so exception_state_env falls
@@ -1205,11 +1129,6 @@ static void apply_builtin(int64_t prim_id, unsigned args, unsigned env,
 
     // Special handling for gc-flip
     if (prim_id == PGCFLIP) {
-        if (args) {
-            show_error("gc-flip expects no arguments");
-            cps_signal_current_error(env, cont);
-            return;
-        }
         // Trigger garbage collection with environment as root
         // Set tramp state so gc() collects the right things
         tramp.cont = cont;
@@ -1272,10 +1191,8 @@ void apply_function(unsigned fn, unsigned args, unsigned env, unsigned cont)
                 return;
             }
             if (argc > optional_max) {
-                unsigned required, tail;
-                if (pair_chain_length_and_tail(params, &required, &tail))
-                    format_arity_error(ctx.last_error, sizeof(ctx.last_error),
-                                       fn, argc, required, true);
+                format_arity_error(ctx.last_error, sizeof(ctx.last_error), fn,
+                                   argc);
                 cps_signal_current_error(env, cont);
                 return;
             }
@@ -1284,15 +1201,11 @@ void apply_function(unsigned fn, unsigned args, unsigned env, unsigned cont)
         if (frame == TOK_ERROR) {
             // bind_params reports a wrong argument count without saying
             // whose; name the procedure, as the VM does.
-            if (strcmp(ctx.last_error, "procedure: too few arguments") == 0 ||
-                strcmp(ctx.last_error, "procedure: too many arguments") == 0) {
-                unsigned required, tail, argc;
-                if (pair_chain_length_and_tail(params, &required, &tail) &&
-                    list_length_checked(args, &argc, "procedure") &&
-                    (tail ? argc < required : argc != required))
-                    format_arity_error(ctx.last_error, sizeof(ctx.last_error),
-                                       fn, argc, required, tail != 0);
-            }
+            unsigned argc, tail;
+            if (pair_chain_length_and_tail(args, &argc, &tail) && !tail &&
+                !procedure_accepts(fn, argc))
+                format_arity_error(ctx.last_error, sizeof(ctx.last_error), fn,
+                                   argc);
             cps_signal_current_error(env, cont);
             return;
         }

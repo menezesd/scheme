@@ -9384,6 +9384,46 @@
                              (string=? displayed expected-display))
                         bad
                         (cons (list x written displayed) bad)))))))
+;; Both engines read a loaded file through one reader helper.
+(test "load retries a missing name with .scm appended, as MIT does" '(42 43)
+      (let* ((base (temporary-file-path))
+             (path (string-append base ".scm")))
+        (call-with-output-file path
+          (lambda (p) (write '(define load-scm-fallback 42) p)
+                      (write 'load-scm-fallback p)))
+        (let ((r (load base)))
+          (delete-file path)
+          (list r (+ load-scm-fallback 1)))))
+(test "load of an empty file and a missing file in both engines" '(#t "load: cannot open file: /nonexistent/vesper-none")
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path (lambda (p) #t))
+        (load path)
+        (delete-file path)
+        (list #t (arity-test-message (lambda () (load "/nonexistent/vesper-none"))))))
+(test "control primitives check their counts from the primitive table"
+      '("call-with-values: too few arguments (expected 2, got 1)"
+        "interaction-environment: too many arguments (expected at most 0)"
+        "eval: too few arguments (expected 2, got 1)"
+        "load: too many arguments (expected at most 1)"
+        "gc-flip: too many arguments (expected at most 0)"
+        "The object 1, passed as an argument to load, is not the correct type.")
+      (map arity-test-message
+           (list (lambda () (call-with-values 1))
+                 (lambda () (interaction-environment 1)) (lambda () (eval 1))
+                 (lambda () (load "a" "b")) (lambda () (gc-flip 1 2))
+                 (lambda () (load 1)))))
+(test "closure arity errors name the procedure in both engines"
+      '("arity-two] has been called with 1 argument; it requires exactly 2 arguments."
+        "arity-rest] has been called with 0 arguments; it requires at least 1 argument.")
+      (let ()
+        (define (arity-two a b) a)
+        (define (arity-rest a . r) a)
+        (map (lambda (thunk)
+               ;; From the name on: the hash number depends on what ran before.
+               (let ((m (arity-test-message thunk)))
+                 (substring m (string-search-forward "arity-" m 0)
+                            (string-length m))))
+             (list (lambda () (arity-two 1)) (lambda () (arity-rest))))))
 
 ;;; ============================================================================
 ;;; The unspecific object (MIT)

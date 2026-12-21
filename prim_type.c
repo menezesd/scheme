@@ -139,46 +139,63 @@ unsigned apply_type_predicate(unsigned prim_id, unsigned argc,
     return scheme_bool(entry->predicate(argv[0]));
 }
 
-// (procedure-arity proc): MIT's (min . max) pair, with max #f when there is
-// no upper bound. A continuation accepts any number of values.
-unsigned procedure_arity_value(unsigned proc)
+bool procedure_arity_bounds(unsigned proc, unsigned *min, unsigned *max,
+                            bool *bounded)
 {
-    unsigned min = 0;
-    unsigned max = 0;
-    bool bounded = true;
+    *min = *max = 0;
+    *bounded = true;
     if (IS_BUILTIN(proc)) {
         const primitive_info *info = primitive_info_for(CELL_ID(proc));
         if (!info) {
             show_error("procedure-arity: unknown primitive");
-            return TOK_ERROR;
+            return false;
         }
-        min = info->min_args;
-        max = info->max_args;
-        bounded = info->max_args != PRIM_ARGS_ANY;
+        *min = info->min_args;
+        *max = info->max_args;
+        *bounded = info->max_args != PRIM_ARGS_ANY;
     } else if (is_bytecode_closure_object(proc)) {
         const code_object *code = GET_CLOSURE_CODE(proc);
-        min = max = code->arity;
-        bounded = !code->has_rest;
+        *min = *max = code->arity;
+        *bounded = !code->has_rest;
         if (code->optional_max_plus_one) {
-            bounded = true;
-            max = code->optional_max_plus_one - 1;
+            *bounded = true;
+            *max = code->optional_max_plus_one - 1;
         }
     } else if (IS_FUNCTION(proc)) {
         unsigned tail;
-        if (!pair_chain_length_and_tail(car(proc), &min, &tail)) {
+        if (!pair_chain_length_and_tail(car(proc), min, &tail)) {
             show_error("procedure-arity: circular formals");
-            return TOK_ERROR;
+            return false;
         }
-        max = min;
-        bounded = IS_NIL(tail);
-        if (!bounded)
-            bounded = lowered_optional_max_arity(car(proc), &max);
+        *max = *min;
+        *bounded = IS_NIL(tail);
+        if (!*bounded)
+            *bounded = lowered_optional_max_arity(car(proc), max);
     } else if (IS_CONT(proc) || is_vm_continuation_object(proc)) {
-        bounded = false;
+        *bounded = false; // a continuation accepts any number of values
     } else {
         show_error("procedure-arity: not a procedure");
-        return TOK_ERROR;
+        return false;
     }
+    return true;
+}
+
+bool procedure_accepts(unsigned proc, unsigned argc)
+{
+    unsigned min, max;
+    bool bounded;
+    return procedure_arity_bounds(proc, &min, &max, &bounded) &&
+           argc >= min && (!bounded || argc <= max);
+}
+
+// (procedure-arity proc): MIT's (min . max) pair, with max #f when there is
+// no upper bound.
+unsigned procedure_arity_value(unsigned proc)
+{
+    unsigned min, max;
+    bool bounded;
+    if (!procedure_arity_bounds(proc, &min, &max, &bounded))
+        return TOK_ERROR;
     GC_GUARD;
     unsigned lo = store(min);
     gc_protect(&lo);

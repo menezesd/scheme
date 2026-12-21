@@ -62,6 +62,13 @@ void reader_port_note_bytes_read(FILE *port, size_t count);
 // Discard saved reader state for a port before closing it
 void reader_forget_port(FILE *port);
 
+// Read every form of the file named by the string filename_cell, for load.
+// A name that does not exist is retried with ".scm" appended, as in MIT.
+// The reader's filename and position are restored afterwards. On success
+// *forms_out is the list of forms (the caller must root it before
+// allocating); on failure returns false with ctx.last_error set.
+bool reader_read_file_forms(unsigned filename_cell, unsigned *forms_out);
+
 // Read and parse a list from input
 unsigned read_list(void);
 
