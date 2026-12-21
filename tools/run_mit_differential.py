@@ -530,6 +530,10 @@ PROBES = [
     "(let-syntax ((push (rsc-macro-transformer (lambda (f e) `(,(make-syntactic-closure e '() 'set!) ,(caddr f) (,(make-syntactic-closure e '() 'cons) ,(cadr f) ,(caddr f))))))) (let ((cons list) (l '())) (push 1 l) l))",
     "(let-syntax ((push (sc-macro-transformer (lambda (f e) (let ((item (make-syntactic-closure e '() (cadr f))) (lst (make-syntactic-closure e '() (caddr f)))) `(set! ,lst (cons ,item ,lst))))))) (let ((cons list) (l '())) (push 3 l) l))",
     "(let-syntax ((m (sc-macro-transformer (lambda (f e) `(quote ,(list (identifier? 'a) (identifier? (close-syntax 'a e)) (identifier? 1) (identifier=? e 'a e 'a) (identifier=? e 'a e 'b))))))) (m))",
+    # read on a string port reads from the port's buffer and leaves it just
+    # past the datum, so later reads and read-char/read-line pick up there.
+    '(let ((q (open-input-string "λx \\"é\\" (ü) ABC rest\\nnext"))) (let* ((d1 (read q)) (d2 (read q)) (d3 (read q)) (d4 (read q)) (c (read-char q)) (l1 (read-line q)) (l2 (read-line q)) (e (read q))) (list d1 d2 d3 d4 c l1 l2 (eof-object? e))))',
+    '(let ((q (open-input-string "abc(1 2)"))) (let* ((a (read q)) (c (peek-char q)) (b (read q))) (list a c b (eof-object? (read q)))))',
 ]
 
 # Compare every element across the native/fallback boundary. The step and

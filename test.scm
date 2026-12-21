@@ -9483,6 +9483,85 @@
 (test "fresh-line returns unspecific" #!unspecific
       (fresh-line (open-output-string)))
 
+;;; Port input: the reader tracks a file port's offset without ftell, and
+;;; reads a string port's buffer in place
+(test "read-char, peek-char, unread-char, read-line, read-string and read mix on a file port"
+      '(#\a #\b b #\space cd " tail" (x y) #\newline #\newline z "" "line"
+        "λé " (ü) " rest" #t)
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path
+          (lambda (o)
+            (write-string "ab cd tail\n(X y)\nZ\nline\nλé (ü) rest" o)))
+        (let* ((p (open-input-file path))
+               (c1 (read-char p))
+               (pk (peek-char p))
+               (d1 (read p))
+               (c2 (read-char p))
+               (u (unread-char c2 p))
+               (d2 (read p))
+               (l1 (read-line p))
+               (d3 (read p))
+               (c3 (read-char p))
+               (u2 (unread-char c3 p))
+               (c4 (read-char p))
+               (d4 (read p))
+               (l2 (read-line p))
+               (l3 (read-line p))
+               (s1 (read-string 3 p))
+               (d5 (read p))
+               (l4 (read-line p))
+               (e (read p)))
+          (close-port p)
+          (delete-file path)
+          (list c1 pk d1 c2 d2 l1 d3 c3 c4 d4 l2 l3 s1 d5 l4 (eof-object? e)))))
+(test "#!no-fold-case on a file port survives read-char between reads"
+      '(|FOO| #\space |BAR|)
+      (let ((path (temporary-file-path)))
+        (call-with-output-file path
+          (lambda (o) (write-string "#!no-fold-case FOO BAR" o)))
+        (let* ((p (open-input-file path))
+               (a (read p))
+               (c (read-char p))
+               (b (read p)))
+          (close-port p)
+          (delete-file path)
+          (list a c b))))
+(test "read-u8, peek-u8 and read-bytevector interleave on a binary file"
+      '(0 1 #u8(1 2 3) 4 5 #u8(5 6 7 8 9) #t)
+      (let ((path (temporary-file-path)))
+        (call-with-binary-output-file path
+          (lambda (o) (write-bytevector (bytevector 0 1 2 3 4 5 6 7 8 9) o)))
+        (let* ((b (open-binary-input-file path))
+               (a (read-u8 b)) (pk (peek-u8 b)) (bv (read-bytevector 3 b))
+               (c (read-u8 b)) (pk2 (peek-u8 b)) (bv2 (read-bytevector 10 b))
+               (e (read-u8 b)))
+          (close-port b)
+          (delete-file path)
+          (list a pk bv c pk2 bv2 (eof-object? e)))))
+(test "successive reads from a string port keep its position in characters"
+      '(λx "é" (ü) abc #\space "rest" "next" #t)
+      (let* ((q (open-input-string "λx \"é\" (ü) ABC rest\nnext"))
+             (d1 (read q)) (d2 (read q)) (d3 (read q)) (d4 (read q))
+             (c (read-char q)) (l1 (read-line q)) (l2 (read-line q))
+             (e (read q)))
+        (list d1 d2 d3 d4 c l1 l2 (eof-object? e))))
+(test "string port read leaves a peeked delimiter unread"
+      '(abc #\( (1 2) #t)
+      (let* ((q (open-input-string "abc(1 2)"))
+             (a (read q)) (c (peek-char q)) (b (read q)))
+        (list a c b (eof-object? (read q)))))
+(test "a string port read error moves past the bad datum"
+      '("a dot must be followed by an object" 42 #t)
+      (let* ((r (open-input-string "(1 . ) 42"))
+             (msg (guard (e (#t (condition/report-string e))) (read r)))
+             (n (read r)))
+        (list msg n (eof-object? (read r)))))
+(test "#!fold-case state persists across string port reads with read-char between"
+      '(|FOO| #\space |BAR| baz)
+      (let* ((q (open-input-string "#!no-fold-case FOO BAR #!fold-case BAZ"))
+             (a (read q)) (c (read-char q)) (b (read q)) (z (read q)))
+        (list a c b z)))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

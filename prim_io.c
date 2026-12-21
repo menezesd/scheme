@@ -281,12 +281,6 @@ static bool write_char_to_file_port(FILE *fport, int c, const char *name)
     return true;
 }
 
-static void close_reader_stream(FILE *port)
-{
-    reader_forget_port(port);
-    fclose(port);
-}
-
 // True if bytes already sit in the FILE*'s stdio read buffer. poll() only
 // sees the underlying fd, so without this a port can report "not ready"
 // while read-char would return instantly from the buffer. Reaching into
@@ -918,33 +912,16 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
                                           &sport, "read");
         if (ptype == -1) return TOK_ERROR;
         if (ptype == 1) {
-            // String port: use fmemopen on remaining content
+            // String port: read straight from the unread part of its buffer
             size_t source_start_pos = sport->pos;
             size_t remaining = sport->len - sport->pos;
             if (remaining == 0) {
                 return CELL_EOF_OBJECT;
             }
-            FILE *mem = fmemopen(sport->data + sport->pos, remaining, "r");
-            if (!mem) {
-                show_error("read: failed to create memory stream");
-                return TOK_ERROR;
-            }
-            unsigned result =
-                read_obj_string_port(mem, &sport->reader_no_fold_case);
-            // Update string port position based on how much was consumed
-            long consumed = ftell(mem);
-            if (consumed < 0) {
-                close_reader_stream(mem);
-                show_error("read: failed to update string port position");
-                return TOK_ERROR;
-            }
-            size_t pending = reader_port_pending_bytes(mem);
-            if ((size_t)consumed < pending) {
-                close_reader_stream(mem);
-                show_error("read: invalid reader pushback state");
-                return TOK_ERROR;
-            }
-            size_t advanced = (size_t)consumed - pending;
+            size_t advanced = 0;
+            unsigned result = read_obj_from_memory(
+                sport->data + sport->pos, remaining, &advanced,
+                &sport->reader_no_fold_case);
             sport->pos += advanced;
             if (sport->source_string != ctx.atom_false) {
                 size_t consumed_chars = advanced;
@@ -953,16 +930,10 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
                     !scheme_utf8_count_range(sport->data + source_start_pos,
                                              advanced, &consumed_chars, NULL,
                                              &utf8_error)) {
-                    close_reader_stream(mem);
                     show_error("read: invalid UTF-8 sequence");
                     return TOK_ERROR;
                 }
                 sport->source_pos_chars += consumed_chars;
-            }
-            reader_forget_port(mem);
-            if (fclose(mem) != 0) {
-                show_error("read: close failed");
-                return TOK_ERROR;
             }
             if (!reject_reader_token(result, "read"))
                 return TOK_ERROR;

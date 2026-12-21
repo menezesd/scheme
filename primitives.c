@@ -308,8 +308,11 @@ static size_t read_binary_bytes(FILE *port, uint8_t *data, size_t count)
             break;
         data[n++] = (uint8_t)c;
     }
-    if (n < count)
-        n += fread(data + n, 1, count - n, port);
+    if (n < count) {
+        size_t got = fread(data + n, 1, count - n, port);
+        reader_port_note_bytes_read(port, got);
+        n += got;
+    }
     return n;
 }
 
@@ -2487,7 +2490,14 @@ static unsigned read_u8_from_file(unsigned port_arg)
     FILE *f = readable_binary_file(port_arg, name);
     if (!f)
         return TOK_ERROR;
-    int byte = reader_port_pending_bytes(f) ? reader_port_getc(f) : fgetc(f);
+    int byte;
+    if (reader_port_pending_bytes(f)) {
+        byte = reader_port_getc(f);
+    } else {
+        byte = getc_unlocked(f);
+        if (byte != EOF)
+            reader_port_note_bytes_read(f, 1);
+    }
     if (ferror(f)) {
         show_error("%s: read failed", name);
         return TOK_ERROR;

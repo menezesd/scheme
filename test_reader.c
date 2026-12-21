@@ -1522,6 +1522,77 @@ TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten)
     PASS();
 }
 
+TEST(port_offset_tracking_still_detects_external_reads)
+{
+    // reader_port_getc counts bytes instead of calling ftell, so the saved
+    // offset must stay exact: a read behind the reader's back has to drop
+    // the now-stale pushback, while one the reader is told about keeps it.
+    FILE *f = fmemopen((void *)"abcdef", 6, "r");
+    ASSERT(f != NULL);
+    ASSERT_EQ(reader_port_getc(f), 'a');
+    ASSERT(reader_port_ungetc(f, 'a'));
+    ASSERT_EQ(fgetc(f), 'b'); // not reported to the reader
+    unsigned datum = read_obj_port(f);
+    ASSERT(IS_SYMBOL(datum));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(datum)], "cdef");
+    reader_forget_port(f);
+    fclose(f);
+
+    f = fmemopen((void *)"abcdef", 6, "r");
+    ASSERT(f != NULL);
+    ASSERT_EQ(reader_port_getc(f), 'a');
+    ASSERT_EQ(reader_port_getc(f), 'b');
+    char buf[2];
+    ASSERT_EQ(fread(buf, 1, 2, f), 2);
+    reader_port_note_bytes_read(f, 2);
+    ASSERT(reader_port_ungetc(f, 'b'));
+    datum = read_obj_port(f);
+    ASSERT(IS_SYMBOL(datum));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(datum)], "bef");
+    reader_forget_port(f);
+    fclose(f);
+    PASS();
+}
+
+TEST(read_obj_from_memory_reports_consumed_bytes_and_fold_case)
+{
+    const char *src = "(a b) FOO #!no-fold-case BAR baz";
+    size_t len = strlen(src), pos = 0, used = 0;
+    bool no_fold_case = false;
+
+    unsigned list = read_obj_from_memory(src, len, &used, &no_fold_case);
+    ASSERT(IS_PAIR(list));
+    ASSERT_EQ(used, 5); // the closing paren ends the datum, nothing peeked
+    pos += used;
+
+    unsigned foo = read_obj_from_memory(src + pos, len - pos, &used,
+                                        &no_fold_case);
+    ASSERT(IS_SYMBOL(foo));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(foo)], "foo");
+    ASSERT_EQ(used, 4); // " FOO", leaving the peeked space unread
+    ASSERT(!no_fold_case);
+    pos += used;
+
+    unsigned bar = read_obj_from_memory(src + pos, len - pos, &used,
+                                        &no_fold_case);
+    ASSERT(IS_SYMBOL(bar));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(bar)], "BAR");
+    ASSERT(no_fold_case);
+    pos += used;
+
+    unsigned baz = read_obj_from_memory(src + pos, len - pos, &used,
+                                        &no_fold_case);
+    ASSERT(IS_SYMBOL(baz));
+    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(baz)], "baz");
+    pos += used;
+    ASSERT_EQ(pos, len);
+
+    unsigned eof = read_obj_from_memory(src + pos, 0, &used, &no_fold_case);
+    ASSERT(is_eof_object(eof));
+    ASSERT_EQ(used, 0);
+    PASS();
+}
+
 TEST(read_trailing_dot_decimal)
 {
     unsigned x = read_from_string("12.");
@@ -2070,6 +2141,8 @@ int main(void)
     RUN_TEST(first_character_read_can_be_unread_before_a_datum_read);
     RUN_TEST(port_byte_sequence_pushback_is_atomic);
     RUN_TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten);
+    RUN_TEST(port_offset_tracking_still_detects_external_reads);
+    RUN_TEST(read_obj_from_memory_reports_consumed_bytes_and_fold_case);
     RUN_TEST(read_trailing_dot_decimal);
     RUN_TEST(read_labeled_booleans_stay_booleans);
     RUN_TEST(read_dot_inside_token_is_a_constituent);

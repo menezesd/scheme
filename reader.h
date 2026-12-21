@@ -26,8 +26,12 @@ unsigned read_obj(void);
 // Read and parse the next object from specified port
 unsigned read_obj_port(FILE *port);
 
-// Read from a temporary stream that belongs to a persistent string port.
-unsigned read_obj_string_port(FILE *port, bool *no_fold_case);
+// Read one datum from the first len bytes of data (a string port's unread
+// text). Sets *consumed to the bytes the datum used, not counting any the
+// reader only peeked at. *no_fold_case carries #!fold-case/#!no-fold-case
+// state in and out, so it persists across reads from one string port.
+unsigned read_obj_from_memory(const char *data, size_t len, size_t *consumed,
+                              bool *no_fold_case);
 
 // Read a REPL form using stdin's shared port state and retain its location.
 unsigned read_obj_stdin(void);
@@ -50,6 +54,10 @@ bool reader_port_ungetc(FILE *port, int c);
 // Restore a byte sequence atomically, only if all bytes match recent input
 // and the entire sequence fits in the pushback buffer.
 bool reader_port_unget_bytes(FILE *port, const char *bytes, size_t length);
+
+// Record that count bytes were read from port without going through the
+// reader (e.g. a bulk fread), so its saved stream offset stays in step.
+void reader_port_note_bytes_read(FILE *port, size_t count);
 
 // Discard saved reader state for a port before closing it
 void reader_forget_port(FILE *port);

@@ -40,6 +40,13 @@
 // Current input port for reading (NULL means use stdin)
 static FILE *reader_port = NULL;
 
+// An in-memory source (a string port's remaining text) that reader_getchar
+// reads in place of a FILE while read_obj_from_memory runs.
+static const char *reader_mem_data = NULL;
+static size_t reader_mem_len = 0;
+static size_t reader_mem_pos = 0;
+static bool reader_mem_active = false;
+
 // Source location tracking for error messages
 static int reader_line = 1;
 static int reader_col = 0;
@@ -70,7 +77,10 @@ static int reader_history_len = 0;
 // slot would silently drop one port's pushback when another port is read.
 typedef struct port_reader_state {
     FILE *port;
-    long pos; // ftell after the reader last touched the stream (-1 unknown)
+    // Stream offset after the reader last touched it (-1 unknown). Taken
+    // with ftell once per read and otherwise advanced per byte fetched, since
+    // ftell locks the FILE and costs an lseek on a pipe or tty.
+    long pos;
     int line, col;
     reader_char_state pushback[READER_PUSHBACK_CAP];
     int pushback_len;
@@ -114,6 +124,7 @@ static port_reader_state *port_state_create(FILE *port)
         lisp_panic("reader: out of memory tracking port state");
     ps->port = port;
     port_state_reset(ps);
+    ps->pos = ftell(port);
     ps->next = port_states;
     port_states = ps;
     return ps;
@@ -516,8 +527,15 @@ static int reader_getchar(void)
         reader_line = state.line_before;
         reader_col = state.col_before;
     } else {
-        FILE *fp = reader_port ? reader_port : stdin;
-        c = fgetc(fp);
+        if (reader_mem_active) {
+            c = reader_mem_pos < reader_mem_len
+                    ? (unsigned char)reader_mem_data[reader_mem_pos++]
+                    : EOF;
+        } else {
+            // vesper is single-threaded, so the FILE lock fgetc takes per
+            // byte buys nothing.
+            c = getc_unlocked(reader_port ? reader_port : stdin);
+        }
         state.c = c;
         state.line_before = reader_line;
         state.col_before = reader_col;
@@ -2794,6 +2812,8 @@ void reader_recover_after_panic(void)
         }
     }
     reader_port = NULL;
+    reader_mem_active = false;
+    reader_mem_data = NULL;
     reader_obj_depth = 0;
     reset_datum_labels();
     reader_pushback_len = 0;
@@ -2815,6 +2835,8 @@ static unsigned read_obj_from_port(FILE *port, bool keep_position,
     COPY_CHAR_STATES(old_pushback, reader_pushback, old_pushback_len);
     COPY_CHAR_STATES(old_history, reader_history, old_history_len);
 
+    bool old_mem_active = reader_mem_active;
+    reader_mem_active = false;
     reader_port = port;
     port_reader_state *ps = port_state_find(port);
     if (!ps)
@@ -2849,6 +2871,7 @@ static unsigned read_obj_from_port(FILE *port, bool keep_position,
         *no_fold_case = !reader_fold_case;
 
     reader_port = old_port;
+    reader_mem_active = old_mem_active;
     reader_line = keep_position ? ps->line : old_line;
     reader_col = keep_position ? ps->col : old_col;
     reader_fold_case = old_fold_case;
@@ -2864,9 +2887,53 @@ unsigned read_obj_port(FILE *port)
     return read_obj_from_port(port, false, NULL);
 }
 
-unsigned read_obj_string_port(FILE *port, bool *no_fold_case)
+unsigned read_obj_from_memory(const char *data, size_t len, size_t *consumed,
+                              bool *no_fold_case)
 {
-    return read_obj_from_port(port, false, no_fold_case);
+    FILE *old_port = reader_port;
+    int old_line = reader_line;
+    int old_col = reader_col;
+    reader_char_state old_pushback[READER_PUSHBACK_CAP];
+    reader_char_state old_history[READER_HISTORY_CAP];
+    int old_pushback_len = reader_pushback_len;
+    int old_history_len = reader_history_len;
+    bool old_fold_case = reader_fold_case;
+    const char *old_mem_data = reader_mem_data;
+    size_t old_mem_len = reader_mem_len;
+    size_t old_mem_pos = reader_mem_pos;
+    bool old_mem_active = reader_mem_active;
+    COPY_CHAR_STATES(old_pushback, reader_pushback, old_pushback_len);
+    COPY_CHAR_STATES(old_history, reader_history, old_history_len);
+
+    reader_port = NULL;
+    reader_mem_data = data;
+    reader_mem_len = len;
+    reader_mem_pos = 0;
+    reader_mem_active = true;
+    reader_line = 1;
+    reader_col = 0;
+    reader_pushback_len = 0;
+    reader_history_len = 0;
+    reader_fold_case = !*no_fold_case;
+    reset_datum_labels();
+    unsigned result = read_obj();
+    // Bytes the reader peeked and pushed back were not consumed.
+    *consumed = reader_mem_pos - (size_t)reader_pushback_len;
+    *no_fold_case = !reader_fold_case;
+
+    reader_port = old_port;
+    reader_mem_data = old_mem_data;
+    reader_mem_len = old_mem_len;
+    reader_mem_pos = old_mem_pos;
+    reader_mem_active = old_mem_active;
+    reader_line = old_line;
+    reader_col = old_col;
+    reader_fold_case = old_fold_case;
+    COPY_CHAR_STATES(reader_pushback, old_pushback, old_pushback_len);
+    COPY_CHAR_STATES(reader_history, old_history, old_history_len);
+    reader_pushback_len = old_pushback_len;
+    reader_history_len = old_history_len;
+    return result;
 }
 
 unsigned read_obj_stdin(void)
@@ -2905,8 +2972,12 @@ int reader_port_getc(FILE *port)
         port_state_record_history(ps, state);
         return c;
     }
+    // Create the state before fetching, so its one ftell sees the stream
+    // where it is now and the byte below can be counted on top of it.
+    if (!active && !ps)
+        ps = port_state_create(port);
 
-    int c = fgetc(port);
+    int c = getc_unlocked(port);
     if (c == EOF)
         return EOF;
 
@@ -2917,12 +2988,11 @@ int reader_port_getc(FILE *port)
         return c;
     }
 
-    if (!ps)
-        ps = port_state_create(port);
     reader_char_state state = {c, ps->line, ps->col};
     advance_position_for_char(c, &ps->line, &ps->col);
     port_state_record_history(ps, state);
-    ps->pos = ftell(port);
+    if (ps->pos >= 0)
+        ps->pos++;
     return c;
 }
 
@@ -2935,10 +3005,19 @@ int reader_port_peekc(FILE *port)
     if (ps && ps->pushback_len > 0)
         return ps->pushback[ps->pushback_len - 1].c;
 
-    int c = fgetc(port);
+    int c = getc_unlocked(port);
     if (c != EOF && ungetc(c, port) == EOF)
         return EOF;
     return c;
+}
+
+void reader_port_note_bytes_read(FILE *port, size_t count)
+{
+    if (count == 0 || reader_port == port)
+        return;
+    port_reader_state *ps = port_state_find(port);
+    if (ps && ps->pos >= 0)
+        ps->pos += (long)count;
 }
 
 bool reader_port_ungetc(FILE *port, int c)
@@ -2971,7 +3050,6 @@ bool reader_port_ungetc(FILE *port, int c)
     ps->pushback[ps->pushback_len++] = state;
     ps->line = state.line_before;
     ps->col = state.col_before;
-    ps->pos = ftell(port);
     return true;
 }
 
