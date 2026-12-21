@@ -78,6 +78,9 @@ enum lisp_type {
     BT_UNASSIGNED,      // The unassigned marker (CELL_UNASSIGNED); never a
                         // value: reading a variable that holds it is an error
     BT_UNSPECIFIC,      // MIT's unspecific object (CELL_UNSPECIFIC)
+    BT_DEFAULT_OBJECT,  // MIT's default object (CELL_DEFAULT_OBJECT)
+    BT_LAMBDA_MARKER,   // #!optional or #!rest (CELL_OPTIONAL_MARKER,
+                        // CELL_REST_MARKER)
     BT_CLOSURE = 100,   // VM closure (bytecode)
     BT_VMCONT = 101,    // VM continuation (distinct from CPS BT_CONT)
     BT_COMPILED_PATTERN = 102, // Compiled pattern: ptr = compiled_pattern*
@@ -391,7 +394,17 @@ enum core_form {
 // whose test fails, an assignment, a side-effecting primitive. It reads and
 // writes as #!unspecific, as in MIT Scheme.
 #define CELL_UNSPECIFIC (CELL_UNASSIGNED + 1)
-#define HEAP_RESERVED (CELL_UNSPECIFIC + 1) // Reserved cells
+// The value of an #!optional parameter whose argument was not supplied. It
+// reads and writes as #!default and evaluates to itself, so a caller can
+// pass it explicitly; default-object? tests for it.
+#define CELL_DEFAULT_OBJECT (CELL_UNSPECIFIC + 1)
+// MIT's lambda-list markers #!optional and #!rest. They are distinct objects,
+// not symbols, so no symbol a program builds can act as one, and macro
+// hygiene never renames them. Procedure creation lowers lambda lists that
+// contain them (see lower_optional_formals in reader.c).
+#define CELL_OPTIONAL_MARKER (CELL_DEFAULT_OBJECT + 1)
+#define CELL_REST_MARKER (CELL_OPTIONAL_MARKER + 1)
+#define HEAP_RESERVED (CELL_REST_MARKER + 1) // Reserved cells
 #define NUMBER_BUF_SIZE 128   // Buffer size for number->string conversion
 #define CHAR_NAME_BUF_SIZE 16 // Buffer size for character name parsing
 

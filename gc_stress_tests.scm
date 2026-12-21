@@ -1470,6 +1470,16 @@
          (gc-flip)
          (map procedure-arity (list a b c))))
 
+(check "default object and lambda markers keep their identity under collection"
+       '(#t #t #t "(#!default #!optional #!rest)")
+       (let* ((f (lambda (#!optional o) o))
+              (held (list (f) '#!optional '#!rest)))
+         (gc-flip)
+         (list (default-object? (car held))
+               (eq? (cadr held) #!optional)
+               (default-object? (f))
+               (write-to-string held))))
+
 (check "exact zero keeps intermediate multiplication order under collection"
        '(#t #t #t)
        (let ((huge (expt 2 2000)))

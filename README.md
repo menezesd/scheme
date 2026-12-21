@@ -338,7 +338,10 @@ too, printed like MIT's: `#[condition 7 simple-error]`,
 
 `lambda`, `named-lambda` and procedure `define` accept MIT's `#!optional` and
 `#!rest` markers. An optional parameter that was not supplied is bound to the
-default object, which `default-object?` recognizes:
+default object, which `default-object?` recognizes. As in MIT, the default
+object is not a symbol: it reads, writes and evaluates as `#!default`, so a
+caller can pass `#!default` to request an argument's default. `#!optional` and
+`#!rest` are likewise distinct objects that write without bars:
 
 ```scheme
 (define (greet name #!optional greeting)

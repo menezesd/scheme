@@ -613,19 +613,24 @@ TEST(read_case_directive_can_toggle)
     PASS();
 }
 
-TEST(read_optional_marker_as_symbol)
+TEST(read_optional_marker_as_reserved_object)
 {
-    unsigned x = read_from_string("#!optional");
-    ASSERT(CELL_TYPE(x) == BT_ATOM);
-    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(x)], "#!optional");
+    ASSERT_EQ(read_from_string("#!optional"), CELL_OPTIONAL_MARKER);
+    ASSERT(CELL_TYPE(CELL_OPTIONAL_MARKER) == BT_LAMBDA_MARKER);
     PASS();
 }
 
-TEST(read_rest_marker_as_symbol)
+TEST(read_rest_marker_as_reserved_object)
 {
-    unsigned x = read_from_string("#!rest");
-    ASSERT(CELL_TYPE(x) == BT_ATOM);
-    ASSERT_STR_EQ(ctx.atom_table[CELL_ID(x)], "#!rest");
+    ASSERT_EQ(read_from_string("#!rest"), CELL_REST_MARKER);
+    ASSERT(CELL_TYPE(CELL_REST_MARKER) == BT_LAMBDA_MARKER);
+    PASS();
+}
+
+TEST(read_default_object_as_reserved_object)
+{
+    ASSERT_EQ(read_from_string("#!default"), CELL_DEFAULT_OBJECT);
+    ASSERT(CELL_TYPE(CELL_DEFAULT_OBJECT) == BT_DEFAULT_OBJECT);
     PASS();
 }
 
@@ -2055,8 +2060,9 @@ int main(void)
     RUN_TEST(read_no_fold_case_directive);
     RUN_TEST(read_case_directive_persists_for_port);
     RUN_TEST(read_case_directive_can_toggle);
-    RUN_TEST(read_optional_marker_as_symbol);
-    RUN_TEST(read_rest_marker_as_symbol);
+    RUN_TEST(read_optional_marker_as_reserved_object);
+    RUN_TEST(read_rest_marker_as_reserved_object);
+    RUN_TEST(read_default_object_as_reserved_object);
     RUN_TEST(read_unknown_directive_rejected);
     RUN_TEST(read_datum_comment_skips_one_object);
     RUN_TEST(read_datum_comment_skips_nested_object);

@@ -3277,11 +3277,10 @@ static unsigned hygienize_lambda(unsigned tmpl, unsigned bindings)
         unsigned param = IS_PAIR(p) ? car(p) : p;
         if (identifier_valid(param)) {
             int64_t param_id = CELL_ID(param);
-            // Lambda-list markers, like ellipsis, are syntax rather than
-            // introduced bindings and must retain their identity.
-            if (param_id == ctx.kw_ellipsis ||
-                param_id == intern("#!optional") ||
-                param_id == intern("#!rest"))
+            // Ellipsis is syntax rather than an introduced binding and must
+            // retain its identity. (The lambda-list markers #!optional and
+            // #!rest are not symbols, so they are never renamed.)
+            if (param_id == ctx.kw_ellipsis)
                 continue;
             if (!is_pattern_var(param_id, bindings)) {
                 unsigned new_sym = do_gensym();

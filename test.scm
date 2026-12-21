@@ -9874,6 +9874,46 @@
        (lambda (k)
          (with-exception-handler (lambda (e) (k 'error))
            (lambda () (string-set! "abc" 0 #\λ) 'no-error)))))
+;;; #!default is a distinct self-evaluating object, and #!optional / #!rest
+;;; are lambda-list marker objects rather than symbols, as in MIT.
+(define (default-probe #!optional o) o)
+(define (default-probe-2 #!optional o) (if (default-object? o) 'dflt o))
+(test "an unsupplied optional is the default object, not a symbol"
+      '(#t #f #t "#!default")
+      (list (eq? (default-probe) #!default) (symbol? (default-probe))
+            (default-object? (default-probe))
+            (write-to-string (default-probe))))
+(test "#!default evaluates to itself and can be passed explicitly"
+      '(#!default dflt dflt 3 #t #f)
+      (list #!default (default-probe-2) (default-probe-2 #!default)
+            (default-probe-2 3) (default-object? #!default)
+            (default-object? 'x)))
+(test "the symbol |#!default| is an ordinary symbol"
+      '(#f |#!default| #t)
+      (let ((s (string->symbol "#!default")))
+        (list (default-object? s) (default-probe-2 s) (symbol? s))))
+(test "lambda-list markers and #!default are not symbols"
+      '(#f #f #f #f)
+      (map symbol? '(#!optional #!rest #!default #!unspecific)))
+(test "lambda-list markers and #!default write without bars"
+      "(#!optional #!rest #!default)"
+      (write-to-string '(#!optional #!rest #!default)))
+(test "lambda-list markers evaluate to themselves"
+      '(#t #t)
+      (list (eq? #!optional '#!optional) (eq? #!rest '#!rest)))
+(test "#!optional lambda lists keep their arity"
+      '((1 . 2) (1 . #f) (3 . 3))
+      (list (procedure-arity (lambda (a #!optional b) a))
+            (procedure-arity (lambda (a #!optional b #!rest c) a))
+            ;; A symbol spelled like a marker is an ordinary parameter.
+            (procedure-arity
+             (eval (list 'lambda (list 'a (string->symbol "#!optional") 'b) 'b)
+                   (interaction-environment)))))
+(test "eval of a constructed #!optional lambda list"
+      '(#!default 2)
+      (let ((p (eval (list 'lambda (list 'a '#!optional 'b) 'b)
+                     (interaction-environment))))
+        (list (p 1) (p 1 2))))
 
 ;;; ============================================================================
 ;;; Summary

@@ -813,10 +813,10 @@ static bool read_reader_directive(unsigned *datum)
     // MIT Scheme uses these markers in lambda lists. Unlike case
     // directives, they are datums and must reach the macro expander.
     if (strcmp(sb.data, "optional") == 0 || strcmp(sb.data, "rest") == 0) {
-        *datum = atom_from_string(strcmp(sb.data, "rest") == 0
-                                      ? "#!rest" : "#!optional");
+        *datum = strcmp(sb.data, "rest") == 0 ? CELL_REST_MARKER
+                                              : CELL_OPTIONAL_MARKER;
         sb_free(&sb);
-        return *datum != TOK_ERROR;
+        return true;
     }
     if (strcmp(sb.data, "unspecific") == 0) {
         *datum = CELL_UNSPECIFIC;
@@ -829,9 +829,9 @@ static bool read_reader_directive(unsigned *datum)
         return true;
     }
     if (strcmp(sb.data, "default") == 0) {
-        *datum = atom_from_string("#!default");
+        *datum = CELL_DEFAULT_OBJECT;
         sb_free(&sb);
-        return *datum != TOK_ERROR;
+        return true;
     }
     if (strcmp(sb.data, "fold-case") == 0) {
         reader_fold_case = true;
@@ -2418,24 +2418,27 @@ static void source_name_lambda(unsigned form, unsigned name)
 //            (%optargs (if (pair? %optargs) (cdr %optargs) '()))
 //            (r %optargs))  ; or a check that nothing is left over
 //       body...))
-// default-object? tests for the '#!default value.
+// The markers are the reserved objects CELL_OPTIONAL_MARKER and
+// CELL_REST_MARKER, and #!default is CELL_DEFAULT_OBJECT, which
+// default-object? tests for.
+static bool is_lambda_marker(unsigned x)
+{
+    return x == CELL_OPTIONAL_MARKER || x == CELL_REST_MARKER;
+}
+
 bool formals_have_optional(unsigned formals)
 {
-    int64_t marker = intern("#!optional"), rest_marker = intern("#!rest");
     // Dynamic eval may supply cyclic or arbitrarily long formals. The
     // ordinary formal validator reports cycles; do not loop while detecting
     // optional markers or silently miss one past a fixed traversal limit.
     if (!pair_chain_length_and_tail(formals, NULL, NULL))
         return false;
     while (IS_PAIR(formals)) {
-        unsigned item = car(formals);
-        if (IS_ATOM(item) &&
-            (CELL_ID(item) == marker || CELL_ID(item) == rest_marker))
+        if (is_lambda_marker(car(formals)))
             return true;
         formals = cdr(formals);
     }
-    return IS_ATOM(formals) &&
-           (CELL_ID(formals) == marker || CELL_ID(formals) == rest_marker);
+    return is_lambda_marker(formals);
 }
 
 static unsigned opt_list2(unsigned a, unsigned b)
@@ -2478,17 +2481,10 @@ static unsigned opt_step(int64_t op, unsigned fallback, unsigned optargs)
     return alloc_cons(core_alias_cell(CF_IF), c);
 }
 
-// (quote <name>), or (quote ()) when name is NULL.
-static unsigned opt_quote(const char *name)
+// (quote <datum>)
+static unsigned opt_quote(unsigned datum)
 {
-    GC_GUARD;
-    unsigned datum = 0, q = 0;
-    gc_protect(&datum);
-    gc_protect(&q);
-    if (name)
-        datum = atom_from_string(name);
-    q = core_alias_cell(CF_QUOTE);
-    return opt_list2(q, datum);
+    return opt_list2(core_alias_cell(CF_QUOTE), datum);
 }
 
 static unsigned opt_binding(unsigned var, unsigned init)
@@ -2527,7 +2523,6 @@ static bool rewrite_optional_lambda(unsigned formals_cell)
     GC_GUARD;
     unsigned formals = car(formals_cell);
     unsigned body = cdr(formals_cell);
-    int64_t marker = intern("#!optional"), rest_marker = intern("#!rest");
     unsigned req = 0, req_tail = 0, binds = 0, binds_tail = 0;
     unsigned rest_var = 0, node = 0, tmp = 0, init = 0, p = 0;
     unsigned optargs = 0, optcheck = 0, item = 0, names = 0;
@@ -2573,16 +2568,15 @@ static bool rewrite_optional_lambda(unsigned formals_cell)
     int mode = 0; // 0 required, 1 optional
     for (p = formals; IS_PAIR(p); p = cdr(p)) {
         item = car(p);
-        if (IS_ATOM(item) && CELL_ID(item) == marker) {
+        if (item == CELL_OPTIONAL_MARKER) {
             if (mode != 0)
                 return false;
             mode = 1;
             continue;
         }
-        if (IS_ATOM(item) && CELL_ID(item) == rest_marker) {
+        if (item == CELL_REST_MARKER) {
             if ((mode == 1 && optional_count == 0) || !IS_PAIR(cdr(p)) || cddr(p) ||
-                !identifier_valid(cadr(p)) || CELL_ID(cadr(p)) == marker ||
-                CELL_ID(cadr(p)) == rest_marker)
+                !identifier_valid(cadr(p)))
                 return false;
             rest_var = cadr(p);
             names = alloc_cons(rest_var, names);
@@ -2601,14 +2595,14 @@ static bool rewrite_optional_lambda(unsigned formals_cell)
         }
         optional_count++;
         // (item (if (pair? %optargs) (car %optargs) '#!default))
-        tmp = opt_quote("#!default");
+        tmp = opt_quote(CELL_DEFAULT_OBJECT);
         init = opt_step(PCAR, tmp, optargs);
         tmp = opt_binding(item, init);
         node = alloc_cons(tmp, 0);
         if (binds_tail) cell_set_cdr(binds_tail, node); else binds = node;
         binds_tail = node;
         // (%optargs (if (pair? %optargs) (cdr %optargs) '()))
-        tmp = opt_quote(NULL);
+        tmp = opt_quote(0);
         init = opt_step(PCDR, tmp, optargs);
         tmp = opt_binding(optargs, init);
         node = alloc_cons(tmp, 0);
@@ -2616,8 +2610,7 @@ static bool rewrite_optional_lambda(unsigned formals_cell)
         binds_tail = node;
     }
     if (p) { // dotted rest variable
-        if (!identifier_valid(p) || CELL_ID(p) == marker ||
-            CELL_ID(p) == rest_marker)
+        if (!identifier_valid(p))
             return false;
         rest_var = p;
         names = alloc_cons(rest_var, names);
