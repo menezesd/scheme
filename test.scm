@@ -9803,7 +9803,7 @@
               (sort (list "b" "a" 1) (lambda (a b) #f))
               (sort (list "c" "a" "b") string<? (lambda (s) (if (string=? s "c") "" s))))))
 (test "max and min over long and mixed argument lists"
-      '(999 0 5.0 1.0 1/2 -1/3 1e30 +inf.0 (error "max: expected real number x"))
+      '(999 0 5.0 1.0 1/2 -1/3 1e30 +inf.0 (error "The object x, passed as an argument to max, is not the correct type."))
       (list (apply max (iota 1000)) (apply min (iota 1000))
             (max 1 2 3 4 5.) (min 5 4 3 2 1.)
             (max 1/3 1/2 -1) (min 1/3 1/2 -1/3)
