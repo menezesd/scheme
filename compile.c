@@ -4842,6 +4842,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
 
         cctx->tail_position = false;
         compile_named_value(lambda_expr, name, cctx);
+        env_note_primitive_define(CELL_ID(name));
         emit2(cctx, OP_DEFINE, CELL_ID(name));
 
         // Return the name
@@ -4855,6 +4856,9 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         gc_protect(&second);
         cctx->tail_position = false;
         compile_named_value(caddr(expr), second, cctx);
+        // Covers guards for the name compiled before this runs, too: the
+        // VM's OP_DEFINE leaves guards alone (env.h).
+        env_note_primitive_define(CELL_ID(second));
         emit2(cctx, OP_DEFINE, CELL_ID(second));
 
         // Return the name
@@ -5082,6 +5086,7 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
     unsigned guard = 0;
     if (!immutable) {
         guard = cctx->code->code_len;
+        env_note_primitive_guard(CELL_ID(fn_expr), cctx->env);
         emit(cctx, OP_GUARD_PRIMITIVE);
         code_emit(cctx->code, 0); // fallback resumes after the fast path
         code_emit(cctx->code, CELL_ID(fn_expr));

@@ -534,6 +534,14 @@ PROBES = [
     # past the datum, so later reads and read-char/read-line pick up there.
     '(let ((q (open-input-string "λx \\"é\\" (ü) ABC rest\\nnext"))) (let* ((d1 (read q)) (d2 (read q)) (d3 (read q)) (d4 (read q)) (c (read-char q)) (l1 (read-line q)) (l2 (read-line q)) (e (read q))) (list d1 d2 d3 d4 c l1 l2 (eof-object? e))))',
     '(let ((q (open-input-string "abc(1 2)"))) (let* ((a (read q)) (c (peek-char q)) (b (read q))) (list a c b (eof-object? (read q)))))',
+    # A call of a primitive compiled before the name is assigned, rebound
+    # dynamically or shadowed must see the new binding (the VM skips the
+    # check while no such change has happened).
+    "(let ((g (lambda (a b) (lcm a b)))) (list (g 2 3) (fluid-let ((lcm (lambda (a b) 'fluid))) (g 2 3)) (g 2 3)))",
+    "(let ((g (lambda (x) (exact->inexact x))) (orig exact->inexact)) (set! exact->inexact (lambda (x) 'assigned)) (let ((r (g 1))) (set! exact->inexact orig) (list r (g 1))))",
+    "(let ((g (lambda (v) (vector-ref v 0)))) (list (let ((vector-ref (lambda (v i) 'local))) (vector-ref (vector 1) 0)) (let () (define (vector-ref v i) 'internal) (vector-ref (vector 1) 0)) (g (vector 1))))",
+    # Fixnum arguments of a procedure whose parameters live on the VM stack.
+    "(let ((f (lambda (a b) (list (eq? a b) (eqv? a 5) (+ a b) (* a b))))) (list (f 5 5) (f 3 4)))",
 ]
 
 # Compare every element across the native/fallback boundary. The step and

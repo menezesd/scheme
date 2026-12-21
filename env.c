@@ -127,6 +127,78 @@ static bool try_deref_binding_value(unsigned val, unsigned *out)
     return true;
 }
 
+// ============================================================================
+// Primitive Guards (see env.h)
+// ============================================================================
+unsigned char *env_prim_guard_state;
+size_t env_prim_guard_cap;
+// Whether any name may be PRIM_GUARD_STABLE, so demoting them all has work.
+static bool prim_guard_any_stable;
+
+// The state slot for var, the table allocated on first use; NULL if var is
+// not an atom id or there is no table (every guard then does the full check).
+static unsigned char *prim_guard_slot(int64_t var)
+{
+    if (var < 0 || (uint64_t)var >= ctx.atom_table_cap)
+        return NULL;
+    if (!env_prim_guard_state) {
+        // Atom ids are slots of a table that never grows or moves.
+        env_prim_guard_state = calloc(ctx.atom_table_cap, 1);
+        if (!env_prim_guard_state)
+            return NULL;
+        env_prim_guard_cap = ctx.atom_table_cap;
+    }
+    return (uint64_t)var < env_prim_guard_cap ? &env_prim_guard_state[var]
+                                              : NULL;
+}
+
+void env_note_primitive_guard(int64_t var, unsigned env)
+{
+    // A stable name stays so only if this guard's binding is not an alias
+    // either: the state covers every guard compiled for the name.
+    unsigned char *slot = prim_guard_slot(var);
+    if (!slot || *slot == PRIM_GUARD_REBOUND)
+        return;
+    unsigned cell = env_find_binding_cell(var, env);
+    if (IS_PAIR(cell) && !IS_BINDING_REF(car(cell))) {
+        *slot = PRIM_GUARD_STABLE;
+        prim_guard_any_stable = true;
+    } else {
+        *slot = PRIM_GUARD_REBOUND;
+    }
+}
+
+void env_note_primitive_define(int64_t var)
+{
+    unsigned char *slot = prim_guard_slot(var);
+    if (slot)
+        *slot = PRIM_GUARD_REBOUND;
+}
+
+// var's binding, or which binding var names, is changing. A name no guard
+// has been compiled for needs nothing: a guard compiled later sees the
+// binding as it is then.
+static inline void note_primitive_rebinding(int64_t var)
+{
+    if (env_primitive_guard_stable(var))
+        env_prim_guard_state[var] = PRIM_GUARD_REBOUND;
+}
+
+// A cell holding a primitive is being assigned through an alias. Which name
+// owns the cell is not known here, and an alias's target name need not be
+// it (imports flatten chains of references), so demote every name. Rare:
+// it takes set! of a renamed import or of a macro's renamed reference to a
+// variable that holds a primitive.
+static void note_primitive_alias_assignment(void)
+{
+    if (!prim_guard_any_stable)
+        return;
+    for (size_t i = 0; i < env_prim_guard_cap; i++)
+        if (env_prim_guard_state[i] == PRIM_GUARD_STABLE)
+            env_prim_guard_state[i] = PRIM_GUARD_REBOUND;
+    prim_guard_any_stable = false;
+}
+
 static unsigned set_binding_value(unsigned val_cell, unsigned aval)
 {
     if (!IS_PAIR(val_cell))
@@ -137,6 +209,8 @@ static unsigned set_binding_value(unsigned val_cell, unsigned aval)
         if (!IS_PAIR(target_val_cell))
             return TOK_ERROR;
         unsigned target_old = car(target_val_cell);
+        if (IS_BUILTIN(target_old))
+            note_primitive_alias_assignment();
         cell_set_car(target_val_cell, aval);
         return deref_binding_value(target_old);
     }
@@ -604,7 +678,12 @@ static void update_definition_cell(unsigned cell, unsigned value)
         cell_set_car(cell, value);
 }
 
-unsigned defvar(unsigned var, unsigned aval, unsigned env)
+// defvar. guards_noted means the caller knows the definition cannot change
+// what a primitive guard sees, or has already seen to it (env.h): an
+// environment still being built, with no code compiled against it, or
+// defvar_compiled.
+static unsigned define_variable(unsigned var, unsigned aval, unsigned env,
+                                bool guards_noted)
 {
     if (!IS_ATOM(var)) {
         show_error("define: invalid variable");
@@ -622,6 +701,8 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
         show_error("define: environment is immutable");
         return TOK_ERROR;
     }
+    if (!guards_noted)
+        note_primitive_rebinding(CELL_ID(var));
     bool nested = next != 0;
 
     // Invalidate lookup cache - new binding may shadow outer variables
@@ -712,6 +793,16 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
     return var;
 }
 
+unsigned defvar(unsigned var, unsigned aval, unsigned env)
+{
+    return define_variable(var, aval, env, false);
+}
+
+unsigned defvar_compiled(unsigned var, unsigned aval, unsigned env)
+{
+    return define_variable(var, aval, env, true);
+}
+
 unsigned defvar_alias(unsigned var, unsigned target_var, unsigned target_val_cell,
                       unsigned env)
 {
@@ -779,6 +870,12 @@ unsigned setvar(int64_t var, unsigned aval, unsigned env)
                 show_error("set!: environment is immutable");
                 return TOK_ERROR;
             }
+            // Only a cell holding a primitive can be one a stable guard
+            // depends on: whatever replaced the primitive before demoted the
+            // name already. So assigning a let or letrec variable, or a
+            // named let's loop, leaves guards alone.
+            if (IS_PAIR(val_cell) && IS_BUILTIN(car(val_cell)))
+                note_primitive_rebinding(var);
             return set_binding_value(val_cell, aval);
         }
         env = next;
@@ -1620,7 +1717,7 @@ unsigned environment_with_imports(unsigned source, unsigned specs)
                 if (atom_is_uninterned(var)) {
                     unsigned value = car(vals);
                     gc_protect(&value);
-                    if (defvar(var, value, result) == TOK_ERROR)
+                    if (define_variable(var, value, result, true) == TOK_ERROR)
                         return TOK_ERROR;
                     gc_unprotect(1);
                     vars = cdr(vars);
@@ -1637,7 +1734,7 @@ unsigned environment_with_imports(unsigned source, unsigned specs)
                         continue;
                     unsigned value = lookup_silent(CELL_ID(var), source);
                     gc_protect(&value);
-                    if (defvar(target, value, result) == TOK_ERROR)
+                    if (define_variable(target, value, result, true) == TOK_ERROR)
                         return TOK_ERROR;
                     gc_unprotect(1);
                 }
@@ -1697,7 +1794,7 @@ unsigned syntax_environment(unsigned source)
             unsigned value_copy = value;
             gc_protect(&var);
             gc_protect(&value_copy);
-            if (defvar(var, value_copy, result) == TOK_ERROR)
+            if (define_variable(var, value_copy, result, true) == TOK_ERROR)
                 return TOK_ERROR;
             gc_unprotect(2);
         }

@@ -143,6 +143,55 @@ static inline void env_note_binding_cached(int64_t var)
         ((uint64_t)(uint32_t)env_gc_epoch << 32) | ctx.nursery_ptr;
 }
 
+// Primitive guards (OP_GUARD_PRIMITIVE), per name (atom id).
+//
+// The compiler inlines (f args ...) when f is bound to a primitive, behind a
+// guard that falls back to an ordinary call if f no longer is. A guard
+// compiled while f's binding cell held the primitive can only see something
+// else after one of:
+//   - the cell is assigned or redefined: setvar or defvar of f, or an
+//     assignment through a binding reference (an alias) to the cell;
+//   - f gains a binding in a frame between the guard and that cell: defvar.
+// So the compiler registers each guarded name (env_note_primitive_guard),
+// making it PRIM_GUARD_STABLE, and defvar, and setvar of a cell that holds
+// a primitive, demote a stable name to PRIM_GUARD_REBOUND for good. (The
+// first change to such a cell replaces the primitive, so later ones need
+// not demote again.) While a name is stable the VM skips the
+// guard's lookup altogether; once rebound it does the full check, as it does
+// for a name it has no entry for (forged bytecode, say). A name whose
+// binding is itself an alias is rebound from the start: its cell can be
+// assigned through the name it aliases. An assignment through an alias that
+// replaces a primitive demotes every name, since the aliased cell's own name
+// is not at hand.
+//
+// Not tracked, as in the lookup caches: changing an environment's list
+// structure with set-car!/set-cdr! instead of define and set!.
+enum { PRIM_GUARD_NONE, PRIM_GUARD_STABLE, PRIM_GUARD_REBOUND };
+extern unsigned char *env_prim_guard_state; // indexed by atom id
+extern size_t env_prim_guard_cap;
+
+static inline bool env_primitive_guard_stable(int64_t var)
+{
+    return (uint64_t)var < env_prim_guard_cap &&
+           env_prim_guard_state[var] == PRIM_GUARD_STABLE;
+}
+
+// Called by the compiler for each guard it emits for var, resolved in env.
+void env_note_primitive_guard(int64_t var, unsigned env);
+
+// Called by the compiler for a (define var ...) form, as it compiles it:
+// var becomes PRIM_GUARD_REBOUND for good, whatever its state, so guards
+// compiled before the definition runs are covered too. Every other OP_DEFINE
+// the compiler emits binds a name in a frame of a binding form (let, letrec,
+// named let, an inlined lambda's parameters, a macro's renamed identifiers),
+// which code inside the form sees as a lexical variable - it is never
+// guarded there - and which no code outside the form can see. So OP_DEFINE
+// uses defvar_compiled, which leaves guards alone, and a let binding a
+// variable called list or length costs the guards for list and length
+// nothing.
+void env_note_primitive_define(int64_t var);
+unsigned defvar_compiled(unsigned var, unsigned aval, unsigned env);
+
 // Bind parameters to arguments, supporting variadic (a b . rest) syntax
 unsigned bind_params(unsigned params, unsigned args);
 

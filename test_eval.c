@@ -7499,6 +7499,53 @@ TEST(compiled_primitive_calls_respect_rebinding)
     PASS();
 }
 
+// A guarded name stays stable - its guards skip the lookup - until it is
+// defined or assigned; binding forms that only shadow it lexically leave it
+// alone. Uses a name no other test rebinds.
+TEST(primitive_guard_state_follows_redefinition_and_assignment)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    int64_t id = intern("char-downcase");
+    ASSERT_EQ(compiled_eval_string(
+                  "(begin (define (pg-down c) (char-downcase c)) "
+                  "  (eqv? (pg-down #\\A) #\\a))", env),
+              ctx.atom_true);
+    ASSERT(env_primitive_guard_stable(id));
+    // let, named let and lambda parameters bind it lexically.
+    ASSERT_EQ(compiled_eval_string(
+                  "(equal? (list (let ((char-downcase 1)) char-downcase) "
+                  "              (let char-downcase ((i 0)) "
+                  "                (if (< i 2) (char-downcase (+ i 1)) i)) "
+                  "              ((lambda (char-downcase) char-downcase) 4) "
+                  "              (pg-down #\\B)) "
+                  "        '(1 2 4 #\\b))", env),
+              ctx.atom_true);
+    ASSERT(env_primitive_guard_stable(id));
+    ASSERT_EQ(compiled_eval_string(
+                  "(begin (set! char-downcase (lambda (c) 'assigned)) "
+                  "  (eq? (pg-down #\\A) 'assigned))", env),
+              ctx.atom_true);
+    ASSERT(!env_primitive_guard_stable(id));
+    // A definition demotes its name as it is compiled, so guards compiled
+    // before it runs - here in the same form - are covered too.
+    int64_t other = intern("char-foldcase");
+    ASSERT_EQ(compiled_eval_string(
+                  "(begin (define (pg-fold c) (char-foldcase c)) "
+                  "  (eqv? (pg-fold #\\A) #\\a))", env),
+              ctx.atom_true);
+    ASSERT(env_primitive_guard_stable(other));
+    ASSERT_EQ(compiled_eval_string(
+                  "(begin (define (pg-fold2 c) (char-foldcase c)) "
+                  "  (define char-foldcase (lambda (c) 'defined)) "
+                  "  (equal? (list (pg-fold #\\A) (pg-fold2 #\\A)) "
+                  "          '(defined defined)))", env),
+              ctx.atom_true);
+    ASSERT(!env_primitive_guard_stable(other));
+    PASS();
+}
+
 TEST(compiled_rebinding_preserves_vm_evaluation_order)
 {
     // Vesper's VM evaluates arguments before the callee; the CPS engine
@@ -9213,6 +9260,7 @@ int main(void)
     RUN_TEST(compiled_recursive_calls_respect_rebinding);
     RUN_TEST(compiled_long_list_uses_listn_with_a_primitive_guard);
     RUN_TEST(compiled_primitive_calls_respect_rebinding);
+    RUN_TEST(primitive_guard_state_follows_redefinition_and_assignment);
     RUN_TEST(compiled_rebinding_preserves_vm_evaluation_order);
     RUN_TEST(compiled_lookup_observes_new_nearer_bindings);
     RUN_TEST(trmc_rebound_operator_can_capture_and_resume);

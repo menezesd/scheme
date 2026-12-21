@@ -157,9 +157,7 @@ static bool vm_instruction_starts_at(const code_object *code, unsigned target)
            instruction_boundary(code->instruction_boundaries, target);
 }
 
-// vm_code_is_well_formed for a code object already known to be registered -
-// a closure's, which is_bytecode_closure_object has just looked up - so a
-// call does not search the registry twice.
+// vm_code_is_well_formed for a code object already known to be registered.
 static bool vm_registered_code_is_well_formed(code_object *code)
 {
     if (!code->code ||
@@ -227,6 +225,15 @@ static bool vm_code_is_well_formed(code_object *code)
     // out-of-bounds access below.
     return code && code_object_is_registered(code) &&
            vm_registered_code_is_well_formed(code);
+}
+
+// A closure cell's shape: is_bytecode_closure_object without asking the
+// code registry whether its code is live, for paths that know it is (see
+// vm_apply).
+static inline bool vm_is_closure_cell(unsigned c)
+{
+    return IS_CELL(c) && CELL_TYPE(c) == BT_VMCLOSURE &&
+           IS_CELL(CELL_CAR(c)) && CELL_TYPE(CELL_CAR(c)) == BT_CLOSURE;
 }
 
 static bool vm_get_const(code_object *code, unsigned idx, unsigned *val_out)
@@ -2288,12 +2295,34 @@ static void vm_apply_regular_primitive(vm_state *vm, int64_t prim_id,
 
 static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
 {
-    // Ensure all arguments are boxed cell indices before binding. A primitive
-    // marked PRIM_FIXNUM_ARGS reads fixnums directly, so its arguments can
-    // stay tagged. Protect fn across boxing since store() can trigger GC.
+    // A closure's code is checked when it is first called, not on every
+    // call: only OP_CLOSURE makes closure cells, from a validated parent's
+    // children, a reachable closure keeps its code registered, and whatever
+    // changes the code afterwards (code_emit and friends) clears verified.
+    // Closures forged through the C API are checked in full at that
+    // boundary (vm_call_closure).
+    code_object *code = NULL;
+    bool skip_boxing = false;
+    if (IS_BUILTIN(fn)) {
+        // A primitive marked PRIM_FIXNUM_ARGS reads fixnums directly.
+        skip_boxing = primitive_has_flag(CELL_ID(fn), PRIM_FIXNUM_ARGS);
+    } else if (vm_is_closure_cell(fn)) {
+        code = GET_CLOSURE_CODE(fn);
+        if (__builtin_expect(!code || !code->verified, 0) &&
+            !vm_code_is_well_formed(code)) {
+            VM_ERROR(vm, "closure has invalid code object");
+            return;
+        }
+        // Stack-local parameters stay in their stack slots, where tagged
+        // fixnums are at home (OP_RECURSE moves them there unboxed too). A
+        // frame or a rest list is heap structure and needs them boxed, as
+        // does the arity error, which may show the arguments.
+        skip_boxing =
+            code->use_locals && !code->has_rest && argc == code->arity;
+    }
+    // Box every other argument's fixnum into a cell before binding. Protect
+    // fn across boxing since store() can trigger GC.
     gc_protect(&fn);
-    bool skip_boxing =
-        IS_BUILTIN(fn) && primitive_has_flag(CELL_ID(fn), PRIM_FIXNUM_ARGS);
     bool boxed_args = vm_prepare_stack_args(vm, argc, !skip_boxing);
     gc_unprotect(1);
     if (!boxed_args)
@@ -2314,17 +2343,9 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         return;
     }
 
-    // Check for VM closure: cons cell with BT_CLOSURE marker in car
-    if (is_bytecode_closure_object(fn)) {
-        code_object *code = GET_CLOSURE_CODE(fn);
+    // VM closure, its code checked above.
+    if (code) {
         unsigned closure_env = GET_CLOSURE_ENV(fn);
-
-        // Check code object validity (is_bytecode_closure_object found it
-        // registered)
-        if (!vm_registered_code_is_well_formed(code)) {
-            VM_ERROR(vm, "closure has invalid code object");
-            return;
-        }
 
         // Check arity
         if (!code->has_rest && argc != code->arity) {
@@ -2652,7 +2673,8 @@ static unsigned vm_dispatch(vm_state *vm)
             CELL_TYPE(atom) = BT_ATOM;
             CELL_ID(atom) = sym_id;
             gc_protect(&atom);
-            if (defvar(atom, val, vm->env) == TOK_ERROR) {
+            // The compiler has seen to primitive guards (env.h).
+            if (defvar_compiled(atom, val, vm->env) == TOK_ERROR) {
                 gc_unprotect(2);
                 VM_ERROR_BREAK(vm, "define: invalid environment");
             }
@@ -2959,12 +2981,13 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_CLOSURE: {
             unsigned child_idx = vm->code->code[vm->ip++];
-            if (child_idx >= vm->code->children_len ||
-                !vm_code_is_well_formed(vm->code->children[child_idx])) {
-                VM_ERROR(vm, "closure child index out of bounds");
-                break;
-            }
+            if (child_idx >= vm->code->children_len)
+                VM_ERROR_BREAK(vm, "closure child index out of bounds");
             code_object *child = vm->code->children[child_idx];
+            // A child stays registered while its parent is (the parent's
+            // marking reaches it), so a verified one needs no registry probe.
+            if (!(child && child->verified) && !vm_code_is_well_formed(child))
+                VM_ERROR_BREAK(vm, "closure child index out of bounds");
 
             // Create code pointer cell (stores code_object* in ptr field)
             unsigned code_cell = alloc();
@@ -3011,6 +3034,13 @@ static unsigned vm_dispatch(vm_state *vm)
         }
 
         case OP_GUARD_PRIMITIVE: {
+            // While no guarded name has been redefined or assigned, the
+            // binding is still the primitive (see env.h).
+            if (__builtin_expect(
+                    env_primitive_guard_stable(vm->code->code[vm->ip + 1]), 1)) {
+                vm->ip += 7;
+                break;
+            }
             unsigned target = vm->code->code[vm->ip++];
             unsigned symbol = vm->code->code[vm->ip++];
             unsigned expected = vm->code->code[vm->ip++];
@@ -3049,7 +3079,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 break;
             }
             if (vm->code->use_locals && !vm->code->has_rest &&
-                argc == vm->code->arity && is_bytecode_closure_object(fn) &&
+                argc == vm->code->arity && vm_is_closure_cell(fn) &&
                 GET_CLOSURE_CODE(fn) == vm->code &&
                 GET_CLOSURE_ENV(fn) == entry_env) {
                 unsigned extra = vm->code->trmc_mode == TRMC_MODE_HOLE ? 2 :
