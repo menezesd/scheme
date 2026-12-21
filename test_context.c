@@ -397,7 +397,7 @@ TEST(string_ci_hash_table_folds_keys_across_gc)
     ASSERT(IS_HASHTABLE(table));
     key = make_string_copy("Straße");
     unsigned args[] = {table, key, MAKE_FIXNUM(7)};
-    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), 0);
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 3, args), CELL_UNSPECIFIC);
     gc(0);
     probe = make_string_copy("STRASSE");
     args[0] = table;
@@ -411,6 +411,7 @@ TEST(string_ci_hash_table_folds_keys_across_gc)
     args[0] = table;
     unsigned keys = apply_primitive_argv(PHASHTABLEKEYS, 1, args);
     ASSERT(IS_PAIR(keys) && car(keys) == key && cdr(keys) == 0);
+    PASS();
 }
 
 TEST(equivalent_procedure_cells_work_as_hash_keys)
