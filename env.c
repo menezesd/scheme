@@ -581,45 +581,57 @@ void env_index_gc_update(unsigned (*collector)(unsigned))
     }
 }
 
-static bool env_find_in_frame(int64_t var, unsigned vars, unsigned vals,
-                              unsigned *val_cell_out, unsigned *value_out)
+// The scan behind env_find_in_frame, which gives up once it has passed
+// `limit` bindings without finding var: 1 found, 0 not found, -1 gave up.
+static int env_scan_frame(int64_t var, unsigned vars, unsigned vals,
+                          unsigned *val_cell_out, unsigned *value_out,
+                          unsigned limit)
 {
     if (!env_binding_list_acyclic(vars))
-        return false;
-    while (vars) {
+        return 0;
+    for (unsigned n = 0; vars; n++) {
         if (IS_ATOM(vars)) {
             if (!IS_PAIR(vals))
-                return false;
+                return 0;
             if (CELL_ID(vars) == var) {
                 if (val_cell_out)
                     *val_cell_out = vals;
                 if (value_out &&
                     !try_deref_binding_value(car(vals), value_out))
-                    return false;
-                return true;
+                    return 0;
+                return 1;
             }
             break;
         }
 
+        if (n == limit)
+            return -1;
         if (!IS_PAIR(vars) || !IS_PAIR(vals))
-            return false;
+            return 0;
 
         unsigned atom = car(vars);
         if (!IS_ATOM(atom))
-            return false;
+            return 0;
         if (CELL_ID(atom) == var) {
             if (val_cell_out)
                 *val_cell_out = vals;
             if (value_out && !try_deref_binding_value(car(vals), value_out))
-                return false;
-            return true;
+                return 0;
+            return 1;
         }
 
         vars = cdr(vars);
         vals = cdr(vals);
     }
 
-    return false;
+    return 0;
+}
+
+static bool env_find_in_frame(int64_t var, unsigned vars, unsigned vals,
+                              unsigned *val_cell_out, unsigned *value_out)
+{
+    return env_scan_frame(var, vars, vals, val_cell_out, value_out,
+                          UINT_MAX) == 1;
 }
 
 // Is this frame big enough to be worth indexing? Capped so the question costs
@@ -635,29 +647,40 @@ static bool env_frame_is_large(unsigned vars)
 
 // Frame lookup that consults the index, building one the first time a frame
 // turns out to be large - at the point where the linear scan would have been
-// paid for anyway.
+// paid for anyway. The scan itself finds out: one that gets past
+// ENV_INDEX_MIN_BINDINGS bindings without finding the name hands over to the
+// index, so a small frame - every compile-time and call frame - is walked
+// once rather than counted and then walked.
 static bool env_find_in_frame_indexed(unsigned frame, int64_t var,
                                       unsigned vars, unsigned vals,
                                       unsigned *val_cell_out,
                                       unsigned *value_out)
 {
     env_frame_index *ix = env_index_for(frame);
-    if (!ix && frame && env_frame_is_large(vars))
+    if (!ix) {
+        if (!frame)
+            return env_find_in_frame(var, vars, vals, val_cell_out,
+                                     value_out);
+        int found = env_scan_frame(var, vars, vals, val_cell_out, value_out,
+                                   ENV_INDEX_MIN_BINDINGS);
+        if (found >= 0)
+            return found == 1;
         ix = env_index_build(frame);
-
-    if (ix) {
-        // The table describes the whole frame, so a miss here is a real miss
-        // and there is nothing to gain from walking the list to confirm it.
-        unsigned cell = env_index_probe(ix, var);
-        if (!cell || !IS_PAIR(cell))
-            return false;
-        if (val_cell_out)
-            *val_cell_out = cell;
-        if (value_out && !try_deref_binding_value(car(cell), value_out))
-            return false;
-        return true;
+        if (!ix)
+            return env_find_in_frame(var, vars, vals, val_cell_out,
+                                     value_out);
     }
-    return env_find_in_frame(var, vars, vals, val_cell_out, value_out);
+
+    // The table describes the whole frame, so a miss here is a real miss
+    // and there is nothing to gain from walking the list to confirm it.
+    unsigned cell = env_index_probe(ix, var);
+    if (!cell || !IS_PAIR(cell))
+        return false;
+    if (val_cell_out)
+        *val_cell_out = cell;
+    if (value_out && !try_deref_binding_value(car(cell), value_out))
+        return false;
+    return true;
 }
 
 unsigned empty_environment(void)

@@ -361,7 +361,9 @@ static bool body_defines_internally(unsigned body, unsigned env)
 // syntax-rules macro consult its templates instead of assuming the worst.
 // None of them allocates.
 
-static bool body_captures(unsigned body, int64_t var_id, unsigned env);
+typedef uint64_t var_mask;
+static var_mask body_captures(unsigned body, const int64_t *ids,
+                              var_mask mask, unsigned env);
 static bool formals_bind(unsigned formals, int64_t sym);
 
 // The standard library's do: not a core form, so it has no cached keyword.
@@ -491,35 +493,147 @@ static bool syntax_template_scan(unsigned transformer,
     return false;
 }
 
-static bool binding_names_include(unsigned bindings, int64_t var_id)
+// The walks answer for several variables at once - every parameter of a
+// lambda, every binding of a let - so the body is walked, and its heads
+// looked up, once rather than once per variable and question. A set of
+// variables is an array of ids and a mask of the ones still in question; a
+// walk returns the subset for which the answer is yes. Callers with more
+// than VAR_MASK_BITS variables ask in batches.
+#define VAR_MASK_BITS 64
+
+static var_mask var_mask_all(unsigned n)
 {
-    for (unsigned b = bindings; IS_PAIR(b); b = cdr(b)) {
-        unsigned binding = car(b);
-        if (IS_PAIR(binding) && IS_ATOM(car(binding)) &&
-            CELL_ID(car(binding)) == var_id)
-            return true;
-    }
-    return false;
+    return n >= VAR_MASK_BITS ? ~(var_mask)0 : ((var_mask)1 << n) - 1;
 }
 
-static bool binding_inits_capture(unsigned bindings, int64_t var_id,
-                                  unsigned env);
-
-// True if evaluating the form expr might create a closure that refers to
-// var_id. A reference by itself is not a capture.
-static bool form_captures(unsigned expr, int64_t var_id, unsigned env)
+// The members of mask whose id is id.
+static var_mask id_bits(int64_t id, const int64_t *ids, var_mask mask)
 {
-    if (!IS_PAIR(expr))
-        return false;
+    var_mask hit = 0;
+    for (var_mask m = mask; m; m &= m - 1) {
+        unsigned k = (unsigned)__builtin_ctzll(m);
+        if (ids[k] == id)
+            hit |= (var_mask)1 << k;
+    }
+    return hit;
+}
+
+// The members of mask that formals binds; formals_bind for each of them.
+static var_mask formals_bind_bits(unsigned formals, const int64_t *ids,
+                                  var_mask mask)
+{
+    var_mask hit = 0;
+    for (unsigned guard = 0; formals && guard < 1000000; guard++) {
+        if (IS_ATOM(formals))
+            return hit | id_bits(CELL_ID(formals), ids, mask);
+        if (!IS_PAIR(formals))
+            break;
+        if (IS_ATOM(car(formals)))
+            hit |= id_bits(CELL_ID(car(formals)), ids, mask);
+        formals = cdr(formals);
+    }
+    return hit;
+}
+
+// contains_reference for each member of mask.
+static var_mask contains_reference_bits(unsigned expr, const int64_t *ids,
+                                        var_mask mask)
+{
+    var_mask hit = 0;
+    for (;;) {
+        mask &= ~hit;
+        if (!expr || !mask)
+            return hit;
+        if (IS_ATOM(expr))
+            return hit | id_bits(CELL_ID(expr), ids, mask);
+        if (!IS_PAIR(expr))
+            return hit;
+        if (IS_KEYWORD(car(expr), ctx.kw_lambda)) {
+            // As contains_reference: a parameter shadows the variable for
+            // the whole lambda.
+            unsigned params = cadr(expr);
+            if (IS_ATOM(params))
+                mask &= ~id_bits(CELL_ID(params), ids, mask);
+            else if (IS_PAIR(params))
+                mask &= ~formals_bind_bits(params, ids, mask);
+            expr = cddr(expr);
+            continue;
+        }
+        hit |= contains_reference_bits(car(expr), ids, mask);
+        expr = cdr(expr);
+    }
+}
+
+// The members of mask that occur anywhere in expr, as any atom at all - a
+// superset of what contains_reference finds, and of what any of the walks
+// below can answer yes for, so a form that mentions none of the variables
+// need not be walked or have its heads looked up. Past a budget of cells it
+// stops and answers with the whole mask, which only forgoes the pruning: a
+// huge or circular quoted datum costs no more than it did unpruned.
+#define MENTIONS_BUDGET 4096
+
+static var_mask mentions_bits_walk(unsigned expr, const int64_t *ids,
+                                   var_mask mask, var_mask hit,
+                                   unsigned *budget)
+{
+    for (;;) {
+        if (hit == mask || !expr)
+            return hit;
+        if (!(*budget)--)
+            return mask;
+        if (IS_ATOM(expr))
+            return hit | id_bits(CELL_ID(expr), ids, mask & ~hit);
+        if (!IS_PAIR(expr))
+            return hit;
+        hit = mentions_bits_walk(car(expr), ids, mask, hit, budget);
+        expr = cdr(expr);
+    }
+}
+
+static var_mask mentions_bits(unsigned expr, const int64_t *ids,
+                              var_mask mask)
+{
+    unsigned budget = MENTIONS_BUDGET;
+    return mentions_bits_walk(expr, ids, mask, 0, &budget);
+}
+
+// The members of mask named by a let-style binding list ((var init ...) ...).
+static var_mask binding_names_bits(unsigned bindings, const int64_t *ids,
+                                   var_mask mask)
+{
+    var_mask hit = 0;
+    for (unsigned b = bindings; IS_PAIR(b); b = cdr(b)) {
+        unsigned binding = car(b);
+        if (IS_PAIR(binding) && IS_ATOM(car(binding)))
+            hit |= id_bits(CELL_ID(car(binding)), ids, mask);
+    }
+    return hit;
+}
+
+static var_mask binding_inits_capture(unsigned bindings, const int64_t *ids,
+                                      var_mask mask, unsigned env);
+
+// The members of mask that evaluating the form expr might capture in a
+// closure it creates. A reference by itself is not a capture.
+static var_mask form_captures(unsigned expr, const int64_t *ids,
+                              var_mask mask, unsigned env)
+{
+    if (!mask || !IS_PAIR(expr))
+        return 0;
+    mask = mentions_bits(expr, ids, mask);
+    if (!mask)
+        return 0;
     unsigned head = car(expr);
     if (!IS_ATOM(head)) {
         unsigned formals = 0, fn_body = 0;
-        if (inlined_lambda_application(expr, env, &formals, &fn_body))
-            return body_captures(cdr(expr), var_id, env) ||
-                   (!formals_bind(formals, var_id) &&
-                    body_captures(fn_body, var_id, env));
-        return form_captures(head, var_id, env) ||
-               body_captures(cdr(expr), var_id, env);
+        if (inlined_lambda_application(expr, env, &formals, &fn_body)) {
+            var_mask hit = body_captures(cdr(expr), ids, mask, env);
+            var_mask rest =
+                mask & ~hit & ~formals_bind_bits(formals, ids, mask);
+            return hit | body_captures(fn_body, ids, rest, env);
+        }
+        var_mask hit = form_captures(head, ids, mask, env);
+        return hit | body_captures(cdr(expr), ids, mask & ~hit, env);
     }
 
     // Heads are compared as keywords with core aliases read as the
@@ -531,18 +645,19 @@ static bool form_captures(unsigned expr, int64_t var_id, unsigned env)
     bool unbound = binding == TOK_ERROR;
     bool syntax = !unbound && IS_SYNTAX(binding);
     if (kw == ctx.kw_quote && unbound)
-        return false;
-    // A nested lambda captures this variable if its body refers to the
-    // outer binding. Check the full lambda form so shadowing parameters
-    // are handled by contains_reference.
+        return 0;
+    // A nested lambda captures a variable if its body refers to the outer
+    // binding. Check the full lambda form so shadowing parameters are
+    // handled by contains_reference.
     if (kw == ctx.kw_lambda && unbound)
-        return contains_reference(expr, var_id);
+        return contains_reference_bits(expr, ids, mask);
     // (define (name . formals) body ...) builds a closure without a
     // literal lambda; treat it as (lambda formals body ...).
     if (kw == ctx.kw_define && unbound && IS_PAIR(cdr(expr)) &&
         IS_PAIR(cadr(expr)))
-        return !formals_bind(cdr(cadr(expr)), var_id) &&
-               contains_reference(cddr(expr), var_id);
+        return contains_reference_bits(
+            cddr(expr), ids,
+            mask & ~formals_bind_bits(cdr(cadr(expr)), ids, mask));
 
     // The let family, built in or the standard library's macros. A plain
     // let or let* is an inlined lambda application, letrec builds no
@@ -552,56 +667,56 @@ static bool form_captures(unsigned expr, int64_t var_id, unsigned env)
         unsigned second = cadr(expr);
         if (kw == ctx.kw_let && IS_ATOM(second)) {
             if (!IS_PAIR(cddr(expr)))
-                return false;
+                return 0;
             unsigned bindings = caddr(expr);
-            if (binding_inits_capture(bindings, var_id, env))
-                return true;
-            if (CELL_ID(second) == var_id ||
-                binding_names_include(bindings, var_id))
-                return false; // the loop rebinds it
-            return contains_reference(cdddr(expr), var_id);
+            var_mask hit = binding_inits_capture(bindings, ids, mask, env);
+            // The loop rebinds its name and its variables.
+            var_mask rest = mask & ~hit &
+                            ~id_bits(CELL_ID(second), ids, mask) &
+                            ~binding_names_bits(bindings, ids, mask);
+            return hit | contains_reference_bits(cdddr(expr), ids, rest);
         }
-        return binding_inits_capture(second, var_id, env) ||
-               body_captures(cddr(expr), var_id, env);
+        var_mask hit = binding_inits_capture(second, ids, mask, env);
+        return hit | body_captures(cddr(expr), ids, mask & ~hit, env);
     }
     // (do ((var init step ...) ...) (test expr ...) command ...): the inits
     // run outside the loop's closure, everything else inside it.
     if ((unbound || syntax) && head_id == do_keyword_id() &&
         IS_PAIR(cdr(expr))) {
         unsigned bindings = cadr(expr);
-        if (binding_inits_capture(bindings, var_id, env))
-            return true;
-        if (binding_names_include(bindings, var_id))
-            return false;
+        var_mask hit = binding_inits_capture(bindings, ids, mask, env);
+        var_mask rest =
+            mask & ~hit & ~binding_names_bits(bindings, ids, mask);
         for (unsigned b = bindings; IS_PAIR(b); b = cdr(b))
-            if (IS_PAIR(car(b)) && IS_PAIR(cdr(car(b))) &&
-                contains_reference(cddr(car(b)), var_id))
-                return true;
-        return contains_reference(cddr(expr), var_id);
+            if (IS_PAIR(car(b)) && IS_PAIR(cdr(car(b))))
+                hit |= contains_reference_bits(cddr(car(b)), ids,
+                                               rest & ~hit);
+        return hit | contains_reference_bits(cddr(expr), ids, rest & ~hit);
     }
-    // Any other syntax-rules macro: a use that does not mention the variable
+    // Any other syntax-rules macro: a use that does not mention a variable
     // cannot capture it, and one whose templates make no closure is walked
     // like a call.
     if (syntax) {
-        if (!contains_reference(cdr(expr), var_id))
-            return false;
+        mask = contains_reference_bits(cdr(expr), ids, mask);
+        if (!mask)
+            return 0;
         if (syntax_template_scan(binding, SCAN_CLOSURE, NULL, 0))
-            return true;
+            return mask;
     }
-    return body_captures(cdr(expr), var_id, env);
+    return body_captures(cdr(expr), ids, mask, env);
 }
 
 // The initializers of a let-style binding list ((var init ...) ...).
-static bool binding_inits_capture(unsigned bindings, int64_t var_id,
-                                  unsigned env)
+static var_mask binding_inits_capture(unsigned bindings, const int64_t *ids,
+                                      var_mask mask, unsigned env)
 {
-    for (unsigned b = bindings; IS_PAIR(b); b = cdr(b)) {
+    var_mask hit = 0;
+    for (unsigned b = bindings; IS_PAIR(b) && hit != mask; b = cdr(b)) {
         unsigned binding = car(b);
-        if (IS_PAIR(binding) && IS_PAIR(cdr(binding)) &&
-            form_captures(cadr(binding), var_id, env))
-            return true;
+        if (IS_PAIR(binding) && IS_PAIR(cdr(binding)))
+            hit |= form_captures(cadr(binding), ids, mask & ~hit, env);
     }
-    return false;
+    return hit;
 }
 
 // The same over a list of forms - a body, or an application's operands. The
@@ -609,30 +724,28 @@ static bool binding_inits_capture(unsigned bindings, int64_t var_id,
 // cost one C frame per element: a lambda with a long flat body, or a macro
 // that expands to one, overflowed the C stack. Only the forms recurse, so
 // depth follows nesting rather than length.
-static bool body_captures(unsigned body, int64_t var_id, unsigned env)
+static var_mask body_captures(unsigned body, const int64_t *ids,
+                              var_mask mask, unsigned env)
 {
-    for (unsigned e = body; IS_PAIR(e); e = cdr(e))
-        if (form_captures(car(e), var_id, env))
-            return true;
-    return false;
+    var_mask hit = 0;
+    for (unsigned e = body; IS_PAIR(e) && hit != mask; e = cdr(e))
+        hit |= form_captures(car(e), ids, mask & ~hit, env);
+    return hit;
 }
 
-// True if var_id may be captured by a closure made in body (a list of
-// forms); see above for why this is a prediction.
-static bool captured_by_inner_lambda(unsigned body, int64_t var_id,
-                                     unsigned env)
+// The members of mask that body (a list of forms) might assign: a
+// (set! var ...) anywhere in it, shadowed or not, or a use of a syntax-rules
+// macro that mentions the variable and whose templates contain set!.
+static var_mask assigned_in_body(unsigned body, const int64_t *ids,
+                                 var_mask mask, unsigned env)
 {
-    return body_captures(body, var_id, env);
-}
-
-// True if body (a list of forms) might assign var_id: a (set! var_id ...)
-// anywhere in it, shadowed or not, or a use of a syntax-rules macro that
-// mentions the variable and whose templates contain set!.
-static bool assigned_in_body(unsigned body, int64_t var_id, unsigned env)
-{
-    for (unsigned e = body; IS_PAIR(e); e = cdr(e)) {
+    var_mask hit = 0;
+    for (unsigned e = body; IS_PAIR(e) && hit != mask; e = cdr(e)) {
         unsigned expr = car(e);
         if (!IS_PAIR(expr))
+            continue;
+        var_mask open = mentions_bits(expr, ids, mask & ~hit);
+        if (!open)
             continue;
         unsigned head = car(expr);
         if (IS_ATOM(head)) {
@@ -641,18 +754,35 @@ static bool assigned_in_body(unsigned body, int64_t var_id, unsigned env)
             if (kw == ctx.kw_quote && binding == TOK_ERROR)
                 continue;
             if (kw == ctx.kw_set && binding == TOK_ERROR &&
-                IS_PAIR(cdr(expr)) && IS_ATOM(cadr(expr)) &&
-                CELL_ID(cadr(expr)) == var_id)
-                return true;
-            if (binding != TOK_ERROR && IS_SYNTAX(binding) &&
-                contains_reference(cdr(expr), var_id) &&
-                syntax_template_scan(binding, SCAN_ASSIGN, NULL, 0))
-                return true;
+                IS_PAIR(cdr(expr)) && IS_ATOM(cadr(expr))) {
+                hit |= id_bits(CELL_ID(cadr(expr)), ids, open);
+                open &= ~hit;
+            }
+            if (open && binding != TOK_ERROR && IS_SYNTAX(binding)) {
+                var_mask refs = contains_reference_bits(cdr(expr), ids, open);
+                if (refs && syntax_template_scan(binding, SCAN_ASSIGN, NULL, 0)) {
+                    hit |= refs;
+                    open &= ~refs;
+                }
+            }
         }
-        if (assigned_in_body(expr, var_id, env))
-            return true;
+        hit |= assigned_in_body(expr, ids, open, env);
     }
-    return false;
+    return hit;
+}
+
+// The members of ids[0..n) that a closure made in body (a list of forms)
+// might capture, or - when assignments is set - that body might also
+// assign: the ones that cannot live in a stack slot. See above for why this
+// is a prediction.
+static var_mask stack_unsafe_bits(unsigned body, const int64_t *ids,
+                                  unsigned n, bool assignments, unsigned env)
+{
+    var_mask mask = var_mask_all(n);
+    var_mask hit = body_captures(body, ids, mask, env);
+    if (assignments && hit != mask)
+        hit |= assigned_in_body(body, ids, mask & ~hit, env);
+    return hit;
 }
 
 // Check if expr contains a reference to var_id (for detecting self-reference)
@@ -3203,7 +3333,7 @@ static bool trmc_scan_tail(unsigned expr, compile_ctx *cctx,
     // let macro expands to, and the shape compile_call inlines rather than
     // building a closure for.
     //
-    // captured_by_inner_lambda knows this lambda is inlined rather than made
+    // The capture walk (form_captures) knows this lambda is inlined, not made
     // into a closure (inlined_lambda_application), so a loop parameter
     // mentioned under a let keeps its stack slot - which TRMC needs for the
     // accumulator's address.
@@ -3598,26 +3728,15 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     unsigned local_slots = arity + (has_rest ? 1 : 0);
     if (local_slots <= 8 &&
         !body_defines_internally(body, lambda_env)) {
-        bool can_use_locals = true;
         unsigned slot = 0;
         unsigned p = params;
-        for (; p && IS_PAIR(p); p = cdr(p), slot++) {
-            int64_t pid = CELL_ID(car(p));
-            if (captured_by_inner_lambda(body, pid, lambda_env) ||
-                assigned_in_body(body, pid, lambda_env)) {
-                can_use_locals = false;
-                break;
-            }
-            lambda_cctx->local_ids[slot] = pid;
-        }
-        if (can_use_locals && has_rest && IS_ATOM(p)) {
-            int64_t pid = CELL_ID(p);
-            if (captured_by_inner_lambda(body, pid, lambda_env) ||
-                assigned_in_body(body, pid, lambda_env))
-                can_use_locals = false;
-            else
-                lambda_cctx->local_ids[slot] = pid;
-        }
+        for (; p && IS_PAIR(p); p = cdr(p), slot++)
+            lambda_cctx->local_ids[slot] = CELL_ID(car(p));
+        if (has_rest && IS_ATOM(p))
+            lambda_cctx->local_ids[slot++] = CELL_ID(p);
+        bool can_use_locals =
+            !stack_unsafe_bits(body, lambda_cctx->local_ids, slot, true,
+                               lambda_env);
         if (can_use_locals) {
             lambda_cctx->num_locals = (int)local_slots;
             lambda_cctx->code->use_locals = true;
@@ -4465,11 +4584,14 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
                 count++;
             }
             if (safe) {
-                for (unsigned p = lparams; p && IS_PAIR(p); p = cdr(p)) {
-                    if (captured_by_inner_lambda(lbody, CELL_ID(car(p)),
-                                                 cctx->env)) {
-                        safe = false;
-                        break;
+                int64_t ids[VAR_MASK_BITS];
+                unsigned n = 0;
+                for (unsigned p = lparams; safe && p; p = cdr(p)) {
+                    ids[n++] = CELL_ID(car(p));
+                    if (n == VAR_MASK_BITS || !cdr(p)) {
+                        safe = !stack_unsafe_bits(lbody, ids, n, false,
+                                                  cctx->env);
+                        n = 0;
                     }
                 }
             }
@@ -5370,12 +5492,21 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     }
     unsigned frame_pos = frameless ? compile_env_length(cctx->env) : 0;
     bool needs_frame = !frameless;
+    // Which bindings must stay in the frame is asked of the body in
+    // batches, each when its first binding comes up.
+    var_mask pinned = 0;
     for (unsigned k = 0; k < var_count; k++) {
         param_slots[k] = -1;
-        if (frameless && cctx->let_slot_next < LET_SLOT_LIMIT &&
-            !captured_by_inner_lambda(lambda_body, param_ids[k],
-                                      cctx->env) &&
-            !assigned_in_body(lambda_body, param_ids[k], cctx->env) &&
+        bool slot_free = frameless && cctx->let_slot_next < LET_SLOT_LIMIT;
+        if (slot_free && k % VAR_MASK_BITS == 0) {
+            unsigned n = var_count - k;
+            if (n > VAR_MASK_BITS)
+                n = VAR_MASK_BITS;
+            pinned = stack_unsafe_bits(lambda_body, param_ids + k, n, true,
+                                       cctx->env);
+        }
+        if (slot_free &&
+            !(pinned >> (k % VAR_MASK_BITS) & 1) &&
             let_binding_push(cctx, frame_pos, param_ids[k],
                              cctx->let_slot_next)) {
             param_slots[k] = (int)cctx->let_slot_next++;

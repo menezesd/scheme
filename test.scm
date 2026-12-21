@@ -9622,6 +9622,45 @@
           (set! out (cons v out))
           (if (< v 5) (fixnum-k (- v 2)) (reverse out)))))
 
+;;; Stack-local prediction over several parameters; macro pattern registry
+(test "closures and assignments pick out single parameters" '(2 8 (1 2 30) (0 5 0))
+      (let ((capture-middle (lambda (a b c) (lambda () b)))
+            (capture-last (lambda (a b c d e f g h) (lambda () h)))
+            (assign-last (lambda (a b c) (set! c (* c 10)) (list a b c)))
+            (counter (lambda (a b c)
+                       (let ((k (lambda () (set! b (+ b 5)))))
+                         (k)
+                         (list a b c)))))
+        (list ((capture-middle 1 2 3)) ((capture-last 1 2 3 4 5 6 7 8))
+              (assign-last 1 2 3) (counter 0 0 0))))
+(test "a let of more than 64 bindings captures and assigns late ones" '(2 66 167 69)
+      (let ((r ((lambda (n)
+                  (let ((x0 0) (x1 1) (x2 2) (x3 3) (x4 4) (x5 5) (x6 6) (x7 7) (x8 8) (x9 9)
+                        (x10 10) (x11 11) (x12 12) (x13 13) (x14 14) (x15 15) (x16 16) (x17 17)
+                        (x18 18) (x19 19) (x20 20) (x21 21) (x22 22) (x23 23) (x24 24) (x25 25)
+                        (x26 26) (x27 27) (x28 28) (x29 29) (x30 30) (x31 31) (x32 32) (x33 33)
+                        (x34 34) (x35 35) (x36 36) (x37 37) (x38 38) (x39 39) (x40 40) (x41 41)
+                        (x42 42) (x43 43) (x44 44) (x45 45) (x46 46) (x47 47) (x48 48) (x49 49)
+                        (x50 50) (x51 51) (x52 52) (x53 53) (x54 54) (x55 55) (x56 56) (x57 57)
+                        (x58 58) (x59 59) (x60 60) (x61 61) (x62 62) (x63 63) (x64 64) (x65 65)
+                        (x66 66) (x67 67) (x68 68) (x69 69))
+                    (set! x67 (+ x67 n))
+                    (list (lambda () x2) (lambda () x66) x67 x69)))
+                100)))
+        (list ((car r)) ((cadr r)) (caddr r) (cadddr r))))
+(test "macros stay usable after many definitions and redefinitions" '(3 (1 2 3) 7)
+      (let loop ((i 0))
+        (if (< i 300)
+            (begin
+              (eval '(define-syntax registry-probe
+                       (syntax-rules () ((_ a) a) ((_ a b) (+ a b)) ((_ a b c) (list a b c))))
+                    system-global-environment)
+              (loop (+ i 1)))
+            (list (eval '(registry-probe 1 2) system-global-environment)
+                  (eval '(registry-probe 1 2 3) system-global-environment)
+                  (eval '(let-syntax ((seven (syntax-rules () ((_) 7)))) (seven))
+                        system-global-environment)))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

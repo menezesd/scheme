@@ -189,6 +189,36 @@ TEST(pattern_register_is_idempotent)
     PASS();
 }
 
+TEST(pattern_registry_membership_survives_growth_and_removal)
+{
+    // Membership is answered from a hash set kept beside the list. Enough
+    // patterns to make it grow several times, then removals scattered
+    // through its probe runs, must leave it agreeing with the list - and a
+    // pointer that was never registered must not be found.
+    enum { COUNT = 2000 };
+    static compiled_pattern *pats[COUNT];
+    for (unsigned i = 0; i < COUNT; i++) {
+        pats[i] = compiled_pattern_new();
+        ASSERT(pats[i] != NULL);
+    }
+    for (unsigned i = 0; i < COUNT; i += 3)
+        compiled_pattern_free(pats[i]);
+    for (unsigned i = 0; i < COUNT; i++) {
+        bool live = i % 3 != 0;
+        ASSERT_EQ(compiled_pattern_is_registered(pats[i]), live);
+        ASSERT_EQ(pattern_registry_contains(pats[i]), live);
+    }
+    ASSERT(!compiled_pattern_is_registered(NULL));
+    ASSERT(!compiled_pattern_is_registered(
+        (const compiled_pattern *)(uintptr_t)1));
+    for (unsigned i = 0; i < COUNT; i++)
+        if (i % 3 != 0)
+            compiled_pattern_free(pats[i]);
+    for (unsigned i = 0; i < COUNT; i++)
+        ASSERT(!compiled_pattern_is_registered(pats[i]));
+    PASS();
+}
+
 TEST(gc_sweep_patterns_preserves_heap_references)
 {
     unsigned pat = atom("x");
@@ -780,6 +810,7 @@ int main(void)
     RUN_TEST(compiled_pattern_free_unregisters);
     RUN_TEST(compiled_pattern_free_is_idempotent);
     RUN_TEST(pattern_register_is_idempotent);
+    RUN_TEST(pattern_registry_membership_survives_growth_and_removal);
     RUN_TEST(gc_sweep_patterns_preserves_heap_references);
     RUN_TEST(writer_handles_compiled_pattern_cell);
 

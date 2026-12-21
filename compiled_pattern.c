@@ -44,12 +44,105 @@ static size_t patterns_since_sweep;
 static size_t patterns_live_after_sweep;
 static unsigned major_collections_at_last_pattern_sweep;
 
+// Whether a pointer is a live registered pattern is asked on every macro
+// expansion (once per rule), for every pattern cell the sweep finds, and on
+// every registration, so it is answered from a set of the registered
+// pointers rather than by walking the list: walking made expansion cost grow
+// with the number of patterns ever defined and not yet swept. The list stays
+// for iteration. The set is open-addressed with linear probing, at most half
+// full, and compares pointers without following them - the pointer asked
+// about may be stale or bogus. If it cannot grow, it is dropped for good and
+// the list walk answers instead.
+static compiled_pattern **pattern_set;
+static size_t pattern_set_cap; // a power of two, or 0
+static size_t pattern_set_used;
+static bool pattern_set_failed;
+
+static size_t pattern_set_home(const compiled_pattern *pat, size_t cap)
+{
+    uint64_t h = (uint64_t)(uintptr_t)pat * 0x9E3779B97F4A7C15ull;
+    return (size_t)(h >> 32) & (cap - 1);
+}
+
+static bool pattern_set_grow(void)
+{
+    size_t cap = pattern_set_cap ? pattern_set_cap * 2 : 256;
+    if (cap > UINT_MAX)
+        return false;
+    compiled_pattern **slots =
+        checked_calloc_array((unsigned)cap, sizeof *slots);
+    if (!slots)
+        return false;
+    for (size_t i = 0; i < pattern_set_cap; i++) {
+        compiled_pattern *pat = pattern_set[i];
+        if (!pat)
+            continue;
+        size_t j = pattern_set_home(pat, cap);
+        while (slots[j])
+            j = (j + 1) & (cap - 1);
+        slots[j] = pat;
+    }
+    free(pattern_set);
+    pattern_set = slots;
+    pattern_set_cap = cap;
+    return true;
+}
+
+static void pattern_set_insert(compiled_pattern *pat)
+{
+    if (pattern_set_failed)
+        return;
+    if ((pattern_set_used + 1) * 2 > pattern_set_cap && !pattern_set_grow()) {
+        free(pattern_set);
+        pattern_set = NULL;
+        pattern_set_cap = 0;
+        pattern_set_used = 0;
+        pattern_set_failed = true;
+        return;
+    }
+    size_t i = pattern_set_home(pat, pattern_set_cap);
+    while (pattern_set[i]) {
+        if (pattern_set[i] == pat)
+            return;
+        i = (i + 1) & (pattern_set_cap - 1);
+    }
+    pattern_set[i] = pat;
+    pattern_set_used++;
+}
+
+// Delete by shifting later members of the probe run back, so no tombstones
+// are needed.
+static void pattern_set_remove(const compiled_pattern *pat)
+{
+    if (!pattern_set_cap)
+        return;
+    size_t mask = pattern_set_cap - 1;
+    size_t i = pattern_set_home(pat, pattern_set_cap);
+    while (pattern_set[i] != pat) {
+        if (!pattern_set[i])
+            return;
+        i = (i + 1) & mask;
+    }
+    pattern_set[i] = NULL;
+    pattern_set_used--;
+    for (size_t j = (i + 1) & mask; pattern_set[j]; j = (j + 1) & mask) {
+        size_t home = pattern_set_home(pattern_set[j], pattern_set_cap);
+        // Move it into the hole unless its home lies cyclically in (i, j].
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            pattern_set[i] = pattern_set[j];
+            pattern_set[j] = NULL;
+            i = j;
+        }
+    }
+}
+
 void pattern_register(compiled_pattern *pat)
 {
     if (!pat || compiled_pattern_is_registered(pat))
         return;
     pat->gc_next = compiled_pattern_registry;
     compiled_pattern_registry = pat;
+    pattern_set_insert(pat);
     patterns_since_sweep++;
 }
 
@@ -60,6 +153,7 @@ static void pattern_unregister(compiled_pattern *pat)
         if (*prev == pat) {
             *prev = pat->gc_next;
             pat->gc_next = NULL;
+            pattern_set_remove(pat);
             return;
         }
         prev = &(*prev)->gc_next;
@@ -338,6 +432,17 @@ void minor_gc_update_active_pattern_state(void)
 
 bool compiled_pattern_is_registered(const compiled_pattern *needle)
 {
+    if (!needle)
+        return false;
+    if (!pattern_set_failed) {
+        if (!pattern_set_cap)
+            return false;
+        size_t i = pattern_set_home(needle, pattern_set_cap);
+        for (; pattern_set[i]; i = (i + 1) & (pattern_set_cap - 1))
+            if (pattern_set[i] == needle)
+                return true;
+        return false;
+    }
     for (compiled_pattern *pat = compiled_pattern_registry; pat;
          pat = pat->gc_next) {
         if (pat == needle)
@@ -399,6 +504,7 @@ void gc_sweep_patterns(void)
         if (!pat->gc_marked) {
             // Unlink from registry
             *prev = pat->gc_next;
+            pattern_set_remove(pat);
             // Free the pattern
             compiled_pattern_destroy_unregistered(pat);
         } else {

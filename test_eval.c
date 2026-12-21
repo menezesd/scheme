@@ -8062,6 +8062,75 @@ TEST(stack_locals_survive_macros_that_make_no_closure)
     PASS();
 }
 
+TEST(stack_local_prediction_judges_every_parameter)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    // The capture and assignment walks answer for all of a lambda's
+    // parameters in one pass; each parameter still counts on its own, in any
+    // position, and a parameter shadowed by an inner binder is not the
+    // outer one.
+    struct {
+        const char *src;
+        bool locals;
+    } cases[] = {
+        {"(define sp-a (lambda (a b c) (+ a b c)))", true},
+        {"(define sp-b (lambda (a b c) (lambda () b)))", false},
+        {"(define sp-c (lambda (a b c) (set! c 1) a))", false},
+        {"(define sp-d (lambda (a b c d e f g h) (lambda () h)))", false},
+        {"(define sp-e (lambda (a b) ((lambda (a) (* a b)) (+ a 1))))", true},
+        {"(define sp-f (lambda (a b) (lambda (a) (+ a 1))))", true},
+        {"(define sp-g (lambda (a . r) (lambda () r)))", false},
+        {"(define sp-h (lambda (a b) (+ a b) '(lambda () (set! a b))))",
+         true},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        code_object *code = trmc_compile(cases[i].src, env);
+        const code_object *fn = first_lambda(code);
+        ASSERT(fn != NULL);
+        ASSERT_EQ(fn->use_locals, cases[i].locals);
+        ASSERT(compiled_eval_string(cases[i].src, env) != TOK_ERROR);
+    }
+    ASSERT(is_int(compiled_eval_string("((sp-b 1 2 3))", env), 2));
+    ASSERT(is_int(compiled_eval_string("((sp-d 1 2 3 4 5 6 7 8))", env), 8));
+    ASSERT(is_int(compiled_eval_string("(sp-e 1 5)", env), 10));
+    ASSERT(is_int(compiled_eval_string("(car ((sp-g 1 9)))", env), 9));
+    PASS();
+}
+
+TEST(let_slot_prediction_covers_more_than_64_bindings)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    // Bindings are judged in batches of 64. A binding in the second batch
+    // that a closure captures, or that is assigned, still gets a frame and
+    // keeps its own value.
+    char src[4096];
+    size_t len = 0;
+    len += (size_t)snprintf(src + len, sizeof src - len,
+                            "(define sp-wide (lambda (n) ((lambda (");
+    for (int i = 0; i < 70; i++)
+        len += (size_t)snprintf(src + len, sizeof src - len, "x%d ", i);
+    len += (size_t)snprintf(src + len, sizeof src - len,
+                            ") (set! x67 (+ x67 n))"
+                            " (list (lambda () x2) (lambda () x66) x67 x69))");
+    for (int i = 0; i < 70; i++)
+        len += (size_t)snprintf(src + len, sizeof src - len, " %d", i);
+    len += (size_t)snprintf(src + len, sizeof src - len, ")))");
+    ASSERT(len < sizeof src);
+    ASSERT(compiled_eval_string(src, env) != TOK_ERROR);
+    ASSERT(compiled_eval_string("(define sp-r (sp-wide 100))", env) !=
+           TOK_ERROR);
+    ASSERT(is_int(compiled_eval_string("((car sp-r))", env), 2));
+    ASSERT(is_int(compiled_eval_string("((car (cdr sp-r)))", env), 66));
+    ASSERT(is_int(compiled_eval_string("(car (cdr (cdr sp-r)))", env), 167));
+    ASSERT(is_int(compiled_eval_string("(car (cdr (cdr (cdr sp-r))))", env),
+                  69));
+    PASS();
+}
+
 TEST(let_slots_recompile_when_the_expansion_needs_a_frame)
 {
     unsigned env = default_environment();
@@ -9280,6 +9349,8 @@ int main(void)
     RUN_TEST(let_slots_keep_captured_and_assigned_bindings_in_frames);
     RUN_TEST(assigned_bindings_see_assignments_after_reentry);
     RUN_TEST(stack_locals_survive_macros_that_make_no_closure);
+    RUN_TEST(stack_local_prediction_judges_every_parameter);
+    RUN_TEST(let_slot_prediction_covers_more_than_64_bindings);
     RUN_TEST(let_slots_recompile_when_the_expansion_needs_a_frame);
     RUN_TEST(trmc_folds_string_append);
     RUN_TEST(trmc_fold_mode_leaves_an_earlier_result_alone);
