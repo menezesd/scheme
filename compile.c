@@ -2919,6 +2919,13 @@ static compile_result compile_expr_internal(unsigned expr, compile_ctx *cctx)
             emit_local_get_slot(cctx, local_slot);
             return dynamic_result();
         }
+        // An integrated primitive (env.h) is the primitive, whatever its
+        // binding holds by the time this runs.
+        if (env_reference_integrated(var_id, cctx->env)) {
+            unsigned prim = lookup_silent(var_id, cctx->env);
+            emit2(cctx, OP_CONST, code_add_const(cctx->code, prim));
+            return const_result(prim);
+        }
         // Fall back to environment lookup
         emit4(cctx, OP_LOOKUP, var_id, IC_UNCACHED, IC_UNCACHED);
         return dynamic_result();
@@ -5247,8 +5254,10 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
     gc_protect(&fn_expr);
     gc_protect(&args);
     bool tail = cctx->tail_position;
-    bool immutable = cctx->immutable_base &&
-        env_binding_is_immutable(CELL_ID(fn_expr), cctx->env);
+    // An integrated primitive (env.h) is as fixed as an immutable binding.
+    bool immutable = (cctx->immutable_base &&
+                      env_binding_is_immutable(CELL_ID(fn_expr), cctx->env)) ||
+                     env_reference_integrated(CELL_ID(fn_expr), cctx->env);
     cctx->tail_position = false;
     unsigned saved_pos = cctx->code->code_len;
     // The operands' results, kept for folding (up to 256 of them) and for

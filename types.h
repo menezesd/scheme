@@ -482,9 +482,15 @@ typedef struct {
     // The user environment (MIT's user-initial-environment): a child of
     // global_environment, made by main.c once the stdlib has loaded, that
     // the REPL, script files and interaction-environment use. A user define
-    // binds here, so it shadows a stdlib name for user code only. Zero while
-    // the stdlib loads and in the C test harnesses.
+    // binds here, so it shadows a stdlib name for user code only. It reaches
+    // the system frame through a link of its own, not global_environment,
+    // so that the stdlib's integrated primitives (env.h) are not user code's.
+    // Zero while the stdlib loads and in the C test harnesses.
     unsigned user_environment;
+    // The integrated primitives (env.h, env_integrate_primitives): an
+    // environment binding each one to the primitive the system frame held
+    // when the stdlib began to load. Zero until then.
+    unsigned integrated_environment;
     FILE *transcript;             // NULL if not recording
     // Last error message for better error reporting
     char last_error[256];

@@ -284,6 +284,39 @@ unsigned env_toplevel(unsigned env);
 // GC support: the frame index holds cell indices, which move.
 void env_index_gc_update(unsigned (*collector)(unsigned));
 
+// Integrated primitives, MIT's "usual integrations". MIT compiles its
+// runtime with primitive calls open-coded, so a user define or set! of car,
+// null?, not, + ... never reaches map, for-each, length and the rest. Here
+// the stdlib is source code run in the system global environment, so the
+// same separation is made by the environment: a reference to an integrated
+// name that resolves to the system frame through ctx.global_environment -
+// the link to that frame the stdlib was loaded through, which every stdlib
+// closure's environment ends in - denotes the primitive the name held when
+// the stdlib began to load, whatever the binding holds now. User code, and
+// system-global-environment as user code names it, reach the same frame
+// through a link of their own (main.c), so they see a user's assignments, as
+// in MIT, where code evaluated in system-global-environment is interpreted.
+//
+// Both engines apply the rule at the same point, a lookup: lookup and
+// lookup_silent answer with the integrated primitive (the CPS interpreter's
+// variable references, the compiler's view of a callee), and the compiler
+// asks env_reference_integrated to compile such a call without
+// OP_GUARD_PRIMITIVE, or such a reference as a constant. The binding cell is
+// left alone, so env_find_binding_cell, set! and define see the binding.
+//
+// The integrated names are the ones the system frame binds to primitives
+// when env_integrate_primitives runs, less every name stdlib_source defines
+// or assigns (a conservative scan of its text): those must keep denoting
+// what the stdlib makes of them. env_integrations_changed checks, once the
+// stdlib has loaded, that it changed none of the others after all. A zero
+// sys_env forgets every integration (the C tests clean up with it).
+void env_integrate_primitives(unsigned sys_env, const char *stdlib_source,
+                              size_t length);
+// The first integrated name whose system binding no longer holds its
+// primitive, or NULL.
+const char *env_integrations_changed(void);
+bool env_reference_integrated(int64_t var, unsigned env);
+
 // Frame index lookup for the VM's inline cache; see env.c.
 bool env_frame_index_lookup(unsigned frame, int64_t var, unsigned *cell_out);
 

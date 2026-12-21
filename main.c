@@ -234,34 +234,86 @@ static bool load_from_port(FILE *f, unsigned *env, bool warn_on_error,
 // Standard Library Loading
 // ============================================================================
 
+// Read a whole stdlib file into memory, NUL-terminated; NULL on failure.
+static char *read_stdlib_file(const char *path, size_t *length)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    size_t cap = 1 << 16, len = 0;
+    char *text = malloc(cap + 1);
+    while (text) {
+        len += fread(text + len, 1, cap - len, f);
+        if (len < cap)
+            break;
+        char *grown = realloc(text, 2 * cap + 1);
+        if (!grown) {
+            free(text);
+            text = NULL;
+            break;
+        }
+        text = grown;
+        cap *= 2;
+    }
+    bool failed = ferror(f);
+    fclose(f);
+    if (!text || failed) {
+        free(text);
+        return NULL;
+    }
+    text[len] = '\0';
+    *length = len;
+    return text;
+}
+
+// Load the stdlib from its text. The primitives it neither defines nor
+// assigns are integrated first (env.h), as MIT's runtime is compiled with
+// its primitives integrated: a user define or set! of car then leaves map
+// and the rest alone.
+static bool load_stdlib_text(const char *text, size_t length, unsigned *env,
+                             bool warn_on_error, const char *name)
+{
+    env_integrate_primitives(*env, text, length);
+    FILE *f = fmemopen((void *)text, length, "r");
+    if (!f)
+        return false;
+    // An unbuffered memory stream makes every character read a libc refill,
+    // each of which walks all open streams; give it a real buffer.
+    setvbuf(f, NULL, _IOFBF, 1 << 16);
+    bool loaded = load_from_port(f, env, warn_on_error, name);
+    reader_forget_port(f);
+    if (fclose(f) != 0 || !loaded)
+        return false;
+    const char *changed = env_integrations_changed();
+    if (changed) {
+        fprintf(stderr,
+                "Error: the stdlib rebinds %s, a primitive its code has "
+                "integrated\n", changed);
+        return false;
+    }
+    return true;
+}
+
 static bool load_stdlib(unsigned *env)
 {
     if (stdlib_path) {
-        FILE *f = fopen(stdlib_path, "r");
-        if (!f) {
+        size_t length = 0;
+        char *text = read_stdlib_file(stdlib_path, &length);
+        if (!text) {
             fprintf(stderr, "Error: cannot open stdlib: %s\n", stdlib_path);
             return false;
         }
-        bool loaded = load_from_port(f, env, false, stdlib_path);
-        reader_forget_port(f);
-        if (fclose(f) != 0 || !loaded) {
+        bool loaded = load_stdlib_text(text, length, env, false, stdlib_path);
+        free(text);
+        if (!loaded) {
             fprintf(stderr, "Error: could not load stdlib: %s\n", stdlib_path);
             return false;
         }
         return true;
     }
 
-    FILE *f = fmemopen((void *)stdlib_scm, stdlib_scm_len, "r");
-    if (!f) {
-        fprintf(stderr, "Error: could not load embedded stdlib\n");
-        return false;
-    }
-    // An unbuffered memory stream makes every character read a libc refill,
-    // each of which walks all open streams; give it a real buffer.
-    setvbuf(f, NULL, _IOFBF, 1 << 16);
-    bool loaded = load_from_port(f, env, true, "<stdlib>");
-    reader_forget_port(f);
-    if (fclose(f) != 0 || !loaded) {
+    if (!load_stdlib_text(stdlib_scm, stdlib_scm_len, env, true,
+                          "<stdlib>")) {
         fprintf(stderr, "Error: could not load embedded stdlib\n");
         return false;
     }
@@ -426,13 +478,25 @@ int main(int argc, char **argv)
     // user define then shadows a stdlib name for user code only. The r7rs
     // template above was cloned from the system frame, so (environment ...)
     // and scheme-report-environment see none of this.
+    //
+    // User code reaches the system frame through a link of its own, which
+    // is also what system-global-environment names from now on: only code
+    // whose environment ends in the link the stdlib was loaded through
+    // (ctx.global_environment) sees the integrated primitives (env.h). So a
+    // user set! of car reaches user code and (eval '(car x)
+    // system-global-environment), as in MIT, but not the stdlib.
     {
         unsigned sys = env;
         gc_protect(&sys);
-        env = extend_env_empty(env);
+        unsigned frame = car(sys);
+        gc_protect(&frame);
+        unsigned visible = alloc_cons(frame, 0);
+        gc_protect(&visible);
+        env = extend_env_empty(visible);
         ctx.user_environment = env;
+        setvar(intern("system-global-environment"), visible, sys);
         setvar(intern("user-initial-environment"), env, sys);
-        gc_unprotect(1);
+        gc_unprotect(3);
     }
 
     if (!use_bytecode) {

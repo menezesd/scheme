@@ -1032,6 +1032,346 @@ unsigned setvar(int64_t var, unsigned aval, unsigned env)
     return TOK_ERROR;
 }
 
+// ============================================================================
+// Integrated Primitives (see env.h)
+// ============================================================================
+// One byte per atom id, set for an integrated name; NULL before
+// env_integrate_primitives (and in the C test harnesses).
+static unsigned char *integrated_marks;
+static size_t integrated_cap;
+
+static inline bool name_integrated(int64_t var)
+{
+    return integrated_marks && (uint64_t)var < integrated_cap &&
+           integrated_marks[var];
+}
+
+static unsigned integrated_value(int64_t var)
+{
+    unsigned frame = car(ctx.integrated_environment);
+    unsigned value = TOK_ERROR;
+    if (!env_find_in_frame_indexed(frame, var, car(frame), cdr(frame), NULL,
+                                   &value))
+        return TOK_ERROR;
+    return value;
+}
+
+bool env_reference_integrated(int64_t var, unsigned env)
+{
+    if (!name_integrated(var) || !env_chain_acyclic(env))
+        return false;
+    while (env) {
+        if (env == ctx.global_environment)
+            return true;
+        unsigned frame = 0, next = 0;
+        if (!env_frame(env, &frame, &next) ||
+            env_find_in_frame_indexed(frame, var, car(frame), cdr(frame), NULL,
+                                      NULL))
+            return false;
+        env = next;
+    }
+    return false;
+}
+
+// A conservative scan of source text for the names it may define or assign.
+// It knows just enough of the lexical syntax to skip comments, strings and
+// character literals; a name it marks needlessly costs only an integration.
+typedef struct {
+    const char *s;
+    size_t n;
+    unsigned char *marks;
+    size_t cap;
+} name_scan;
+
+static const bool scan_delimiters[256] = {
+    [' '] = true, ['\t'] = true, ['\n'] = true, ['\r'] = true, ['\f'] = true,
+    ['('] = true, [')'] = true,  ['['] = true,  [']'] = true,  ['"'] = true,
+    [';'] = true, ['\''] = true, ['`'] = true,  [','] = true,
+};
+
+// The characters scan_defined_names stops at.
+static const bool scan_starts[256] = {
+    [';'] = true, ['#'] = true, ['"'] = true, ['('] = true, ['['] = true,
+};
+
+static inline bool scan_delimiter(char c)
+{
+    return scan_delimiters[(unsigned char)c];
+}
+
+static bool scan_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+// Past a string literal whose opening quote is at i.
+static size_t scan_skip_string(const name_scan *sc, size_t i)
+{
+    for (i++; i < sc->n && sc->s[i] != '"'; i++)
+        if (sc->s[i] == '\\')
+            i++;
+    return i + 1;
+}
+
+// Past a #| ... |# comment (which nests) opening at i.
+static size_t scan_skip_block_comment(const name_scan *sc, size_t i)
+{
+    int depth = 0;
+    while (i + 1 < sc->n) {
+        if (sc->s[i] == '#' && sc->s[i + 1] == '|') {
+            depth++;
+            i += 2;
+        } else if (sc->s[i] == '|' && sc->s[i + 1] == '#') {
+            i += 2;
+            if (--depth == 0)
+                return i;
+        } else {
+            i++;
+        }
+    }
+    return sc->n;
+}
+
+// Past whitespace and comments from i.
+static size_t scan_skip_atmosphere(const name_scan *sc, size_t i)
+{
+    while (i < sc->n) {
+        if (scan_space(sc->s[i])) {
+            i++;
+        } else if (sc->s[i] == ';') {
+            const char *eol = memchr(sc->s + i, '\n', sc->n - i);
+            i = eol ? (size_t)(eol - sc->s) : sc->n;
+        } else if (sc->s[i] == '#' && i + 1 < sc->n && sc->s[i + 1] == '|') {
+            i = scan_skip_block_comment(sc, i);
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+// Past the token at i: a symbol, number, #-syntax or character literal.
+static size_t scan_skip_token(const name_scan *sc, size_t i)
+{
+    if (i + 2 < sc->n && sc->s[i] == '#' && sc->s[i + 1] == '\\')
+        i += 3; // #\( and #\; are characters
+    while (i < sc->n && !scan_delimiter(sc->s[i]))
+        i++;
+    return i;
+}
+
+static void scan_mark(const name_scan *sc, size_t start, size_t end)
+{
+    char name[256];
+    size_t len = end - start;
+    if (len == 0 || len >= sizeof(name) || sc->s[start] == '#')
+        return;
+    memcpy(name, sc->s + start, len);
+    name[len] = '\0';
+    int id = intern(name);
+    if (id >= 0 && (size_t)id < sc->cap)
+        sc->marks[id] = 1;
+}
+
+// Past the datum at i (atmosphere already skipped), marking every symbol in
+// it if mark is set.
+static size_t scan_datum(const name_scan *sc, size_t i, bool mark)
+{
+    if (i >= sc->n)
+        return i;
+    char c = sc->s[i];
+    if (c == '(' || c == '[') {
+        for (i = scan_skip_atmosphere(sc, i + 1); i < sc->n;
+             i = scan_skip_atmosphere(sc, i)) {
+            if (sc->s[i] == ')' || sc->s[i] == ']')
+                return i + 1;
+            i = scan_datum(sc, i, mark);
+        }
+        return i;
+    }
+    if (c == ')' || c == ']')
+        return i; // the caller's list ends here
+    if (c == '"')
+        return scan_skip_string(sc, i);
+    if (c == '\'' || c == '`' || c == ',') {
+        i++;
+        if (c == ',' && i < sc->n && sc->s[i] == '@')
+            i++;
+        return scan_datum(sc, scan_skip_atmosphere(sc, i), mark);
+    }
+    size_t end = scan_skip_token(sc, i);
+    if (mark)
+        scan_mark(sc, i, end);
+    // #( and #u8( open a vector; scan it like a list.
+    if (end < sc->n && sc->s[end] == '(' && sc->s[i] == '#')
+        return scan_datum(sc, end, mark);
+    return end;
+}
+
+// At a list's opening parenthesis: mark its first element if that is a
+// symbol, and return past the list.
+static size_t scan_list_marking_head(const name_scan *sc, size_t i)
+{
+    if (i >= sc->n || (sc->s[i] != '(' && sc->s[i] != '['))
+        return scan_datum(sc, i, true);
+    i = scan_skip_atmosphere(sc, i + 1);
+    if (i < sc->n && !scan_delimiter(sc->s[i])) {
+        size_t end = scan_skip_token(sc, i);
+        scan_mark(sc, i, end);
+        i = end;
+    }
+    for (i = scan_skip_atmosphere(sc, i); i < sc->n;
+         i = scan_skip_atmosphere(sc, i)) {
+        if (sc->s[i] == ')' || sc->s[i] == ']')
+            return i + 1;
+        i = scan_datum(sc, i, false);
+    }
+    return i;
+}
+
+static bool scan_word_is(const name_scan *sc, size_t start, size_t end,
+                         const char *word)
+{
+    size_t len = strlen(word);
+    return end - start == len && memcmp(sc->s + start, word, len) == 0;
+}
+
+// The form whose head symbol runs from head to end: mark what it binds.
+static void scan_defining_form(const name_scan *sc, size_t head, size_t end)
+{
+    size_t i = scan_skip_atmosphere(sc, end);
+    if (scan_word_is(sc, head, end, "define") ||
+        scan_word_is(sc, head, end, "set!") ||
+        scan_word_is(sc, head, end, "define-integrable") ||
+        scan_word_is(sc, head, end, "define-syntax") ||
+        scan_word_is(sc, head, end, "define-macro")) {
+        // (define ((curried a) b) ...) defines curried.
+        while (i < sc->n && (sc->s[i] == '(' || sc->s[i] == '['))
+            i = scan_skip_atmosphere(sc, i + 1);
+        if (i < sc->n && !scan_delimiter(sc->s[i]))
+            scan_mark(sc, i, scan_skip_token(sc, i));
+    } else if (scan_word_is(sc, head, end, "define-values")) {
+        scan_datum(sc, i, true);
+    } else if (scan_word_is(sc, head, end, "fluid-let")) {
+        if (i >= sc->n || sc->s[i] != '(')
+            return;
+        for (i = scan_skip_atmosphere(sc, i + 1);
+             i < sc->n && sc->s[i] != ')'; i = scan_skip_atmosphere(sc, i))
+            i = scan_list_marking_head(sc, i);
+    } else if (scan_word_is(sc, head, end, "define-record-type")) {
+        // (define-record-type type (constructor field ...) predicate
+        //   (field accessor [modifier]) ...)
+        i = scan_skip_atmosphere(sc, scan_datum(sc, i, true));
+        i = scan_skip_atmosphere(sc, scan_list_marking_head(sc, i));
+        i = scan_skip_atmosphere(sc, scan_datum(sc, i, true));
+        while (i < sc->n && (sc->s[i] == '(' || sc->s[i] == '[')) {
+            i = scan_skip_atmosphere(sc, i + 1);
+            i = scan_skip_atmosphere(sc, scan_datum(sc, i, false));
+            while (i < sc->n && sc->s[i] != ')' && sc->s[i] != ']')
+                i = scan_skip_atmosphere(sc, scan_datum(sc, i, true));
+            i = scan_skip_atmosphere(sc, i + 1);
+        }
+    }
+}
+
+// Mark every name the source text may define or assign: the name after
+// (define, (define-integrable, (define-syntax, (define-macro and (set!
+// (past any open parentheses, for a curried define), the formals of
+// define-values, the variables of fluid-let, and the type, constructor,
+// predicate, accessor and modifier names of define-record-type. Each
+// parenthesis outside comments, strings and character literals is tried as
+// the start of such a form, whatever encloses it, so a macro template or a
+// local definition marks its name too. A miss is caught by
+// env_integrations_changed when the load ends.
+static void scan_defined_names(name_scan *sc)
+{
+    for (size_t i = 0; i < sc->n;) {
+        char c = sc->s[i];
+        if (c == ';' || (c == '#' && i + 1 < sc->n && sc->s[i + 1] == '|')) {
+            i = scan_skip_atmosphere(sc, i);
+        } else if (c == '"') {
+            i = scan_skip_string(sc, i);
+        } else if (c == '#' && i + 1 < sc->n && sc->s[i + 1] == '\\') {
+            i = scan_skip_token(sc, i);
+        } else if (c == '(' || c == '[') {
+            size_t head = scan_skip_atmosphere(sc, i + 1);
+            size_t end = scan_skip_token(sc, head);
+            // Every defining word starts with d, s or f: most heads are
+            // turned away here.
+            char h = head < sc->n ? sc->s[head] : 0;
+            if (end - head >= 4 && (h == 'd' || h == 's' || h == 'f'))
+                scan_defining_form(sc, head, end);
+            i++;
+        } else {
+            // Nothing else matters: run to the next character that may.
+            for (i++; i < sc->n && !scan_starts[(unsigned char)sc->s[i]]; i++)
+                ;
+        }
+    }
+}
+
+void env_integrate_primitives(unsigned sys_env, const char *stdlib_source,
+                              size_t length)
+{
+    if (!sys_env) {
+        free(integrated_marks);
+        integrated_marks = NULL;
+        integrated_cap = 0;
+        ctx.integrated_environment = 0;
+        return;
+    }
+    size_t cap = ctx.atom_table_cap;
+    unsigned char *excluded = calloc(cap, 1);
+    unsigned char *marks = calloc(cap, 1);
+    if (!excluded || !marks || !IS_PAIR(sys_env) || !IS_PAIR(car(sys_env))) {
+        free(excluded);
+        free(marks);
+        return;
+    }
+    name_scan scan = {stdlib_source, length, excluded, cap};
+    scan_defined_names(&scan);
+
+    GC_GUARD;
+    gc_protect(&sys_env);
+    ctx.integrated_environment = empty_environment();
+    unsigned vars = car(car(sys_env));
+    unsigned vals = cdr(car(sys_env));
+    gc_protect(&vars);
+    gc_protect(&vals);
+    // Frames list their newest binding first: a name bound twice keeps the
+    // value its first entry holds, the one lookups find.
+    for (; IS_PAIR(vars) && IS_PAIR(vals); vars = cdr(vars), vals = cdr(vals)) {
+        unsigned var = car(vars);
+        unsigned value = car(vals);
+        if (!IS_ATOM(var) || !IS_BUILTIN(value))
+            continue;
+        int64_t id = CELL_ID(var);
+        if (id < 0 || (uint64_t)id >= cap || excluded[id] || marks[id])
+            continue;
+        marks[id] = 1;
+        defvar(var, value, ctx.integrated_environment);
+    }
+    free(excluded);
+    free(integrated_marks);
+    integrated_marks = marks;
+    integrated_cap = cap;
+}
+
+const char *env_integrations_changed(void)
+{
+    if (!integrated_marks || !IS_PAIR(ctx.integrated_environment))
+        return NULL;
+    unsigned frame = car(ctx.integrated_environment);
+    unsigned vars = car(frame), vals = cdr(frame);
+    for (; IS_PAIR(vars) && IS_PAIR(vals); vars = cdr(vars), vals = cdr(vals)) {
+        unsigned cell = env_find_binding_cell(CELL_ID(car(vars)),
+                                              ctx.global_environment);
+        if (!IS_PAIR(cell) || car(cell) != car(vals))
+            return ctx.atom_table[CELL_ID(car(vars))];
+    }
+    return NULL;
+}
+
 // Internal lookup - returns TOK_ERROR if not found (no error message)
 static unsigned lookup_internal(int64_t var, unsigned env)
 {
@@ -1039,6 +1379,9 @@ static unsigned lookup_internal(int64_t var, unsigned env)
         return TOK_ERROR;
 
     while (env) {
+        // The stdlib's own link to the system frame (env.h).
+        if (env == ctx.global_environment && name_integrated(var))
+            return integrated_value(var);
         unsigned frame = 0;
         unsigned next = 0;
         if (!env_frame(env, &frame, &next))

@@ -11111,6 +11111,78 @@
 (set! char-upcase envsep-saved-cu)
 
 ;;; ============================================================================
+;;; Integrated primitives
+;;; ============================================================================
+
+;; As MIT compiles its runtime with its primitives integrated, the standard
+;; library refers to the primitives it neither defines nor assigns as they
+;; were when it loaded: neither a user define nor a user set! of car, cdr,
+;; null?, not ... reaches map, for-each, length or filter. A set! still
+;; reaches user code, and (eval ... system-global-environment). The earlier
+;; sections defined car and not in the user environment, so their set!
+;; tests go through system-global-environment.
+(section "Integrated primitives")
+
+(define integ-saved-null? null?)
+(define integ-saved-cdr cdr)
+(define integ-saved-pair? pair?)
+(set! null? (lambda (x) #f))
+(set! cdr (lambda (x) '()))
+(set! pair? (lambda (x) #f))
+(define integ-set-result
+  (list (length (list 1 2))
+        (map (lambda (x) (* x 2)) '(1 2 3))
+        (with-output-to-string (lambda () (for-each display (list 1 2))))
+        (filter odd? '(1 2 3))
+        (assq 'b '((a 1) (b 2)))
+        (reverse '(1 2 3))
+        (null? '())
+        (cdr '(1 2))
+        (eval '(pair? '(1)) system-global-environment)))
+(set! null? integ-saved-null?)
+(set! cdr integ-saved-cdr)
+(set! pair? integ-saved-pair?)
+(test "set! of null?, cdr and pair? reaches user code but not the stdlib"
+      '(2 (2 4 6) "12" (1 3) (b 2) (3 2 1) #f () #f)
+      integ-set-result)
+
+(eval '(define integ-saved-sys-car car) system-global-environment)
+(eval '(set! car (lambda (x) 'z)) system-global-environment)
+(define integ-car-result
+  (list (with-output-to-string (lambda () (for-each display (list 1 2))))
+        (eval '(car '(1)) system-global-environment)
+        (vector-ref (vector-map (lambda (x) x) #(5)) 0)))
+(eval '(set! car integ-saved-sys-car) system-global-environment)
+(test "set! of the system car reaches eval there, not for-each"
+      '("12" z 5) integ-car-result)
+
+(define integ-saved-user-car car)
+(define (car x) 'mine)
+(define integ-define-car
+  (with-output-to-string (lambda () (for-each display '(1 2 3)))))
+(set! car integ-saved-user-car)
+(define (null? x) #f)
+(define integ-define-null (length (list 1 2)))
+(define null? integ-saved-null?)
+(define integ-saved-not not)
+(define (not x) 1)
+(define integ-define-not (filter odd? '(1 2 3)))
+(set! not integ-saved-not)
+(define integ-saved-vector-ref vector-ref)
+(define integ-saved-plus +)
+(define (vector-ref v i) 'mine)
+(define (+ . args) 'mine)
+(define integ-define-vr
+  (list (vector-map (lambda (x) x) #(1 2)) (reduce max 0 '(1 5 2))
+        (vector->list #(1 2 3) 1) (string-pad-left "7" 3)))
+(set! vector-ref integ-saved-vector-ref)
+(set! + integ-saved-plus)
+(test "a user define of car, null?, not, vector-ref and + leaves the stdlib alone"
+      '("123" 2 (1 3) (#(1 2) 5 (2 3) "  7"))
+      (list integ-define-car integ-define-null integ-define-not
+            integ-define-vr))
+
+;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================
 

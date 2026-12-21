@@ -403,9 +403,23 @@ their own helpers:
 A user definition is not visible from `system-global-environment`, while one
 made there with `(eval '(define x 1) system-global-environment)` is visible
 to user code until the user defines `x` too. `set!` of a library name the
-user has not defined assigns the library's binding, and so changes what
-library procedures that call it do (MIT's compiled runtime integrates many
-such calls and would not notice). After a top-level `define` of `else` or
+user has not defined assigns the library's binding, which user code and
+`(eval ... system-global-environment)` then see. Library procedures see it
+too, except for the built-in primitives the library neither defines nor
+assigns (`car`, `cdr`, `cons`, `null?`, `not`, `+`, `vector-ref`, `length`,
+`assq` and some 330 more): as MIT compiles its runtime with its primitives
+integrated, vesper's library refers to them as they were when it loaded, so
+`map`, `for-each`, `filter` and the rest keep working:
+
+```scheme
+(set! car (lambda (x) 'z))
+(for-each display '(1 2))              ; prints 12
+(car '(1))                             ; => z
+```
+
+The library procedures that call a name the library itself defines, such as
+`display` or `call-with-current-continuation`, follow a `set!` of it. After a
+top-level `define` of `else` or
 `=>`, `cond`, `case` and `guard` still take them as keywords, as in MIT,
 while a local binding still shadows them; likewise a library macro's literal
 that the library does not bind, such as `cut`'s `<>` or `define-library`'s

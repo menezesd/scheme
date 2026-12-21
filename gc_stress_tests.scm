@@ -1550,6 +1550,26 @@
          (list gs-xc-before (gs-use-xc) (gs-xc 2))))
 (set! xcons gs-saved-xcons)
 
+;; The integrated primitives' original values live in an environment of their
+;; own, which both collectors forward: under collection the library keeps
+;; reaching car and cdr through it after a user set! of both.
+(define gs-saved-car car)
+(define gs-saved-cdr cdr)
+(set! car (lambda (x) 'z))
+(set! cdr (lambda (x) 'w))
+(define gs-integrated
+  (let loop ((i 0) (acc '()))
+    (if (= i 50)
+        acc
+        (loop (+ i 1)
+              (list (map (lambda (x) (* x 2)) (list-copy '(1 2 3 4)))
+                    (length (list-copy '(1 2 3)))
+                    (car '(1)) (cdr '(1)))))))
+(set! car gs-saved-car)
+(set! cdr gs-saved-cdr)
+(check "the library keeps its car and cdr under collection after a user set!"
+       '((2 4 6 8) 3 z w) gs-integrated)
+
 (newline)
 (display "GC stress tests: ")
 (display (if (= failures 0) "all passed" "FAILURES"))

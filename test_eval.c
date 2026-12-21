@@ -7473,6 +7473,93 @@ TEST(compiled_long_list_uses_listn_with_a_primitive_guard)
     PASS();
 }
 
+// The integrated primitives (env.h): code whose environment ends in the
+// system link calls car, cdr and null? unguarded and keeps calling them
+// after a set!, in both engines, while code reaching the same frame through
+// another link (user code) is guarded and sees the assignment. A name the
+// stdlib source assigns (not, here) is not integrated.
+static bool integration_case(const char *src, unsigned env, bool compiled,
+                             const char *expected)
+{
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned want = read_expr_from_string(expected);
+    gc_protect(&want);
+    unsigned got = compiled ? compiled_eval_string(src, env)
+                            : eval_string(src, env);
+    gc_protect(&got);
+    if (got != TOK_ERROR && want != TOK_ERROR && deep_equal(got, want))
+        return true;
+    fprintf(stderr, "integration %s: %s gave ",
+            compiled ? "vm" : "interpreter", src);
+    write_obj_port(got, stderr);
+    fprintf(stderr, "\n");
+    return false;
+}
+
+TEST(stdlib_calls_integrated_primitives)
+{
+    GC_GUARD;
+    unsigned saved_global = ctx.global_environment;
+    gc_protect(&saved_global);
+    unsigned sys = default_environment();
+    gc_protect(&sys);
+    unsigned frame = car(sys);
+    gc_protect(&frame);
+    unsigned user_link = alloc_cons(frame, 0);
+    gc_protect(&user_link);
+    unsigned user = extend_env_empty(user_link);
+    gc_protect(&user);
+    ctx.global_environment = sys;
+    const char *source = "; (define (car x) x) in a comment\n"
+                         "(define (lib-head l) (if (not (null? l)) (car l)))\n"
+                         "(set! not not) (display \"(define cdr\")\n";
+    env_integrate_primitives(sys, source, strlen(source));
+
+    const char *head = "(lambda (l) (if (not (null? l)) (car l) (cdr l)))";
+    code_object *code = trmc_compile(head, sys);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_GUARD_PRIMITIVE), 1); // not's
+    code = trmc_compile(head, user);
+    ASSERT(code != NULL);
+    ASSERT_EQ(code_count_opcode(code, OP_GUARD_PRIMITIVE), 4);
+    ASSERT(env_reference_integrated(intern("car"), sys));
+    ASSERT(!env_reference_integrated(intern("car"), user));
+    ASSERT(!env_reference_integrated(intern("not"), sys));
+    ASSERT(!env_reference_integrated(intern("lib-head"), sys));
+
+    ASSERT(eval_string("(define (lib-pair l) (list (car l) (cdr l) car))",
+                       sys) != TOK_ERROR);
+    ASSERT(compiled_eval_string(
+               "(define (lib-pair-vm l) (list (car l) (cdr l) car))", sys) !=
+           TOK_ERROR);
+    ASSERT(eval_string("(set! car (lambda (x) 'z))", user) != TOK_ERROR);
+    ASSERT(eval_string("(set! cdr (lambda (x) 'w))", user) != TOK_ERROR);
+    for (int compiled = 0; compiled < 2; compiled++) {
+        // The library's code keeps the primitives, its car value included.
+        ASSERT(integration_case("(let ((r (lib-pair '(1 2)))) "
+                                "  (list (car r) (cadr r) ((caddr r) '(3))))",
+                                sys, compiled, "(1 (2) 3)"));
+        ASSERT(integration_case("(let ((r (lib-pair-vm '(1 2)))) "
+                                "  (list (car r) (cadr r) ((caddr r) '(3))))",
+                                sys, compiled, "(1 (2) 3)"));
+        // Code that reaches the frame through the other link sees the set!.
+        ASSERT(integration_case("(list (car '(1)) (cdr '(1)))", user,
+                                compiled, "(z w)"));
+        // Every integrated reference is the one primitive object.
+        ASSERT(integration_case("(eq? (car (list car)) car)", sys, compiled,
+                                "#t"));
+    }
+    // The binding itself holds what was assigned.
+    unsigned cell = env_find_binding_cell(intern("car"), sys);
+    ASSERT(IS_PAIR(cell) && !IS_BUILTIN(car(cell)));
+
+    env_integrate_primitives(0, NULL, 0);
+    ASSERT(!env_reference_integrated(intern("car"), sys));
+    ctx.global_environment = saved_global;
+    PASS();
+}
+
 TEST(compiled_primitive_calls_respect_rebinding)
 {
     const char *cases[] = {
@@ -9330,6 +9417,7 @@ int main(void)
     RUN_TEST(compiled_recursive_calls_respect_rebinding);
     RUN_TEST(compiled_long_list_uses_listn_with_a_primitive_guard);
     RUN_TEST(compiled_primitive_calls_respect_rebinding);
+    RUN_TEST(stdlib_calls_integrated_primitives);
     RUN_TEST(primitive_guard_state_follows_redefinition_and_assignment);
     RUN_TEST(compiled_rebinding_preserves_vm_evaluation_order);
     RUN_TEST(compiled_lookup_observes_new_nearer_bindings);

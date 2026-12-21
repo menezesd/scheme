@@ -1696,6 +1696,44 @@ PROGRAMS = [
 (define um-lit 1)
 (%emit (lambda () (list (eval '(um-sysm um-lit) user-initial-environment) (eval '(let ((um-lit 2)) (um-sysm um-lit)) user-initial-environment))))
 """,
+    # MIT compiles its runtime with its primitives integrated: neither a
+    # user define nor a user set! of car, null?, not, cdr ... reaches map,
+    # for-each, length or filter, while a set! reaches user code and code
+    # evaluated in system-global-environment. One program per reproducer, at
+    # top level, as a script or REPL user would write it. MIT's own printer
+    # and REPL rely on car and cdr, so the set! programs restore them before
+    # anything is reported.
+    """(define (car x) 'mine)
+(for-each display '(1 2 3))
+(newline)
+(%emit (lambda () (car '(1))))
+""",
+    """(define (null? x) #f)
+(%emit (lambda () (length (list 1 2))))
+""",
+    """(define (not x) 1)
+(%emit (lambda () (filter odd? '(1 2 3))))
+""",
+    """(define saved-car car)
+(set! car (lambda (x) 'z))
+(for-each display (list 1 2))
+(define r (list (car '(1)) (eval '(car '(2)) system-global-environment) (map (lambda (x) x) '(1 2)) (length '(1 2 3)) (assq 'b '((a 1) (b 2))) (list-tail '(1 2 3) 2) (vector->list (vector-map (lambda (x) x) #(1 2))) (apply + '(1 2)) (filter odd? '(1 2 3)) (reduce + 0 '(1 2 3)) (fold-left cons '() '(1 2)) (string-pad-left "a" 2) (append '(1) '(2)) (last-pair '(1 2)) (delete 1 '(1 2)) (sort '(3 1 2) <)))
+(set! car saved-car)
+(newline)
+(%emit (lambda () r))
+""",
+    """(define saved-cdr cdr)
+(define saved-not not)
+(define saved-vector-ref vector-ref)
+(set! cdr (lambda (x) '()))
+(set! not (lambda (x) 1))
+(set! vector-ref (lambda (v i) 'vr))
+(define r (list (cdr '(1 2)) (not #t) (vector-ref #(1) 0) (eval '(cdr '(1 2)) system-global-environment) (map (lambda (x) (* x 2)) '(1 2 3)) (length '(1 2 3)) (filter odd? '(1 2 3)) (assv 2 '((1 . a) (2 . b))) (list-tail '(1 2 3) 2) (vector->list (vector-map (lambda (x) x) #(1 2))) (reverse '(1 2 3)) (append '(1 2) '(3)) (delete 2 '(1 2 3)) (last-pair '(1 2 3)) (list-index even? '(1 3 4)) (string-search-forward "b" "abc" 0)))
+(set! cdr saved-cdr)
+(set! not saved-not)
+(set! vector-ref saved-vector-ref)
+(%emit (lambda () r))
+""",
 ]
 
 

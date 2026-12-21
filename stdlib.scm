@@ -1277,7 +1277,10 @@
 ;; loaded into system-global-environment; while it loads, that is what
 ;; interaction-environment returns. Once it has loaded, main.c makes the user
 ;; environment, a child of this one where the REPL and script files run, and
-;; rebinds user-initial-environment to it.
+;; rebinds user-initial-environment to it - and system-global-environment to
+;; the same frame reached through a link of its own, so that code evaluated
+;; there, like user code, does not share the library's integrated
+;; primitives (env.h).
 (define system-global-environment (interaction-environment))
 (define user-initial-environment system-global-environment)
 

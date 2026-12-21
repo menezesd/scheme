@@ -4355,6 +4355,7 @@ unsigned gc(unsigned root)
     ctx.r7rs_environment = collect(ctx.r7rs_environment);
     ctx.global_environment = collect(ctx.global_environment);
     ctx.user_environment = collect(ctx.user_environment);
+    ctx.integrated_environment = collect(ctx.integrated_environment);
     for (int i = 0; i < BRT_COUNT; i++)
         ctx.builtin_record_types[i] = collect(ctx.builtin_record_types[i]);
     ctx.pending_error_irritants = collect(ctx.pending_error_irritants);
@@ -4559,6 +4560,7 @@ unsigned minor_gc(unsigned root)
     ctx.r7rs_environment = collect_to_old(ctx.r7rs_environment);
     ctx.global_environment = collect_to_old(ctx.global_environment);
     ctx.user_environment = collect_to_old(ctx.user_environment);
+    ctx.integrated_environment = collect_to_old(ctx.integrated_environment);
     for (int i = 0; i < BRT_COUNT; i++)
         ctx.builtin_record_types[i] =
             collect_to_old(ctx.builtin_record_types[i]);
