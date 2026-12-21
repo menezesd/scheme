@@ -60,7 +60,11 @@ static bool reader_fold_case = true;
 // twice that so it is shifted down once per READER_PUSHBACK_CAP characters
 // instead of on every one.
 #define READER_HISTORY_CAP (2 * READER_PUSHBACK_CAP)
-#define READER_MAX_OBJECT_DEPTH 1024
+// As deep as write goes, so what write prints read reads back: write
+// recurses into at most WRITER_MAX_DEPTH (10000) pairs or vectors, and the
+// empty list or vector innermost in them is one more level here. The
+// compiler has its own stack guard for source this deep.
+#define READER_MAX_OBJECT_DEPTH 10001
 
 typedef struct {
     int c;
@@ -2288,7 +2292,7 @@ static unsigned read_obj_inner(void)
 
 unsigned read_obj(void)
 {
-    if (reader_obj_depth >= READER_MAX_OBJECT_DEPTH) {
+    if (reader_obj_depth >= READER_MAX_OBJECT_DEPTH || c_stack_exhausted()) {
         show_error("reader nesting too deep");
         return TOK_ERROR;
     }

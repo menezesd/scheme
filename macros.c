@@ -345,7 +345,8 @@ static unsigned expand_form_inner(unsigned expr, unsigned syn_env,
 
 unsigned expand_form(unsigned expr, unsigned syn_env, unsigned *bindings_out)
 {
-    if (expansion_depth >= MAX_STATIC_EXPANSION_DEPTH) {
+    bool stack_exhausted = c_stack_exhausted();
+    if (expansion_depth >= MAX_STATIC_EXPANSION_DEPTH || stack_exhausted) {
         // Leave a form that raises when it runs instead of failing the whole
         // lambda body, as the compiler does (compile_macro_binding): a
         // self-referential macro in a branch that is never taken, say
@@ -353,8 +354,12 @@ unsigned expand_form(unsigned expr, unsigned syn_env, unsigned *bindings_out)
         // closure raise as soon as it was called. Not the unexpanded form:
         // re-expanding it at run time would never reach a limit, since the
         // run-time counter restarts whenever an argument is evaluated.
-        unsigned msg =
-            make_string_copy("macro expansion exceeded maximum depth");
+        // Code merely nested too deeply for the C stack (thousands of
+        // lambdas, each expanded inside the last) gets the same treatment,
+        // with the message the compiler gives it.
+        unsigned msg = make_string_copy(
+            stack_exhausted ? "Aborting!: maximum recursion depth exceeded"
+                            : "macro expansion exceeded maximum depth");
         if (msg == TOK_ERROR)
             return TOK_ERROR;
         GC_GUARD;

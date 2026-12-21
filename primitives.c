@@ -390,6 +390,14 @@ static unsigned read_bytevector_from_port(unsigned count_arg,
     return make_bytevector_owned(result);
 }
 
+// The most bytes make-string and make-bytevector will fill, and the most
+// bits arithmetic-shift will shift a nonzero integer left by (a result of
+// MAX_FILLED_BYTES bytes of limbs). Beyond this a request is a typo or
+// fuzz input: malloc can grant terabytes through overcommit, and filling
+// them then pages the machine into swap rather than failing.
+#define MAX_FILLED_BYTES ((uint64_t)1 << 31)
+#define MAX_SHIFT_BITS (MAX_FILLED_BYTES * 8)
+
 static bool bytevector_length_fits(uint64_t len, const char *name,
                                    const char *noun)
 {
@@ -917,6 +925,10 @@ static unsigned make_filled_string(unsigned len_arg, unsigned fill_arg,
         show_error("%s: result too large", name);
         return TOK_ERROR;
     }
+    if ((uint64_t)len * encoded_len > MAX_FILLED_BYTES) {
+        show_error("%s: length too large", name);
+        return TOK_ERROR;
+    }
     size_t total = (size_t)len * encoded_len;
     char *s = string_buffer_new(total, name, "length");
     if (!s)
@@ -1395,8 +1407,11 @@ static unsigned make_bytevector_from_args(unsigned argc, unsigned *argv,
     int64_t len;
     if (!expect_nonneg_int64(argv[0], &len, name))
         return TOK_ERROR;
-    if (!bytevector_length_fits((uint64_t)len, name, "length"))
+    // MAX_FILLED_BYTES is within bytevector_length_fits's bound.
+    if ((uint64_t)len > MAX_FILLED_BYTES) {
+        show_error("%s: length too large", name);
         return TOK_ERROR;
+    }
     uint8_t fill = 0;
     if (argc > 1) {
         int64_t f;
@@ -1678,7 +1693,8 @@ static unsigned arithmetic_shift_value(unsigned value_arg,
         return TOK_ERROR;
     }
     if (count >= 0) {
-        if ((uint64_t)count > SIZE_MAX) {
+        if ((uint64_t)count > SIZE_MAX ||
+            ((uint64_t)count > MAX_SHIFT_BITS && bn_sign(value) != 0)) {
             bn_free(value);
             show_error("%s: count too large", name);
             return TOK_ERROR;

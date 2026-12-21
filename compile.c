@@ -30,6 +30,23 @@
 
 #define MAX_COMPILE_MACRO_EXPANSION_DEPTH 1000
 
+// Set once the C stack ran out of headroom while compiling the current unit:
+// every compile_expr_internal and recursive walk still to run returns at
+// once, and compile_unit throws the unit away and reports the error. A
+// nesting deep enough for this is reachable from eval with no reader limit
+// in between.
+static bool compile_stack_exhausted;
+
+// At the top of each recursive walk over the code being compiled: stop with
+// any answer once the stack is exhausted, since the unit will be discarded.
+#define COMPILE_STACK_GUARD(fallback)                                          \
+    do {                                                                       \
+        if (compile_stack_exhausted || c_stack_exhausted()) {                  \
+            compile_stack_exhausted = true;                                    \
+            return fallback;                                                   \
+        }                                                                      \
+    } while (0)
+
 // Forward declaration for helper
 static void emit_gensym_definitions(compile_ctx *cctx, unsigned bindings);
 static void emit(compile_ctx *cctx, unsigned op);
@@ -325,6 +342,7 @@ static bool is_keyword_shadowed(int64_t kw, unsigned env);
 // frame before defining into it.)
 static bool body_defines_internally(unsigned body, unsigned env)
 {
+    COMPILE_STACK_GUARD(true);
     for (unsigned e = body; IS_PAIR(e); e = cdr(e)) {
         unsigned expr = car(e);
         if (is_internal_define(expr, env))
@@ -433,6 +451,7 @@ static bool template_scan(unsigned tmpl, unsigned env,
                           enum template_scan_mode mode,
                           const unsigned *visiting, int depth)
 {
+    COMPILE_STACK_GUARD(true);
     for (;;) {
         if (IS_ATOM(tmpl)) {
             int64_t id = CELL_ID(tmpl);
@@ -539,6 +558,7 @@ static var_mask formals_bind_bits(unsigned formals, const int64_t *ids,
 static var_mask contains_reference_bits(unsigned expr, const int64_t *ids,
                                         var_mask mask)
 {
+    COMPILE_STACK_GUARD(mask);
     var_mask hit = 0;
     for (;;) {
         mask &= ~hit;
@@ -618,6 +638,7 @@ static var_mask binding_inits_capture(unsigned bindings, const int64_t *ids,
 static var_mask form_captures(unsigned expr, const int64_t *ids,
                               var_mask mask, unsigned env)
 {
+    COMPILE_STACK_GUARD(mask); // the unit is discarded; any answer will do
     if (!mask || !IS_PAIR(expr))
         return 0;
     mask = mentions_bits(expr, ids, mask);
@@ -739,6 +760,7 @@ static var_mask body_captures(unsigned body, const int64_t *ids,
 static var_mask assigned_in_body(unsigned body, const int64_t *ids,
                                  var_mask mask, unsigned env)
 {
+    COMPILE_STACK_GUARD(mask);
     var_mask hit = 0;
     for (unsigned e = body; IS_PAIR(e) && hit != mask; e = cdr(e)) {
         unsigned expr = car(e);
@@ -788,6 +810,7 @@ static var_mask stack_unsafe_bits(unsigned body, const int64_t *ids,
 // Check if expr contains a reference to var_id (for detecting self-reference)
 static bool contains_reference(unsigned expr, int64_t var_id)
 {
+    COMPILE_STACK_GUARD(true);
     // Spine iteratively, cars recursively, for the same reason as above.
     for (;;) {
         if (!expr)
@@ -1170,6 +1193,7 @@ static unsigned collect_template_free_vars_quasiquote(unsigned tmpl,
                                                       unsigned depth,
                                                       unsigned env)
 {
+    COMPILE_STACK_GUARD(collected);
     if (!tmpl)
         return collected;
 
@@ -1241,6 +1265,7 @@ static unsigned collect_template_free_vars(unsigned tmpl, unsigned pattern_vars,
                                            unsigned collected, int64_t ellipsis,
                                            unsigned env)
 {
+    COMPILE_STACK_GUARD(collected);
     if (!tmpl)
         return collected;
 
@@ -1820,6 +1845,7 @@ static unsigned rename_template_vars_named_let(unsigned tmpl,
 
 static unsigned rename_template_vars(unsigned tmpl, unsigned rename_map)
 {
+    COMPILE_STACK_GUARD(tmpl);
     if (!tmpl || !rename_map)
         return tmpl;
 
@@ -1937,6 +1963,7 @@ static unsigned rename_template_vars_shadowed_heads(unsigned tmpl,
 static unsigned collect_pattern_vars(unsigned pattern, unsigned collected,
                                      int64_t ellipsis, unsigned literals)
 {
+    COMPILE_STACK_GUARD(collected);
     if (!pattern)
         return collected;
 
@@ -2804,6 +2831,11 @@ static compile_result compile_let_syntax(unsigned expr, compile_ctx *cctx,
 
 static compile_result compile_expr_internal(unsigned expr, compile_ctx *cctx)
 {
+    if (compile_stack_exhausted || c_stack_exhausted()) {
+        compile_stack_exhausted = true;
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
+        return dynamic_result();
+    }
     // Top-level code is one code object per batch of forms; note where each
     // form starts so a frame in it reports its own form's line.
     if (!cctx->parent && IS_PAIR(expr)) {
@@ -3889,6 +3921,7 @@ static unsigned is_internal_define(unsigned expr, unsigned env)
 static bool collect_internal_defines(unsigned body, unsigned env,
                                      unsigned *names)
 {
+    COMPILE_STACK_GUARD(false);
     GC_GUARD;
     gc_protect(&body);
     gc_protect(&env);
@@ -3976,6 +4009,7 @@ static unsigned extend_compile_env_with_names(unsigned env, unsigned names)
 // pending_defines_marker_id).
 static bool body_has_define_syntax(unsigned exprs, unsigned env)
 {
+    COMPILE_STACK_GUARD(true);
     for (unsigned e = exprs; IS_PAIR(e); e = cdr(e)) {
         unsigned form = car(e);
         if (!IS_PAIR(form))
@@ -5190,13 +5224,29 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
         env_binding_is_immutable(CELL_ID(fn_expr), cctx->env);
     cctx->tail_position = false;
     unsigned saved_pos = cctx->code->code_len;
-    compile_result results[256] = {0};
+    // The operands' results, kept for folding (up to 256 of them) and for
+    // emit_unary_arithmetic. Small calls use the array in this frame, which
+    // stays small: it is on the C stack once per nesting level of the code
+    // being compiled.
+    compile_result small_results[4] = {{0}};
+    compile_result *results = small_results;
+    unsigned results_cap = 4;
     bool all_const = argc <= 256 && is_foldable_primitive(prim);
+    if (all_const && argc > results_cap) {
+        compile_result *heap_results =
+            checked_calloc_array(argc, sizeof(compile_result));
+        if (heap_results) {
+            results = heap_results;
+            results_cap = argc;
+        } else {
+            all_const = false;
+        }
+    }
     unsigned a = args, i = 0;
     gc_protect(&a);
     for (; a; a = cdr(a), i++) {
         compile_result result = compile_expr_internal(car(a), cctx);
-        if (i < 256) {
+        if (i < results_cap) {
             results[i] = result;
             if (result.is_const)
                 gc_protect(&results[i].value);
@@ -5247,7 +5297,13 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
         emit_primitive_operation(cctx, prim, argc, tail);
     if (!immutable)
         code_patch(cctx->code, guard + 1, cctx->code->code_len);
-    return immutable && folded ? const_result(constant) : dynamic_result();
+    compile_result outcome =
+        immutable && folded ? const_result(constant) : dynamic_result();
+    // Nothing allocates between here and the GC_GUARD release that drops
+    // the roots into the array.
+    if (results != small_results)
+        free(results);
+    return outcome;
 }
 
 static bool compile_lambda_application(unsigned fn_expr, unsigned args,
@@ -5747,6 +5803,7 @@ static bool qq_compile_spine_tail_unquote(unsigned l, compile_ctx *cctx)
 static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
                                 unsigned structural_depth, bool *has_unquote)
 {
+    COMPILE_STACK_GUARD(false);
     if (structural_depth >= 1024)
         return false;
     if (IS_VECTOR(x)) {
@@ -5842,6 +5899,11 @@ static void compile_qq_segment(unsigned elem, compile_ctx *cctx, int depth)
 // Compile quasiquote recursively - generates runtime code
 static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
 {
+    if (compile_stack_exhausted || c_stack_exhausted()) {
+        compile_stack_exhausted = true;
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, 0));
+        return;
+    }
     // The compile calls below allocate (macro expansion, env frames), so the
     // template and traversal cursor must stay rooted across them
     GC_GUARD;
@@ -6029,7 +6091,19 @@ static code_object *compile_unit(unsigned expr, unsigned env,
     procedure_name_expr = 0; // a panic may have left it set
     cctx->code->toplevel = true;
 
+    // A unit compiled from inside another (a procedural transformer calling
+    // eval) has its own verdict.
+    bool outer_exhausted = compile_stack_exhausted;
+    compile_stack_exhausted = false;
     compile_expr_internal(expr, cctx);
+    bool exhausted = compile_stack_exhausted;
+    compile_stack_exhausted = outer_exhausted;
+    if (exhausted) {
+        // The code object is unreachable now; the code-object sweep frees it.
+        cctx_free(cctx);
+        show_error("Aborting!: maximum recursion depth exceeded");
+        return NULL;
+    }
     emit(cctx, terminator);
 
     code_object *result = cctx->code;

@@ -1283,6 +1283,12 @@
           (write irritants port)))
     (get-output-string port)))
 
+;; The console's output port, captured before anything can rebind
+;; current-output-port. MIT's console-i/o-port is likewise a procedure of no
+;; arguments that returns it.
+(define %console-port (current-output-port))
+(define (console-i/o-port) %console-port)
+
 ;; Simple exception system using continuations
 ;; The default handler prints and returns. It deliberately does not exit:
 ;; unhandled errors propagate as TOK_ERROR to the C boundary, which restores
@@ -1292,12 +1298,16 @@
 ;; continuable. Every engine-side dispatch site (vm.c, eval.c) applies the
 ;; handler to one argument, which means non-continuable; only
 ;; raise-continuable passes the flag.
+;; The report goes to the console, as MIT's does, not to current-output-port:
+;; an error inside with-output-to-string or with-output-to-file would
+;; otherwise write it into the string or file, where nobody sees it.
 (define (*default-exception-handler* exn . continuable)
-  (fresh-line)
-  (display "Unhandled exception: ")
+  (fresh-line %console-port)
+  (display "Unhandled exception: " %console-port)
   ;; An error object is reported by its contents, not printed as a record.
-  (display (if (error-object? exn) (condition/report-string exn) exn))
-  (newline)
+  (display (if (error-object? exn) (condition/report-string exn) exn)
+           %console-port)
+  (newline %console-port)
   (set! *wind-stack* '())
   #f)
 (define *current-exception-handler* *default-exception-handler*)

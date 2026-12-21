@@ -5101,10 +5101,10 @@
             (saved *wind-stack*))
         (let ((text (call-with-output-string
                      (lambda (port)
-                       (let ((old (current-output-port)))
-                         (set-current-output-port! port)
+                       (let ((console %console-port))
+                         (set! %console-port port)
                          (*default-exception-handler* e)
-                         (set-current-output-port! old))))))
+                         (set! %console-port console))))))
           ; The handler resets the wind stack, as it does when it ends a
           ; computation; this one continues.
           (set! *wind-stack* saved)
@@ -5122,10 +5122,10 @@
             (saved *wind-stack*))
         (let ((text (call-with-output-string
                      (lambda (port)
-                       (let ((old (current-output-port)))
-                         (set-current-output-port! port)
+                       (let ((console %console-port))
+                         (set! %console-port port)
                          (*default-exception-handler* e)
-                         (set-current-output-port! old))))))
+                         (set! %console-port console))))))
           (set! *wind-stack* saved)
           text)))
 (test "promises are opaque" '(#f #f #t #f)
@@ -10403,6 +10403,37 @@
             (ht-report (lambda () (error:wrong-type-argument 5 "integer" "foo")))
             (ht-report (lambda () (error:bad-range-argument 5 #f)))
             (ht-report (lambda () (error:bad-range-argument 5 "foo")))))
+(define (nested-lists n)
+  (let loop ((i 0) (acc '())) (if (= i n) acc (loop (+ i 1) (list acc)))))
+(test "read takes back the nesting write produces" '(#t #t #t)
+      (map (lambda (n)
+             (let* ((d (nested-lists n))
+                    (s (call-with-output-string (lambda (p) (write d p)))))
+               (equal? d (read (open-input-string s)))))
+           '(1100 5000 9999)))
+(test "read still bounds nesting" "reader nesting too deep"
+      (guard (e (#t (condition/report-string e)))
+        (read (open-input-string (make-string 20000 #\()))))
+(test "huge make-string, make-bytevector and shifts fail fast"
+      '("make-string: length too large" "make-bytevector: length too large"
+        "arithmetic-shift: count too large" "arithmetic-shift: count too large")
+      (map (lambda (thunk) (guard (e (#t (condition/report-string e))) (thunk)))
+           (list (lambda () (make-string (expt 2 40)))
+                 (lambda () (make-bytevector (expt 2 40)))
+                 (lambda () (arithmetic-shift 1 (expt 2 40)))
+                 (lambda () (shift-left -1 (expt 2 40))))))
+(test "large but sane sizes still allocate" '(100000000 1000000 0 -1 1000001)
+      (list (string-length (make-string 100000000 #\a))
+            (bytevector-length (make-bytevector 1000000 7))
+            (arithmetic-shift 0 (expt 2 40))
+            (arithmetic-shift -1 (- (expt 2 40)))
+            (integer-length (arithmetic-shift 1 1000000))))
+(test "console-i/o-port is a procedure returning the console port" '(#t #t #t #f)
+      (list (procedure? console-i/o-port)
+            (output-port? (console-i/o-port))
+            (eq? (console-i/o-port) (current-output-port))
+            (parameterize ((current-output-port (open-output-string)))
+              (eq? (console-i/o-port) (current-output-port)))))
 
 ;;; ============================================================================
 ;;; Summary

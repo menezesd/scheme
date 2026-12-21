@@ -858,4 +858,18 @@ void init_heap(void);
 // Initialize cached keyword IDs
 void init_keywords(void);
 
+// ============================================================================
+// C Stack Headroom
+// ============================================================================
+
+// Record the extent of the calling thread's C stack. main calls this first
+// thing; c_stack_exhausted calls it itself if nothing has yet.
+void c_stack_guard_init(void);
+
+// True once the C stack is so deep that a recursive walk over a program
+// (the bytecode compiler, the reader) must stop and report "Aborting!:
+// maximum recursion depth exceeded" rather than overflow it. A safety margin
+// is kept below the limit for the work done between checks.
+bool c_stack_exhausted(void);
+
 #endif // CONTEXT_H

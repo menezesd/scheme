@@ -88,6 +88,25 @@ def main():
         ("continuation odd stack depth 5",
          [exe], "(display (+ 1 2 3 4 5 (call/cc (lambda (k) (k 1)))))\n"),
     ]
+    # Nesting deep enough to exhaust the C stack - more so with sanitizer
+    # frames - in the compiler, the macro expander, the reader and the
+    # writer: each must stop with an error, not overflow.
+    deep = [
+        "(define (nest wrap n) (let loop ((i 0) (acc 1))"
+        " (if (= i n) acc (loop (+ i 1) (wrap acc)))))\n",
+        "(guard (e (#t 'caught)) (eval (nest (lambda (e) (list '+ 1 e))"
+        " 100000) system-global-environment))\n",
+        "(guard (e (#t 'caught)) (eval (nest (lambda (e) (list 'lambda '() e))"
+        " 10000) system-global-environment))\n",
+        "(guard (e (#t 'caught)) (let ((s (call-with-output-string (lambda (p)"
+        " (write (nest list 9999) p))))) (equal? (nest list 9999)"
+        " (read (open-input-string s)))))\n",
+        "(guard (e (#t 'caught)) (read (open-input-string"
+        " (make-string 10000 #\\())))\n",
+    ]
+    cases.append(("deep nesting, bytecode", [exe], "".join(deep)))
+    cases.append(("deep nesting, interpreter", [exe, "--interpreter"],
+                  "".join(deep)))
 
     ok = True
     for name, cmd, input_text in cases:

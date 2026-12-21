@@ -507,6 +507,46 @@
 ;; Use 2-arg form for CPS mode compatibility
 (test "eval nested add 50" 51 (eval (make-nested-add 50) (interaction-environment)))
 
+;; Code nested far deeper than any source file is easy to build for eval. The
+;; bytecode compiler recurses on the C stack, so past its headroom it must
+;; report "Aborting!: maximum recursion depth exceeded" (MIT's wording), not
+;; crash; the interpreter may simply evaluate it.
+(define (nest-form wrap depth innermost)
+  (let loop ((i 0) (acc innermost))
+    (if (= i depth) acc (loop (+ i 1) (wrap acc)))))
+(define (eval-outcome expr)
+  (call-with-current-continuation
+   (lambda (k)
+     (with-exception-handler
+      (lambda (c) (k (if (error-object? c) (condition/report-string c) c)))
+      (lambda () (eval expr (interaction-environment)))))))
+(define (value-or-depth-error? expected outcome)
+  (or (equal? outcome expected)
+      (equal? outcome "Aborting!: maximum recursion depth exceeded")))
+(test "eval of 100000 nested additions ends cleanly" #t
+      (value-or-depth-error?
+       100001 (eval-outcome (nest-form (lambda (e) (list '+ 1 e)) 100000 1))))
+(test "eval of 100000 nested ands ends cleanly" #t
+      (value-or-depth-error?
+       1 (eval-outcome (nest-form (lambda (e) (list 'and #t e)) 100000 1))))
+(test "eval of 10000 nested lambdas ends cleanly" #t
+      (let ((outcome (eval-outcome
+                      (nest-form (lambda (e) (list 'lambda '() e)) 10000 1))))
+        (or (procedure? outcome) (value-or-depth-error? #f outcome))))
+(test "eval works after a too-deep form" 3
+      (eval '(+ 1 2) (interaction-environment)))
+;; 700 nested do loops: about a dozen C frames per level in the compiler.
+(test "700 nested do loops compile and run" 1
+      (let* ((n 700)
+             (text (string-append
+                    "(lambda () "
+                    (apply string-append
+                           (make-list n "(do ((i 0 (+ i 1))) ((= i 1) 1) "))
+                    "1" (make-string n #\)) ")"))
+             (f (eval (read (open-input-string text))
+                      (interaction-environment))))
+        (f)))
+
 ;; ============================================================================
 ;; Combined Stress Tests
 ;; ============================================================================

@@ -292,6 +292,19 @@ test-repl-exit: $(TARGET)
 		[ "$$order" = "abcd" ] || { echo "FAIL: stdout and stderr out of order in one file (mode=$$mode): $$order"; exit 1; }; \
 		[ "$$kept" = "kept" ] || { echo "FAIL: exit lost buffered file-port output (mode=$$mode): $$kept"; exit 1; }; \
 		sh tools/test_output_flushing.sh ./$(TARGET) $$mode || exit 1; \
+		wof=$$(mktemp); \
+		redirected=$$(printf '%s\n' '(with-output-to-string (lambda () (car 1)))' '(display "after1")' \
+			'(define sp (open-output-string))' \
+			'(parameterize ((current-output-port sp)) (display "x") (car 2))' '(display "after2")' \
+			"(with-output-to-file \"$$wof\" (lambda () (display \"in-file\") (car 3)))" \
+			'(display "after3")' | \
+			./$(TARGET) $$mode 2>/dev/null | grep -E '^(Unhandled exception|after)'); \
+		expected_redirected=$$(printf '%s\n' 'Unhandled exception: The object 1, passed as the first argument to car, is not the correct type.' 'after1' \
+			'Unhandled exception: The object 2, passed as the first argument to car, is not the correct type.' 'after2' \
+			'Unhandled exception: The object 3, passed as the first argument to car, is not the correct type.' 'after3'); \
+		in_file=$$(cat "$$wof"); rm -f "$$wof"; \
+		[ "$$redirected" = "$$expected_redirected" ] && [ "$$in_file" = "in-file" ] || \
+			{ echo "FAIL: error under a rebound output port (mode=$$mode): $$redirected / file: $$in_file"; exit 1; }; \
 	done
 	@echo "PASS: REPL exit codes, input boundaries, error reports and output order"
 

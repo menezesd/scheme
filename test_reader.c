@@ -860,9 +860,31 @@ TEST(read_large_flat_list_without_recursion)
     PASS();
 }
 
+// Nesting as deep as write produces (10000 levels) reads back; more fails.
+TEST(read_accepts_nesting_write_produces)
+{
+    const size_t depth = 10000;
+    char *src = malloc(2 * depth + 2);
+    ASSERT(src != NULL);
+    memset(src, '(', depth);
+    src[depth] = 'x';
+    memset(src + depth + 1, ')', depth);
+    src[2 * depth + 1] = '\0';
+
+    unsigned x = read_from_string(src);
+    free(src);
+    ASSERT(x != TOK_ERROR);
+    for (size_t i = 0; i < depth; i++) {
+        ASSERT(CELL_TYPE(x) == BT_CONS);
+        x = car(x);
+    }
+    ASSERT(IS_ATOM(x));
+    PASS();
+}
+
 TEST(read_rejects_excessive_nesting)
 {
-    const size_t depth = 1100;
+    const size_t depth = 10002;
     char *src = malloc(2 * depth + 2);
     ASSERT(src != NULL);
     memset(src, '(', depth);
@@ -2091,6 +2113,7 @@ int main(void)
     RUN_TEST(read_dotted_pair);
     RUN_TEST(read_rejects_dot_without_preceding_object);
     RUN_TEST(read_large_flat_list_without_recursion);
+    RUN_TEST(read_accepts_nesting_write_produces);
     RUN_TEST(read_rejects_excessive_nesting);
     RUN_TEST(read_nested_list);
     RUN_TEST(read_allows_eof_object_symbol_in_list);

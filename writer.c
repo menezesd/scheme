@@ -561,7 +561,8 @@ static bool active_cell_push(unsigned **cells, size_t *len, size_t *cap,
 // First pass: mark all cells that are visited more than once
 // Car/vector traversal recurses on the C stack, and data built
 // programmatically (unlike reader input) has no depth bound - fail cleanly
-// instead of overflowing the stack
+// instead of overflowing the stack. The C stack guard covers builds whose
+// frames are too large for this many levels (the sanitizers').
 #define WRITER_MAX_DEPTH 10000
 static int writer_depth = 0;
 
@@ -569,7 +570,7 @@ static void mark_shared_inner(unsigned s);
 
 static void mark_shared(unsigned s)
 {
-    if (writer_depth >= WRITER_MAX_DEPTH) {
+    if (writer_depth >= WRITER_MAX_DEPTH || c_stack_exhausted()) {
         if (!writer_error)
             show_error("write: nesting too deep");
         writer_error = true;
@@ -1224,7 +1225,7 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp);
 
 static void write_obj_fp(unsigned s, bool with_quotes, FILE *fp)
 {
-    if (writer_depth >= WRITER_MAX_DEPTH) {
+    if (writer_depth >= WRITER_MAX_DEPTH || c_stack_exhausted()) {
         if (!writer_error)
             show_error("write: nesting too deep");
         writer_error = true;

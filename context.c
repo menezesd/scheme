@@ -23,6 +23,9 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE // pthread_get_stackaddr_np
+#endif
 #include "context.h"
 #include "writer.h"
 #include "bignum.h"
@@ -44,6 +47,11 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#else
+#include <sys/resource.h>
+#endif
 
 // ============================================================================
 // FNV-1a Hash Constants (64-bit)
@@ -1150,6 +1158,57 @@ void flush_error_diagnostic(void)
     ctx.error_diagnostic_pending = false;
     fflush(stdout);
     fprintf(stderr, "%s\n", ctx.error_diagnostic);
+}
+
+// ============================================================================
+// C Stack Headroom
+// ============================================================================
+
+// Lowest address a guarded recursion may reach (the stack grows down);
+// 0 until c_stack_guard_init has run.
+static uintptr_t c_stack_floor;
+
+void c_stack_guard_init(void)
+{
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t top = here;
+    size_t size = 8u << 20;
+#ifdef __APPLE__
+    // Exact for any thread: the stack's highest address and its size.
+    top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    size = pthread_get_stacksize_np(pthread_self());
+    if (top < here || size == 0) {
+        top = here;
+        size = 8u << 20;
+    }
+#else
+    // Measured from this frame, which main's call places near the top; the
+    // margin below absorbs the arguments and environment above it.
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+        if (rl.rlim_cur == RLIM_INFINITY)
+            size = 64u << 20;
+        else
+            size = (size_t)rl.rlim_cur;
+    }
+#endif
+    // Keep an eighth of the stack, and at least 256 KB, for what runs
+    // between two checks and for sanitizer builds' larger frames.
+    size_t margin = size / 8;
+    if (margin < (256u << 10))
+        margin = 256u << 10;
+    if (size <= margin + (64u << 10)) {
+        c_stack_floor = top - size / 2;
+        return;
+    }
+    c_stack_floor = top - (size - margin);
+}
+
+bool c_stack_exhausted(void)
+{
+    if (__builtin_expect(c_stack_floor == 0, 0))
+        c_stack_guard_init();
+    return (uintptr_t)__builtin_frame_address(0) < c_stack_floor;
 }
 
 void gc_recover_after_panic(void)

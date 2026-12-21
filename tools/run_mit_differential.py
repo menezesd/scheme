@@ -1163,6 +1163,14 @@ PROBES.extend([
     "(list (procedure-arity (lambda (a #!optional b) a)) (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k (let ((m (condition/report-string e))) (substring m (string-search-forward \"has been\" m 0) (string-length m))))) (lambda () ((lambda (a #!optional b) a)))))))",
 ])
 
+# read takes back nesting as deep as write produces, and an error that
+# unwinds with-output-to-string leaves the console as the current output.
+PROBES.extend([
+    "(let* ((d (let loop ((i 0) (acc '())) (if (= i 5000) acc (loop (+ i 1) (list acc))))) (s (call-with-output-string (lambda (p) (write d p))))) (list (string-length s) (equal? d (read (open-input-string s)))))",
+    "(list (procedure? console-i/o-port) (output-port? (console-i/o-port)) (eq? (console-i/o-port) (current-output-port)))",
+    "(list (call-with-current-continuation (lambda (k) (with-exception-handler (lambda (e) (k 'caught)) (lambda () (with-output-to-string (lambda () (car 1))))))) (eq? (current-output-port) (console-i/o-port)))",
+])
+
 PROBES.extend(mit_library_probes())
 
 

@@ -26,14 +26,29 @@ static const char *stdlib_path = NULL;
 // File Loading Utilities
 // ============================================================================
 
-// Restore the baseline exception and dynamic-wind state of the interaction
-// environment after a top-level form ended abnormally.
+// Put the console ports back. A form abandoned inside with-output-to-string,
+// parameterize or with-output-to-file never ran the after thunk that
+// restores the port it rebound, and the session would otherwise go on
+// writing into that string or file.
+static void reset_console_ports(void)
+{
+    ctx.current_input = stdin;
+    ctx.current_output = stdout;
+    ctx.current_error = stderr;
+    ctx.current_input_cell = 0;
+    ctx.current_output_cell = 0;
+    ctx.current_error_cell = 0;
+}
+
+// Restore the baseline exception, dynamic-wind and port state of the
+// interaction environment after a top-level form ended abnormally.
 static void reset_toplevel_dynamic_state(unsigned env)
 {
     unsigned dflt = lookup_silent(intern("*default-exception-handler*"), env);
     if (dflt != TOK_ERROR)
         setvar(intern("*current-exception-handler*"), dflt, env);
     setvar(intern("*wind-stack*"), 0, env);
+    reset_console_ports();
 }
 
 // Evaluate a top-level form (interpreter or bytecode depending on mode).
@@ -53,10 +68,8 @@ static unsigned eval_expr(unsigned expr, unsigned env)
     unsigned result;
     if (use_bytecode) {
         code_object *code = compile_toplevel(expr, env);
-        if (!code) {
-            show_error("compilation failed");
+        if (!code) // compile_toplevel has reported why
             return TOK_ERROR;
-        }
         vm_state vm;
         vm_init(&vm);
         result = vm_run(&vm, code, env);
@@ -306,6 +319,7 @@ static void repl_report_value(unsigned x, bool terminal_layout)
 
 int main(int argc, char **argv)
 {
+    c_stack_guard_init();
     setlocale(LC_CTYPE, "");
     // A diagnostic still held when the program exits - (exit) mid-form, a
     // fatal error - is printed then.
@@ -477,15 +491,9 @@ int main(int argc, char **argv)
         set_alloc_gc_root(&env);
         reader_recover_after_panic();
         macros_reset_expansion_depth();
-        // The abandoned form's dynamic-wind and parameterize frames never ran
-        // their after thunks, so put the console ports back.
-        ctx.current_input = stdin;
-        ctx.current_output = stdout;
-        ctx.current_error = stderr;
-        ctx.current_input_cell = 0;
-        ctx.current_output_cell = 0;
-        ctx.current_error_cell = 0;
         env = gc(env);
+        // Also puts the console ports back: the abandoned form's
+        // dynamic-wind and parameterize frames never ran their after thunks.
         reset_toplevel_dynamic_state(env);
         recovering = false;
     }

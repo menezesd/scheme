@@ -1616,9 +1616,10 @@ void backtrace_print_pending(void)
 {
     if (!pending_backtrace)
         return;
-    FILE *fp = ctx.current_output ? ctx.current_output : stdout;
-    fputs(pending_backtrace, fp);
-    fflush(fp);
+    // To the console, after the default handler's report: not into a file
+    // that with-output-to-file left current when the error unwound it.
+    fputs(pending_backtrace, stdout);
+    fflush(stdout);
     free(pending_backtrace);
     pending_backtrace = NULL;
 }
