@@ -351,6 +351,9 @@ bool char_set_record_fields(unsigned rec, unsigned *kind, unsigned *payload);
 // continuation: assigned on first request from one global counter, stable for
 // the object's lifetime. 0 for any other object.
 unsigned object_hash_number(unsigned obj);
+// The hash number of the builtin for primitive prim, as object_hash_number
+// gives it for any of that primitive's cells.
+unsigned primitive_hash_number(int64_t prim);
 
 // A map from heap cells to 64-bit payloads that does not keep its keys alive.
 // The collectors forward each key to its copy and drop the entries of keys
@@ -521,6 +524,12 @@ unsigned list_length(unsigned lst);
 
 // Count list length for proper lists; returns false and reports error on improper
 bool list_length_checked(unsigned lst, unsigned *len_out, const char *name);
+// apply's last argument, which must be a proper list: false if it is not.
+// The error is shown for a circular one; for a dotted one (*dotted) the
+// caller reports the whole argument list with show_apply_improper_list, as
+// MIT does: "apply: Improper argument list (1 2 . 3)".
+bool apply_arg_list_checked(unsigned last, unsigned *len_out, bool *dotted);
+void show_apply_improper_list(unsigned all_args);
 
 // Check whether a value is a proper list without reporting an error.
 bool proper_list_silent(unsigned x);

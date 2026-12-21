@@ -682,13 +682,13 @@
       "The object 7, passed as an argument to length, is not the correct type."
       (error-message (lambda () (length 7))))
 (test "append onto an improper list"
-      "The object (1 . 2), passed as an argument to append, is not the correct type."
+      "The object 2, passed as an argument to append, is not the correct type."
       (error-message (lambda () (append '(1 . 2) '(3)))))
 (test "reverse of a circular list"
       "The object #0=(1 2 . #0#), passed as an argument to reverse, is not the correct type."
       (error-message
         (lambda () (let ((c (list 1 2))) (set-cdr! (cdr c) c) (reverse c)))))
-(test "apply with an improper argument list" "apply: improper list"
+(test "apply with an improper argument list" "apply: Improper argument list (1 2 . 3)"
       (error-message (lambda () (apply + 1 '(2 . 3)))))
 (test "file ports are ready without blocking" '(#t #t #\;)
       (let* ((f (open-input-file "stress_tests.scm"))

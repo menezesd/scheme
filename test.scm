@@ -264,7 +264,7 @@
       (list (lset<= eq? '(a) '(a b a) '(a b c c))
             (lset= eq? '(b e a) '(a e b) '(e e b a))))
 (test "lset union/intersection/difference/xor"
-      '((u o i a b c d e) (a e) (b c d) (d c b i o u))
+      '((u o i a b c d e) (a e) (b c d) (u o i b c d))
       (list (lset-union eq? '(a b c d e) '(a e i o u))
             (lset-intersection eq? '(a b c d e) '(a e i o u))
             (lset-difference eq? '(a b c d e) '(a e i o u))
@@ -429,8 +429,9 @@
         (list (make-string 0 #\𝄞) (make-string 5 #\é)
               (make-string 7 #\雪) (make-string 9 #\𝄞) s)))
 (test "list->string validates list shape and element types before encoding"
-      '("Aλ雪𝄞" "list->string: list elements must be characters"
-        "list->string: improper list"
+      '("Aλ雪𝄞"
+        "The object bad, passed as an argument to list->string, is not the correct type."
+        "The object (#\\null . tail), passed as an argument to length, is not the correct type."
         "list->string: character cannot be stored in a string")
       (let ((nul (integer->char 0))
             (convert (lambda (xs)
@@ -441,7 +442,8 @@
               (convert (cons nul 'tail))
               (convert (list nul)))))
 (test "list->string gives shape errors priority over bad elements"
-      '("list->string: circular list" "list->string: improper list")
+      '("list->string: circular list"
+        "The object (bad . tail), passed as an argument to length, is not the correct type.")
       (let* ((cycle (list 'bad #\λ))
              (convert (lambda (xs)
                         (guard (e (else (error-object-message e)))
@@ -882,8 +884,10 @@
                            (if (= x 2) 'last 'first)) '(1 2))))
           (list a b calls))))
 (test "any and every short-circuit before an unused dotted tail"
-      '(found #f "null-list?: not a proper list" "null-list?: not a proper list"
-        found #f #f "null-list?: not a proper list")
+      '(found #f
+        "The object tail, passed as an argument to any, is not the correct type."
+        "The object tail, passed as an argument to every, is not the correct type."
+        found #f #f "The object tail is not the correct type.")
       (list (any (lambda (x) 'found) '(1 . tail))
             (every (lambda (x) #f) '(1 . tail))
             (guard (e (else (error-object-message e)))
@@ -2125,7 +2129,7 @@
         (list (length (flatten (iota 10000))) (flatten deep)
               (flatten 'atom) (flatten '()))))
 (test "flatten rejects dotted and circular structures"
-      '("The object (a . b), passed as an argument to flatten, is not the correct type." "The object #0=(a . #0#), passed as an argument to flatten, is not the correct type." "flatten: circular structure")
+      '("The object b, passed as an argument to flatten, is not the correct type." "The object #0=(a . #0#), passed as an argument to flatten, is not the correct type." "flatten: circular structure")
       (list (guard (e (else (error-object-message e))) (flatten '(a . b)))
             (guard (e (else (error-object-message e)))
               (flatten (list (circular-list 'a))))
@@ -3229,9 +3233,14 @@
         (list (read-bytevector 0 port)
               (read-bytevector! target port 1 1)
               (read-u8 port)
-              (read-bytevector (expt 2 100) port)
+              (read-bytevector (expt 2 40) port)
               (eof-object? (read-bytevector 1 port))
               target)))
+; MIT checks the count as an index fixnum, so a bignum is the wrong type.
+(test "read-bytevector rejects a bignum count as the wrong type"
+      "The object 1267650600228229401496703205376, passed as an argument to read-bytevector, is not the correct type."
+      (guard (e (#t (condition/report-string e)))
+        (read-bytevector (expt 2 100) (open-input-bytevector #u8(10 20)))))
 (test "read-bytevector! bytevector input port" '(2 #u8(0 10 20 0))
       (let ((p (open-input-bytevector (bytevector 10 20 30)))
             (target (bytevector 0 0 0 0)))
@@ -4306,7 +4315,8 @@
           (list result n))))
 (test "vector->string" "bc" (vector->string '#(#\a #\b #\c #\d) 1 3))
 (test "vector->string encodes slices and preserves character errors"
-      '("Aλ雪𝄞" "xλ雪𝄞" "" "list->string: list elements must be characters")
+      '("Aλ雪𝄞" "xλ雪𝄞" ""
+        "The object not-char, passed as an argument to vector->string, is not the correct type.")
       (let* ((v (vector 'outside #\A #\λ #\雪 #\𝄞 'outside))
              (s (vector->string v 1 5))
              (copy (vector->string v 1 5)))
@@ -4324,7 +4334,7 @@
                 (guard (e (else #t)) (string-set! constant 1 #\z) #f)))))
 (test "vector->string and string retain their encoding error precedence"
       '("list->string: character cannot be stored in a string"
-        "list->string: list elements must be characters"
+        "The object bad, passed as an argument to vector->string, is not the correct type."
         "string: character cannot be stored in a string")
       (let ((nul (integer->char 0)))
         (list (guard (e (else (error-object-message e)))
@@ -5192,7 +5202,7 @@
        (guard (e (#t #t)) (vector-copy! (vector 0) 0 42 0 0) #f)))
 (test "vector-append" '#(1 2 3 4) (vector-append '#(1 2) '#(3 4)))
 (test "vector-append names itself when an argument is invalid"
-      "vector-append: not a vector"
+      "The object (3 4), passed as an argument to vector-append, is not the correct type."
       (guard (e (else (error-object-message e)))
         (vector-append '#(1 2) '(3 4))))
 (test "vector-append allocates fresh storage and shares its elements"
@@ -5898,11 +5908,15 @@
 ;; append! remembers the last pair instead of rescanning the result.
 (test "append-map! over many singleton lists" 20000
       (length (append-map! list (iota 20000))))
-(test "append! edge cases" '((1 2 3 . 4) () 5 (1 2) (1 3) (1))
+(test "append! edge cases"
+      '((1 2 3 . 4) () 5
+        "The object 5, passed as an argument to append!, is not the correct type."
+        (1 3) (1))
       (list (append! (list 1 2) '() (list 3) 4)
             (append!)
             (append! '() 5)
-            (append! (list 1) 5 (list 2))
+            (guard (e (#t (condition/report-string e)))
+              (append! (list 1) 5 (list 2)))
             (append! (cons 1 2) (list 3))
             (append! (list 1) '() '())))
 (test "append! shares an arbitrary final argument" '(#t #t #t #t)
@@ -5915,10 +5929,13 @@
                    (eq? (cdr prefix) cycle))
               (and (eq? (append! self self) self)
                    (eq? (cddr self) self)))))
-(test "append! replaces a dotted tail with the empty list" '((1) (1) (1))
+(test "append! replaces a dotted tail with the empty list" '((1) (1))
       (list (append! (cons 1 'tail) '())
-            (append! (cons 1 'tail) '() '())
-            (append! (list 1) 'ignored '())))
+            (append! (cons 1 'tail) '() '())))
+(test "append! rejects a non-list before its last argument, as MIT does"
+      "The object ignored, passed as an argument to append!, is not the correct type."
+      (guard (e (#t (condition/report-string e)))
+        (append! (list 1) 'ignored '())))
 
 ;; digit-value agrees with char-numeric? (Unicode Nd digits).
 (test "digit-value on Unicode digit blocks" '(#f 0 9 1 1 3 9 5 #f)
@@ -6776,7 +6793,9 @@
       (list (memq 'a '()) (memv 1 '()) (member 1 '())
             (assq 'a '()) (assv 1 '()) (assoc 1 '())))
 (test "search errors"
-      '("The object (a . b), passed as an argument to memq, is not the correct type." "The object 5, passed as an argument to memv, is not the correct type." "The object (2 . 3), passed as an argument to member, is not the correct type." "The object 5, passed as an argument to assq, is not the correct type." "The object ((2 . 3) . 4), passed as an argument to assv, is not the correct type." "The object ((2 . 3) . 4), passed as an argument to assoc, is not the correct type." "The object ((2 . 3) 5), passed as an argument to assq, is not the correct type." "The object ((2 . 3) 5), passed as an argument to assoc, is not the correct type." "The object (2 . 3), passed as an argument to member, is not the correct type." "member: expected procedure" "member: too many arguments" "The object (5), passed as an argument to assoc, is not the correct type.")
+      ;; As MIT: the improper tail, or the part of an alist whose car is not
+      ;; a pair.
+      '("The object b, passed as an argument to memq, is not the correct type." "The object 5, passed as an argument to memv, is not the correct type." "The object 3, passed as an argument to member, is not the correct type." "The object 5, passed as an argument to assq, is not the correct type." "The object 4, passed as an argument to assv, is not the correct type." "The object 4, passed as an argument to assoc, is not the correct type." "The object (5), passed as an argument to assq, is not the correct type." "The object (5), passed as an argument to assoc, is not the correct type." "The object 3, passed as an argument to member, is not the correct type." "member: expected procedure" "member: too many arguments" "The object (5), passed as an argument to assoc, is not the correct type.")
       (map cxr-test-message
            (list (lambda () (memq 'x '(a . b))) (lambda () (memv 1 5))
                  (lambda () (member 1 '(2 . 3))) (lambda () (assq 1 5))
@@ -7878,27 +7897,52 @@
 (define (arity-test-message thunk)
   (guard (e (#t (if (error-object? e) (error-object-message e) e)))
     (thunk)))
+;; The message with the procedure's hash number, which depends on what was
+;; hashed before, replaced by N.
+(define (arity-test-normalized thunk)
+  (let ((message (arity-test-message thunk)))
+    (let ((i (and (string? message)
+                  (string-search-forward "compiled-procedure " message 0))))
+      (if (not i)
+          message
+          (let* ((start (+ i 19))
+                 (end (let loop ((j start))
+                        (if (and (< j (string-length message))
+                                 (char-numeric? (string-ref message j)))
+                            (loop (+ j 1))
+                            j))))
+            (string-append (substring message 0 start) "N"
+                           (substring message end (string-length message))))))))
+(define (arity-message name argc requirement)
+  (string-append "The procedure #[compiled-procedure N (\"" name "\") " name
+                 "] has been called with " argc "; it requires " requirement
+                 "."))
 (test "arity errors from the primitive table, across modules"
-      '("car: too few arguments (expected 1, got 0)"
-        "cons: too many arguments (expected at most 2)"
-        "vector-set!: too few arguments (expected 3, got 2)"
-        "string-ref: too many arguments (expected at most 2)"
-        "char-upcase: too few arguments (expected 1, got 0)"
-        "sqrt: too many arguments (expected at most 1)"
-        "atan: too many arguments (expected at most 2)"
-        "make-rectangular: too few arguments (expected 2, got 1)"
-        "quotient: too few arguments (expected 2, got 1)"
-        "exact->inexact: too many arguments (expected at most 1)"
-        "open-input-string: too many arguments (expected at most 3)"
-        "hash-table-exists?: too few arguments (expected 2, got 1)"
-        "bytevector-copy!: too many arguments (expected at most 5)"
-        "pair?: too many arguments (expected at most 1)"
-        "list-tail: too few arguments (expected 2, got 1)"
-        "cadr: too many arguments (expected at most 1)"
-        "string-upcase: too few arguments (expected 1, got 0)"
-        "char-ready?: too many arguments (expected at most 1)"
-        "eof-object: too many arguments (expected at most 0)")
-      (map arity-test-message
+      (list (arity-message "car" "0 arguments" "exactly 1 argument")
+            (arity-message "cons" "3 arguments" "exactly 2 arguments")
+            (arity-message "vector-set!" "2 arguments" "exactly 3 arguments")
+            (arity-message "string-ref" "3 arguments" "exactly 2 arguments")
+            (arity-message "char-upcase" "0 arguments" "exactly 1 argument")
+            (arity-message "sqrt" "2 arguments" "exactly 1 argument")
+            (arity-message "atan" "3 arguments" "between 1 and 2 arguments")
+            (arity-message "make-rectangular" "1 argument"
+                           "exactly 2 arguments")
+            (arity-message "quotient" "1 argument" "exactly 2 arguments")
+            (arity-message "exact->inexact" "2 arguments" "exactly 1 argument")
+            (arity-message "open-input-string" "4 arguments"
+                           "between 1 and 3 arguments")
+            (arity-message "hash-table-exists?" "1 argument"
+                           "exactly 2 arguments")
+            (arity-message "bytevector-copy!" "6 arguments"
+                           "between 3 and 5 arguments")
+            (arity-message "pair?" "2 arguments" "exactly 1 argument")
+            (arity-message "list-tail" "1 argument" "exactly 2 arguments")
+            (arity-message "cadr" "2 arguments" "exactly 1 argument")
+            (arity-message "string-upcase" "0 arguments" "exactly 1 argument")
+            (arity-message "char-ready?" "2 arguments"
+                           "between 0 and 1 arguments")
+            (arity-message "eof-object" "1 argument" "exactly 0 arguments"))
+      (map arity-test-normalized
            (list (lambda () (car))
                  (lambda () (cons 1 2 3))
                  (lambda () (vector-set! (vector 1) 0))
@@ -7920,20 +7964,22 @@
                  (lambda () (char-ready? (current-input-port) 1))
                  (lambda () (eof-object 1)))))
 (test "arity errors when the primitive is applied first-class"
-      '("car: too many arguments (expected at most 1)"
-        "vector-ref: too few arguments (expected 2, got 0)"
-        "member: too few arguments (expected 2, got 1)"
-        "string-length: too many arguments (expected at most 1)")
-      (map arity-test-message
+      (list (arity-message "car" "2 arguments" "exactly 1 argument")
+            (arity-message "vector-ref" "0 arguments" "exactly 2 arguments")
+            (arity-message "%member" "1 argument" "exactly 2 arguments")
+            (arity-message "string-length" "2 arguments"
+                           "exactly 1 argument"))
+      (map arity-test-normalized
            (list (lambda () (apply car '((1) (2))))
                  (lambda () (apply vector-ref '()))
                  (lambda () (%member 1))
                  (lambda () (let ((f string-length)) (f "a" "b"))))))
-(test "primitives that report their own count keep their messages"
-      '("-: requires at least one argument" "/: requires at least one argument"
-        "char comparison: expected at least 2 arguments, got 1"
-        "string comparison: expected at least 2 arguments, got 0")
-      (map arity-test-message
+(test "variadic primitives with a minimum report it as MIT does"
+      (list (arity-message "-" "0 arguments" "at least 1 argument")
+            (arity-message "/" "0 arguments" "at least 1 argument")
+            (arity-message "char<?" "1 argument" "at least 2 arguments")
+            (arity-message "string=?" "0 arguments" "at least 2 arguments"))
+      (map arity-test-normalized
            (list (lambda () (-)) (lambda () (/))
                  (lambda () (char<? #\a)) (lambda () (string=?)))))
 (test "variadic primitives take any number of arguments" '(0 10 () (1 2 3 4))
@@ -7986,9 +8032,10 @@
             (call/cc procedure-arity)
             (pair? (procedure-arity procedure-arity))))
 (test "procedure-arity rejects a non-procedure"
-      '("procedure-arity: not a procedure"
-        "procedure-arity: too few arguments (expected 1, got 0)")
-      (map arity-test-message
+      (list "procedure-arity: not a procedure"
+            (arity-message "procedure-arity" "0 arguments"
+                           "exactly 1 argument"))
+      (map arity-test-normalized
            (list (lambda () (procedure-arity 5))
                  (lambda () (procedure-arity)))))
 
@@ -9401,13 +9448,14 @@
         (delete-file path)
         (list #t (arity-test-message (lambda () (load "/nonexistent/vesper-none"))))))
 (test "control primitives check their counts from the primitive table"
-      '("call-with-values: too few arguments (expected 2, got 1)"
-        "interaction-environment: too many arguments (expected at most 0)"
-        "eval: too few arguments (expected 2, got 1)"
-        "load: too many arguments (expected at most 1)"
-        "gc-flip: too many arguments (expected at most 0)"
-        "The object 1, passed as an argument to load, is not the correct type.")
-      (map arity-test-message
+      (list (arity-message "call-with-values" "1 argument" "exactly 2 arguments")
+            (arity-message "interaction-environment" "1 argument"
+                           "exactly 0 arguments")
+            (arity-message "eval" "1 argument" "exactly 2 arguments")
+            (arity-message "load" "2 arguments" "exactly 1 argument")
+            (arity-message "gc-flip" "2 arguments" "exactly 0 arguments")
+            "The object 1, passed as an argument to load, is not the correct type.")
+      (map arity-test-normalized
            (list (lambda () (call-with-values 1))
                  (lambda () (interaction-environment 1)) (lambda () (eval 1))
                  (lambda () (load "a" "b")) (lambda () (gc-flip 1 2))
@@ -9440,9 +9488,10 @@
           (delete-file path)
           (eq? r (if #f #f)))))
 (test "apply with only a procedure calls it with no arguments, as in MIT"
-      '(() 7 (1 . #f) "apply: too few arguments (expected 1, got 0)")
+      (list '() 7 '(1 . #f)
+            (arity-message "apply" "0 arguments" "at least 1 argument"))
       (list (apply list) (apply (lambda () 7)) (procedure-arity apply)
-            (arity-test-message (lambda () (apply)))))
+            (arity-test-normalized (lambda () (apply)))))
 (test "#!optional arity: procedure-arity and both arity errors in both engines"
       '((1 . 2)
         "has been called with 3 arguments; it requires between 1 and 2 arguments."
@@ -9738,11 +9787,11 @@
 (define (%report thunk)
   (guard (e (#t (list 'error (condition/report-string e)))) (thunk)))
 (test "single-list traversals still report an improper tail"
-      '((1 2) (error "null-list?: not a proper list")
-        (error "null-list?: not a proper list")
-        (error "null-list?: not a proper list")
-        (error "null-list?: not a proper list")
-        (error "null-list?: not a proper list"))
+      '((1 2) (error "The object 3, passed as an argument to for-each, is not the correct type.")
+        (error "The object 2, passed as an argument to fold, is not the correct type.")
+        (error "The object 2, passed as an argument to fold, is not the correct type.")
+        (error "The object (1 . 2), passed as an argument to count, is not the correct type.")
+        (error "The object 2, passed as an argument to any, is not the correct type."))
       (let ((seen '()))
         (list (begin (%report (lambda () (for-each (lambda (x) (set! seen (cons x seen)))
                                                     '(1 2 . 3))))
@@ -9752,9 +9801,10 @@
               (%report (lambda () (fold-left + 0 '(1 . 2))))
               (%report (lambda () (count odd? '(1 . 2))))
               (%report (lambda () (there-exists? '(1 . 2) even?))))))
-(test "a procedure that cuts the list mid-walk meets null-list?"
-      '((error "null-list?: not a proper list") (error "null-list?: not a proper list")
-        (error "null-list?: not a proper list"))
+(test "a procedure that cuts the list mid-walk meets the end check"
+      '((error "The object end, passed as an argument to for-each, is not the correct type.")
+        (error "The object end, passed as an argument to fold, is not the correct type.")
+        (error "The object end, passed as an argument to fold, is not the correct type."))
       (list (let ((xs (list 1 2 3)))
               (%report (lambda () (for-each (lambda (x) (set-cdr! xs 'end)) xs))))
             (let ((xs (list 1 2 3)))
@@ -9777,8 +9827,10 @@
               (map + '(1 2 3) '(1 1 1) '(3 4 5 6))
               (append-map list '(a b) '(1 2)))))
 (test "two-list traversals report an improper tail they reach"
-      '((error "null-list?: not a proper list") (error "null-list?: not a proper list")
-        (error "null-list?: not a proper list") (error "null-list?: not a proper list"))
+      '((error "The object tail, passed as an argument to map, is not the correct type.")
+        (error "The object tail, passed as an argument to for-each, is not the correct type.")
+        (error "The object tail, passed as an argument to fold, is not the correct type.")
+        (error "The object tail, passed as an argument to fold, is not the correct type."))
       (list (%report (lambda () (map + '(1 2) '(1 . tail))))
             (%report (lambda () (for-each + '(1 . tail) '(1 2))))
             ; The folds check every tail at the end, as MIT does.
@@ -10434,6 +10486,346 @@
             (eq? (console-i/o-port) (current-output-port))
             (parameterize ((current-output-port (open-output-string)))
               (eq? (console-i/o-port) (current-output-port)))))
+
+;;; ============================================================================
+;;; MIT error text: improper lists, indices, arity, signallers, reports
+;;; ============================================================================
+
+(define (mit-report thunk)
+  (call-with-current-continuation
+    (lambda (k)
+      (with-exception-handler
+        (lambda (e)
+          (k (if (error-object? e) (condition/report-string e) (list 'raised e))))
+        thunk))))
+
+(test "list traversals name the procedure called and the improper tail"
+      '("The object 3, passed as an argument to for-each, is not the correct type."
+        "The object 2, passed as an argument to fold, is not the correct type."
+        "The object 2, passed as an argument to fold, is not the correct type."
+        "The object 5, passed as an argument to any, is not the correct type."
+        "The object 2, passed as an argument to map, is not the correct type."
+        "The object 2, passed as an argument to filter-map, is not the correct type."
+        "The object 3, passed as an argument to any, is not the correct type."
+        "The object 5 is not the correct type."
+        "The object 5, passed as an argument to foo, is not the correct type.")
+      (map mit-report
+           (list (lambda () (for-each (lambda (x) x) '(1 2 . 3)))
+                 (lambda () (fold + 0 '(1 . 2)))
+                 (lambda () (fold-left + 0 '(1 . 2)))
+                 (lambda () (any odd? 5))
+                 (lambda () (map (lambda (x y) x) '(1 . 2) '(1 2)))
+                 (lambda () (filter-map odd? '(1 . 2)))
+                 (lambda () (there-exists? '(2 . 3) odd?))
+                 (lambda () (null-list? 5))
+                 (lambda () (null-list? 5 'foo)))))
+(test "searches and builders report the improper tail"
+      '("The object c, passed as an argument to memq, is not the correct type."
+        "The object (b), passed as an argument to assq, is not the correct type."
+        "The object 3, passed as an argument to append, is not the correct type."
+        "The object 2, passed as an argument to append-reverse, is not the correct type."
+        "The object 2, passed as an argument to filter, is not the correct type."
+        "The object 2, passed as an argument to delete, is not the correct type."
+        "The object 3, passed as an argument to find-tail, is not the correct type."
+        "The object 2, passed as an argument to length+, is not the correct type."
+        "apply: Improper argument list (1 2 . 3)"
+        "apply: Improper argument list 5")
+      (map mit-report
+           (list (lambda () (memq 'c '(a b . c)))
+                 (lambda () (assq 'b '((a 1) b)))
+                 (lambda () (append '(1 2 . 3) '(4)))
+                 (lambda () (reverse '(1 . 2)))
+                 (lambda () (remove odd? '(1 . 2)))
+                 (lambda () (delete 1 '(1 . 2)))
+                 (lambda () (find odd? '(2 . 3)))
+                 (lambda () (length+ '(1 . 2)))
+                 (lambda () (apply + 1 2 3))
+                 (lambda () (apply + 5)))))
+(test "a list that runs out fails in car or cdr, as MIT's take and drop do"
+      '("The object (), passed as the first argument to car, is not the correct type."
+        "The object (), passed as the first argument to cdr, is not the correct type."
+        "The object x, passed as the first argument to car, is not the correct type."
+        "The object -1, passed as an argument to take, is not the correct type."
+        "The object (), passed as an argument to last-pair, is not the correct type.")
+      (map mit-report
+           (list (lambda () (take '(1 2) 5))
+                 (lambda () (drop '(1 2) 5))
+                 (lambda () (list-head '(1 2 . x) 5))
+                 (lambda () (sublist '(1 2 3) 2 1))
+                 (lambda () (last '())))))
+(test "negative string and list indices are the wrong type; vector ones are out of range"
+      '("The object -1, passed as an argument to string-ref, is not the correct type."
+        "The object -1, passed as an argument to substring, is not the correct type."
+        "The object -1, passed as an argument to make-string, is not the correct type."
+        "The object -1, passed as an argument to make-list, is not the correct type."
+        "The object -1, passed as the second argument to vector-ref, is not in the correct range."
+        "The object -1, passed as the second argument to subvector->list, is not in the correct range.")
+      (map mit-report
+           (list (lambda () (string-ref "abc" -1))
+                 (lambda () (string-head "abc" -1))
+                 (lambda () (make-string -1))
+                 (lambda () (make-list -1))
+                 (lambda () (vector-ref (vector 1) -1))
+                 (lambda () (vector->list (vector 1 2) -1)))))
+(test "vector, bytevector and string range errors name the bad argument"
+      '("The object 9, passed as an argument to subvector, is not in the correct range."
+        "The object 1, passed as an argument to vector-grow, is not in the correct range."
+        "The object (2), passed as an argument to vector-append, is not the correct type."
+        "The object 3, passed as the third argument to subvector->list, is not in the correct range."
+        "The object 256, passed as the third argument to bytevector-u8-set!, is not in the correct range."
+        "The object 3, passed as the third argument to bytevector-copy, is not in the correct range."
+        "The object 1, passed as an argument to list->string, is not the correct type."
+        "The object \"abc\", passed as an argument to string-set!, is not the correct type."
+        "The object 10, passed as an argument to string-search-forward, is not in the correct range."
+        "The object 11, passed as an argument to digit->char, is not in the correct range.")
+      (map mit-report
+           (list (lambda () (subvector (vector 1 2 3 4) 1 9))
+                 (lambda () (vector-grow (vector 1 2) 1))
+                 (lambda () (vector-append (vector 1) '(2)))
+                 (lambda () (vector->list (vector 1 2) 1 3))
+                 (lambda () (bytevector 256))
+                 (lambda () (bytevector-copy (bytevector 1 2) 0 3))
+                 (lambda () (list->string '(#\a 1)))
+                 (lambda () (string-set! "abc" 0 #\x))
+                 (lambda () (string-search-forward "l" "hello" 10))
+                 (lambda () (digit->char 11 10)))))
+(test "builtins report a wrong argument count in MIT's words, in both engines"
+      '("] has been called with 2 arguments; it requires exactly 1 argument."
+        "] has been called with 0 arguments; it requires between 1 and 2 arguments."
+        "] has been called with 0 arguments; it requires at least 1 argument."
+        "] has been called with 1 argument; it requires at least 2 arguments."
+        "] has been called with 0 arguments; it requires exactly 2 arguments."
+        "] has been called with 0 arguments; it requires exactly 1 argument.")
+      (map (lambda (thunk)
+             (let ((s (mit-report thunk)))
+               (substring s (string-search-forward "] has been called" s 0)
+                          (string-length s))))
+           (list (lambda () (car 1 2))
+                 (lambda () (make-vector))
+                 (lambda () (-))
+                 (lambda () (char<? #\a))
+                 (lambda () (eval))
+                 (lambda () (apply car)))))
+(test "output procedures with an optional port report a wrong count as MIT does"
+      '("] has been called with 3 arguments; it requires between 0 and 1 arguments."
+        "] has been called with 3 arguments; it requires between 1 and 2 arguments.")
+      (map (lambda (thunk)
+             (let ((s (mit-report thunk)))
+               (substring s (string-search-forward "] has been called" s 0)
+                          (string-length s))))
+           (list (lambda () (newline 1 2 3))
+                 (lambda () (display 1 2 3)))))
+(test "set! of an unbound variable says so, as a reference does"
+      '("Unbound variable: %mit-errors-unbound" "Unbound variable: %mit-errors-unbound")
+      (list (mit-report (lambda () (set! %mit-errors-unbound 1)))
+            (mit-report (lambda () (let ((x 1)) (set! %mit-errors-unbound x))))))
+(test "MIT's error signallers"
+      '("The object 5 is not in the correct range."
+        "The object 5, passed as an argument to foo, is not in the correct range."
+        "The object 5, passed as an argument to foo, is not an integer."
+        "The object 5 is not a list."
+        "The object 5, passed as an argument to foo, is not the correct type."
+        "The object 5, passed as an argument to foo, is not the correct type."
+        "The object 5 is not the correct type."
+        "The object 5 is not in the correct range."
+        "The object 5 is not an integer."
+        "Division by zero signalled by /.")
+      (map mit-report
+           (list (lambda () (error:bad-range-argument 5 #f))
+                 (lambda () (error:bad-range-argument 5 'foo))
+                 (lambda () (error:wrong-type-argument 5 "integer" 'foo))
+                 (lambda () (error:wrong-type-argument 5 "list" #f))
+                 (lambda () (error:wrong-type-argument 5 'x 'foo))
+                 (lambda () (error:not-a list? 5 'foo))
+                 (lambda () (error:not-a list? 5))
+                 (lambda () (error:datum-out-of-range 5))
+                 (lambda () (error:wrong-type-datum 5 "integer"))
+                 (lambda () (error:divide-by-zero '/ '(1 0))))))
+(test "ignore-errors returns a value, returns an error's condition, raises others on"
+      '(42 #t "x 1" (raised oops))
+      (list (ignore-errors (lambda () 42))
+            (condition? (ignore-errors (lambda () (car 1))))
+            (condition/report-string (ignore-errors (lambda () (error "x" 1))))
+            (mit-report (lambda () (ignore-errors (lambda () (raise 'oops)))))))
+(test "reports write a non-string message after a space and display noise"
+      '(" foo \"bar\"" " 42" " (a \"b\") 1" "foo bar 1" "foobar 1" "foo 1 bar 2"
+        " msg 1 \"s\"" "msg")
+      (list (mit-report (lambda () (error 'foo "bar")))
+            (mit-report (lambda () (error 42)))
+            (mit-report (lambda () (error '(a "b") 1)))
+            (mit-report (lambda () (error "foo" (error-irritant/noise " bar") 1)))
+            (mit-report (lambda () (error "foo" (error-irritant/noise "bar") 1)))
+            (mit-report (lambda () (error "foo" 1 (error-irritant/noise " bar") 2)))
+            (call-with-output-string
+             (lambda (port) (format-error-message 'msg '(1 "s") port)))
+            (call-with-output-string
+             (lambda (port) (format-error-message "msg" '() port)))))
+(test "MIT list, char-set and bytevector names"
+      '((b c) (2 3) (b) (b 2) #f (b) ((b 2)) ((a b) (c a b)) (3 2 1 4) (1 2 3)
+        (#t #f #t) (513 258 67305985 16909060) #u8(1 2 4 3 2 1))
+      (list (delq 'a '(a b a c))
+            (delv 1 '(1 2 1 3))
+            (delq! 'a (list 'a 'b 'a))
+            ((association-procedure eq? car) 'b '((a 1) (b 2)))
+            ((association-procedure eq? car) 'z '((a 1) (b 2)))
+            ((delete-member-procedure list-deletor eq?) 'a '(a b a))
+            ((delete-association-procedure list-deletor eq? car)
+             'a '((a 1) (b 2) (a 3)))
+            (list ((add-member-procedure eq?) 'b '(a b))
+                  ((add-member-procedure eq?) 'c '(a b)))
+            (reverse* '(1 2 3) '(4))
+            (cons-last! 3 (list 1 2))
+            (list (char-set-empty? (char-set)) (char-set-empty? (char-set #\a))
+                  (char-set-member? (char-set #\a) #\a))
+            (list (bytevector-u16le-ref (bytevector 1 2) 0)
+                  (bytevector-u16be-ref (bytevector 1 2) 0)
+                  (bytevector-u32le-ref (bytevector 1 2 3 4) 0)
+                  (bytevector-u32be-ref (bytevector 1 2 3 4) 0))
+            (let ((b (make-bytevector 6 0)))
+              (bytevector-u16le-set! b 0 513)
+              (bytevector-u32be-set! b 2 67305985)
+              b)))
+(test "burst-string splits on a predicate"
+      '("a" "b" "c")
+      (burst-string "a b\tc" char-whitespace? #f))
+(test "lset-xor orders its result as SRFI-1's reference and MIT do"
+      '((c a) (e a) (u o i b c d) (a a))
+      (list (lset-xor eq? '(a b) '(b c))
+            (lset-xor eq? '(a b) '(b c) '(c e))
+            (lset-xor eq? '(a b c d e) '(a e i o u))
+            (lset-xor eq? '(a a b) '(b))))
+
+;; Each expected string below is mit-scheme 12's report for the same call.
+(define (mit-object-report object where complaint)
+  (string-append "The object " object ", passed as " where ", is not "
+                 complaint "."))
+(test "string and utf8 indices are index fixnums: a bignum is the wrong type"
+      (list (mit-object-report "10000000000000000000000"
+                               "an argument to string-ref" "the correct type")
+            (mit-object-report "10000000000000000000000"
+                               "an argument to make-string" "the correct type")
+            (mit-object-report "-1" "an argument to utf8->string"
+                               "the correct type")
+            (mit-object-report "10000000000000000000000"
+                               "an argument to utf8->string" "the correct type")
+            (mit-object-report "5" "an argument to utf8->string"
+                               "in the correct range"))
+      (list (mit-report (lambda () (string-ref "abc" 10000000000000000000000)))
+            (mit-report (lambda () (make-string 10000000000000000000000)))
+            (mit-report (lambda () (utf8->string (bytevector 65) -1)))
+            (mit-report
+             (lambda () (utf8->string (bytevector 65) 10000000000000000000000)))
+            (mit-report (lambda () (utf8->string (bytevector 65) 0 5)))))
+(test "bytevector indices are named as the argument they are"
+      (list (mit-object-report "-1" "the second argument to bytevector-u8-ref"
+                               "in the correct range")
+            (mit-object-report "a" "the second argument to bytevector-u8-ref"
+                               "the correct type")
+            (mit-object-report "1" "the second argument to bytevector-u8-set!"
+                               "in the correct range")
+            (mit-object-report "3" "the second argument to bytevector-copy!"
+                               "in the correct range")
+            (mit-object-report "-1" "the second argument to bytevector-copy!"
+                               "in the correct range")
+            (mit-object-report "1" "the fifth argument to bytevector-copy!"
+                               "in the correct range"))
+      (list (mit-report (lambda () (bytevector-u8-ref (bytevector 1) -1)))
+            (mit-report (lambda () (bytevector-u8-ref (bytevector 1) 'a)))
+            (mit-report (lambda () (bytevector-u8-set! (bytevector 1) 1 0)))
+            (mit-report
+             (lambda () (bytevector-copy! (bytevector 1 2) 3 (bytevector 1 2 3) 0 0)))
+            (mit-report
+             (lambda () (bytevector-copy! (bytevector 1 2) -1 (bytevector 1 2 3))))
+            (mit-report
+             (lambda () (bytevector-copy! (bytevector 1 2) 2 (bytevector 1 2 3) 0 1)))))
+(test "bytevector port ranges are reported under the port procedure"
+      (list (mit-object-report "5" "an argument to write-bytevector"
+                               "in the correct range")
+            (mit-object-report "-1" "an argument to write-bytevector"
+                               "the correct type")
+            (mit-object-report "5" "an argument to read-bytevector!"
+                               "in the correct range")
+            (mit-object-report "-1" "an argument to read-bytevector!"
+                               "the correct type")
+            (mit-object-report "2" "an argument to read-bytevector!"
+                               "in the correct range"))
+      (list (mit-report
+             (lambda ()
+               (write-bytevector (bytevector 1 2) (open-output-bytevector) 0 5)))
+            (mit-report
+             (lambda ()
+               (write-bytevector (bytevector 1 2) (open-output-bytevector) -1)))
+            (mit-report
+             (lambda ()
+               (read-bytevector! (make-bytevector 2)
+                                 (open-input-bytevector (bytevector 1 2)) 0 5)))
+            (mit-report
+             (lambda ()
+               (read-bytevector! (make-bytevector 2)
+                                 (open-input-bytevector (bytevector 1 2)) -1)))
+            (mit-report
+             (lambda ()
+               (read-bytevector! (make-bytevector 2)
+                                 (open-input-bytevector (bytevector 1 2)) 2 1)))))
+(test "16- and 32-bit bytevector accessors check the index as MIT does"
+      (list (mit-object-report "a" "an argument to bytevector-u16le-ref"
+                               "in the correct range")
+            (mit-object-report "1.5" "an argument to bytevector-u16le-ref"
+                               "in the correct range")
+            (mit-object-report "-1" "the second argument to bytevector-u8-ref"
+                               "in the correct range")
+            (mit-object-report "a" "an argument to bytevector-u16le-ref"
+                               "in the correct range")
+            (mit-object-report "b" "an argument to bytevector-u16le-set!"
+                               "the correct type")
+            (mit-object-report "a" "an argument to bytevector-u32be-ref"
+                               "in the correct range"))
+      (list (mit-report (lambda () (bytevector-u16le-ref (bytevector 1 2) 'a)))
+            (mit-report (lambda () (bytevector-u16le-ref (bytevector 1 2) 1.5)))
+            (mit-report (lambda () (bytevector-u16le-ref (bytevector 1 2) -1)))
+            (mit-report
+             (lambda () (bytevector-u16le-set! (bytevector 1 2) 'a 'b)))
+            (mit-report (lambda () (bytevector-u16le-set! (bytevector 1 2) 0 'b)))
+            (mit-report (lambda () (bytevector-u32be-ref (bytevector 1 2) 'a)))))
+(test "string-copy! checks its range before the destination's mutability"
+      (list (mit-object-report "\"abc\"" "an argument to string-copy!"
+                               "in the correct range")
+            (mit-object-report "5" "an argument to string-copy!"
+                               "in the correct range")
+            "xa")
+      (list (mit-report (lambda () (string-copy! "abc" 0 "x")))
+            (mit-report (lambda () (string-copy! "abc" 5 "x")))
+            (let ((s (make-string 2 #\a))) (string-copy! s 0 "x") s)))
+(test "add-member-procedure names the improper tail, and no procedure"
+      '("The object 5 is not the correct type."
+        "The object 5 is not the correct type."
+        (b . 5))
+      (list (mit-report (lambda () ((add-member-procedure eq?) 'a 5)))
+            (mit-report (lambda () ((add-member-procedure eq?) 'a '(b . 5))))
+            ((add-member-procedure eq?) 'b '(b . 5))))
+(test "a port argument that is not a port is the wrong type"
+      (list (mit-object-report "5" "an argument to write-char" "the correct type")
+            (mit-object-report "5" "an argument to write-char" "the correct type")
+            (mit-object-report "5" "an argument to display" "the correct type")
+            (mit-object-report "5" "an argument to read-char" "the correct type"))
+      (list (mit-report (lambda () (write-char #\a 5)))
+            (mit-report (lambda () (format-error-message 5 5 5)))
+            (mit-report (lambda () (display "a" 5)))
+            (mit-report (lambda () (read-char 5)))))
+(test "write-string reports its indices as MIT does"
+      (list (mit-object-report "2" "an argument to write-string"
+                               "in the correct range")
+            (mit-object-report "-1" "an argument to write-string"
+                               "the correct type")
+            (mit-object-report "5" "an argument to write-string"
+                               "in the correct range")
+            "bc")
+      (let ((port (open-output-string)))
+        (list (mit-report (lambda () (write-string "abc" port 2 1)))
+              (mit-report (lambda () (write-string "abc" port -1)))
+              (mit-report (lambda () (write-string "abc" port 0 5)))
+              (begin (write-string "abc" port 1 3)
+                     (get-output-string port)))))
 
 ;;; ============================================================================
 ;;; Summary

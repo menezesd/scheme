@@ -875,6 +875,18 @@ unsigned env_find_binding_cell(int64_t var, unsigned env)
     return 0;
 }
 
+static void show_variable_error(const char *what, int64_t var)
+{
+    // A macro's renamed reference is an alias gensym: name the identifier
+    // it stands for, not ##gensym##N.
+    var = macros_identifier_origin(var);
+    // Bounds check before accessing atom_table
+    if (var >= 0 && (unsigned)var < ctx.atom_table_cap && ctx.atom_table[var])
+        show_error("%s: %s", what, ctx.atom_table[var]);
+    else
+        show_error("%s: <invalid id %ld>", what, (long)var);
+}
+
 unsigned setvar(int64_t var, unsigned aval, unsigned env)
 {
     if (!env_chain_acyclic(env))
@@ -904,12 +916,8 @@ unsigned setvar(int64_t var, unsigned aval, unsigned env)
         env = next;
     }
 
-    // Bounds check before accessing atom_table
-    if (var >= 0 && (unsigned)var < ctx.atom_table_cap && ctx.atom_table[var]) {
-        show_error("unbound variable: %s", ctx.atom_table[var]);
-    } else {
-        show_error("unbound variable: <invalid id %ld>", (long)var);
-    }
+    // MIT's wording, as for a reference: "Unbound variable: x".
+    show_variable_error("Unbound variable", var);
     return TOK_ERROR;
 }
 
@@ -935,18 +943,6 @@ static unsigned lookup_internal(int64_t var, unsigned env)
     }
 
     return TOK_ERROR;
-}
-
-static void show_variable_error(const char *what, int64_t var)
-{
-    // A macro's renamed reference is an alias gensym: name the identifier
-    // it stands for, not ##gensym##N.
-    var = macros_identifier_origin(var);
-    // Bounds check before accessing atom_table
-    if (var >= 0 && (unsigned)var < ctx.atom_table_cap && ctx.atom_table[var])
-        show_error("%s: %s", what, ctx.atom_table[var]);
-    else
-        show_error("%s: <invalid id %ld>", what, (long)var);
 }
 
 // var is bound in env, to CELL_UNASSIGNED. Report the variable by its own

@@ -47,13 +47,10 @@
         (plen (string-length pattern))
         (tlen (string-length text)))
     (if (= plen 0)
-        (error "string-search-forward: pattern must be nonempty")
-        (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end tlen))
-            (error "string-search-forward: invalid search range")
-            (%string-search-range pattern text start end #f)))))
+        (%bad-range "string-search-forward" plen)
+        (begin
+          (%require-index-range "string-search-forward" start end tlen)
+          (%string-search-range pattern text start end #f)))))
 
 ;; string-search-backward: find last occurrence of pattern in text
 (define (string-search-backward pattern text . args)
@@ -66,13 +63,10 @@
         (plen (string-length pattern))
         (tlen (string-length text)))
     (if (= plen 0)
-        (error "string-search-backward: pattern must be nonempty")
-        (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end tlen))
-            (error "string-search-backward: invalid search range")
-            (%string-search-range pattern text start end #t)))))
+        (%bad-range "string-search-backward" plen)
+        (begin
+          (%require-index-range "string-search-backward" start end tlen)
+          (%string-search-range pattern text start end #t)))))
 
 ;; MIT: hash-table-contains? is the current name for hash-table-exists?.
 (define (hash-table-contains? table key)
@@ -85,8 +79,8 @@
       (error "burst-string: expected a string" string))
   (let ((delimiter? (cond ((char? delim) (lambda (c) (char=? c delim)))
                           ((char-set? delim) (lambda (c) (char-in-set? c delim)))
-                          (else (error "burst-string: expected a character"
-                                       delim))))
+                          ((procedure? delim) delim)
+                          (else (%wrong-type "burst-string" delim))))
         (n (string-length string)))
     (let loop ((i 0) (start 0) (parts '()))
       (define (add)
@@ -108,13 +102,10 @@
         (plen (string-length pattern))
         (tlen (string-length text)))
     (if (= plen 0)
-        (error "string-search-all: pattern must be nonempty")
-        (if (or (not (exact-nonnegative-integer? start))
-                (not (exact-nonnegative-integer? end))
-                (> start end)
-                (> end tlen))
-            (error "string-search-all: invalid search range")
-            (%string-search-range pattern text start end 'all)))))
+        (%bad-range "string-search-all" plen)
+        (begin
+          (%require-index-range "string-search-all" start end tlen)
+          (%string-search-range pattern text start end 'all)))))
 
 (define (substring? pattern text)
   (if (= (string-length pattern) 0)
@@ -149,11 +140,8 @@
         (end (if (and (pair? args) (pair? (cdr args)))
                  (cadr args)
                  (string-length string))))
-    (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end (string-length string)))
-        (error "string-find-next-char: invalid search range")
+    (%require-index-range "string-slice" start end (string-length string))
+    (begin
         ; Strings cannot contain NUL, which cannot be used as a string
         ; search pattern either.
         (if (char=? char #\null)
@@ -169,11 +157,8 @@
         (end (if (and (pair? args) (pair? (cdr args)))
                  (cadr args)
                  (string-length string))))
-    (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end (string-length string)))
-        (error "string-find-next-char-ci: invalid search range")
+    (%require-index-range "string-slice" start end (string-length string))
+    (begin
         (let loop ((i start))
           (cond ((>= i end) #f)
                 ((char-ci=? (string-ref string i) char) i)
@@ -188,11 +173,8 @@
         (end (if (and (pair? args) (pair? (cdr args)))
                  (cadr args)
                  (string-length string))))
-    (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end (string-length string)))
-        (error "string-find-previous-char: invalid search range")
+    (%require-index-range "string-slice" start end (string-length string))
+    (begin
         (if (char=? char #\null)
             #f
             (%string-search-range (make-string 1 char) string start end #t)))))
@@ -206,11 +188,8 @@
         (end (if (and (pair? args) (pair? (cdr args)))
                  (cadr args)
                  (string-length string))))
-    (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end (string-length string)))
-        (error "string-find-previous-char-ci: invalid search range")
+    (%require-index-range "string-slice" start end (string-length string))
+    (begin
         (let loop ((i (- end 1)))
           (cond ((< i start) #f)
                 ((char-ci=? (string-ref string i) char) i)
@@ -224,11 +203,8 @@
         (end (if (and (pair? args) (pair? (cdr args)))
                  (cadr args)
                  (string-length string))))
-    (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end (string-length string)))
-        (error "string-find-next-char-in-set: invalid search range")
+    (%require-index-range "string-slice" start end (string-length string))
+    (begin
         (let loop ((i start))
           (cond ((>= i end) #f)
                 ((char-in-set? (string-ref string i) set) i)
@@ -242,11 +218,8 @@
         (end (if (and (pair? args) (pair? (cdr args)))
                  (cadr args)
                  (string-length string))))
-    (if (or (not (exact-nonnegative-integer? start))
-            (not (exact-nonnegative-integer? end))
-            (> start end)
-            (> end (string-length string)))
-        (error "string-find-previous-char-in-set: invalid search range")
+    (%require-index-range "string-slice" start end (string-length string))
+    (begin
         (let loop ((i (- end 1)))
           (cond ((< i start) #f)
                 ((char-in-set? (string-ref string i) set) i)
@@ -255,11 +228,7 @@
 (define (%string-predicate-search who string predicate start end reverse? skip?)
   (if (not (procedure? predicate))
       (error (string-append who ": expected a predicate")))
-  (if (or (not (exact-nonnegative-integer? start))
-          (not (exact-nonnegative-integer? end))
-          (> start end)
-          (> end (string-length string)))
-      (error (string-append who ": invalid search range")))
+  (%require-index-range who start end (string-length string))
   (let ((matches? (lambda (index)
                     (let ((result (predicate (string-ref string index))))
                       (if skip? (not result) result)))))
@@ -575,11 +544,32 @@
   (%record-set! port %binary-output-port-type 1
                 (cons chunk (%bvout-chunks port)) 'binary-output-port))
 
+; MIT's report of a call with the wrong number of arguments, for procedures
+; that count their own optional arguments: "The procedure #[compound-
+; procedure 12 newline] has been called with 3 arguments; it requires
+; between 0 and 1 arguments." max #f means no upper bound.
+(define (%arity-error procedure argc min max)
+  (error (string-append
+          "The procedure " (write-to-string procedure)
+          " has been called with " (number->string argc)
+          (if (= argc 1) " argument" " arguments")
+          "; it requires "
+          (cond ((eqv? min max)
+                 (string-append "exactly " (number->string min)
+                                (if (= min 1) " argument" " arguments")))
+                ((not max)
+                 (string-append "at least " (number->string min)
+                                (if (= min 1) " argument" " arguments")))
+                (else
+                 (string-append "between " (number->string min) " and "
+                                (number->string max) " arguments")))
+          ".")))
+
 (define (write-u8 byte . opt-port)
   (if (> (length opt-port) 1)
-      (error "write-u8: expected at most one port"))
+      (%arity-error write-u8 (+ 1 (length opt-port)) 1 2))
   (if (or (not (exact-integer? byte)) (< byte 0) (> byte 255))
-      (error "write-u8: expected an integer in the range 0 to 255"))
+      (%wrong-type "write-u8" byte))
   (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
     (cond
       ((bytevector-output-port-open? port)
@@ -593,7 +583,7 @@
 
 (define (read-u8 . opt-port)
   (if (> (length opt-port) 1)
-      (error "read-u8: expected at most one port"))
+      (%arity-error read-u8 (length opt-port) 0 1))
   (let ((port (if (pair? opt-port) (car opt-port) (current-input-port))))
     (cond
       ((bytevector-input-port-open? port)
@@ -609,6 +599,11 @@
        (%read-u8-file port))
       (else
        (error "read-u8: not a binary input port")))))
+
+;; The C output primitives, before the wrappers below replace display and
+;; newline: the default exception handler's last-resort report uses them.
+(define %primitive-display display)
+(define %primitive-newline newline)
 
 ;; The C text-output primitives understand file and string ports.  Bytevector
 ;; ports are stdlib records, so route implicit and explicit
@@ -641,59 +636,77 @@
       (writer object temporary)
       (write-text-to-bytevector-port (get-output-string temporary) port)))
   (set! display
-    (lambda (object . opt-port)
-      (if (> (length opt-port) 1)
-          (error "display: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (cond ((not (bytevector-output-port? port))
-               (primitive-display object port))
-              ((string? object)
-               (write-text-to-bytevector-port object port))
-              (else
-               (render-object-to-bytevector-port primitive-display object port))))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((display
+              (lambda (object . opt-port)
+                (if (> (length opt-port) 1)
+                    (%arity-error display (+ 1 (length opt-port)) 1 2))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (cond ((not (bytevector-output-port? port))
+                         (primitive-display object port))
+                        ((string? object)
+                         (write-text-to-bytevector-port object port))
+                        (else
+                         (render-object-to-bytevector-port primitive-display object port)))))))
+      display))
   (set! write
-    (lambda (object . opt-port)
-      (if (> (length opt-port) 1)
-          (error "write: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (render-object-to-bytevector-port primitive-write object port)
-            (primitive-write object port)))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((write
+              (lambda (object . opt-port)
+                (if (> (length opt-port) 1)
+                    (%arity-error write (+ 1 (length opt-port)) 1 2))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (if (bytevector-output-port? port)
+                      (render-object-to-bytevector-port primitive-write object port)
+                      (primitive-write object port))))))
+      write))
   (set! write-shared
-    (lambda (object . opt-port)
-      (if (> (length opt-port) 1)
-          (error "write-shared: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (render-object-to-bytevector-port primitive-write-shared object port)
-            (primitive-write-shared object port)))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((write-shared
+              (lambda (object . opt-port)
+                (if (> (length opt-port) 1)
+                    (%arity-error write-shared (+ 1 (length opt-port)) 1 2))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (if (bytevector-output-port? port)
+                      (render-object-to-bytevector-port primitive-write-shared object port)
+                      (primitive-write-shared object port))))))
+      write-shared))
   (set! write-simple
-    (lambda (object . opt-port)
-      (if (> (length opt-port) 1)
-          (error "write-simple: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (render-object-to-bytevector-port primitive-write-simple object port)
-            (primitive-write-simple object port)))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((write-simple
+              (lambda (object . opt-port)
+                (if (> (length opt-port) 1)
+                    (%arity-error write-simple (+ 1 (length opt-port)) 1 2))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (if (bytevector-output-port? port)
+                      (render-object-to-bytevector-port primitive-write-simple object port)
+                      (primitive-write-simple object port))))))
+      write-simple))
   (set! write-char
-    (lambda (char . opt-port)
-      (if (> (length opt-port) 1)
-          (error "write-char: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (let ((code (if (char? char) (char->integer char) 0)))
-              (if (< 0 code 128)
-                  (write-byte-to-bytevector-port code port)
-                  (write-text-to-bytevector-port (string char) port)))
-            (primitive-write-char char port)))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((write-char
+              (lambda (char . opt-port)
+                (if (> (length opt-port) 1)
+                    (%arity-error write-char (+ 1 (length opt-port)) 1 2))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (if (bytevector-output-port? port)
+                      (let ((code (if (char? char) (char->integer char) 0)))
+                        (if (< 0 code 128)
+                            (write-byte-to-bytevector-port code port)
+                            (write-text-to-bytevector-port (string char) port)))
+                      (primitive-write-char char port))))))
+      write-char))
   (set! newline
-    (lambda opt-port
-      (if (> (length opt-port) 1)
-          (error "newline: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (write-byte-to-bytevector-port 10 port)
-            (primitive-newline port)))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((newline
+              (lambda opt-port
+                (if (> (length opt-port) 1)
+                    (%arity-error newline (length opt-port) 0 1))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (if (bytevector-output-port? port)
+                      (write-byte-to-bytevector-port 10 port)
+                      (primitive-newline port))))))
+      newline))
   ; The newest non-empty chunk holds the last byte written.
   (define (bytevector-port-mid-line? port)
     (let loop ((chunks (%bvout-chunks port)))
@@ -703,14 +716,17 @@
                                              (- (bytevector-length (car chunks)) 1))
                           10))))))
   (set! fresh-line
-    (lambda opt-port
-      (if (> (length opt-port) 1)
-          (error "fresh-line: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
-        (if (bytevector-output-port? port)
-            (if (bytevector-port-mid-line? port)
-                (write-byte-to-bytevector-port 10 port))
-            (primitive-fresh-line port))))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((fresh-line
+              (lambda opt-port
+                (if (> (length opt-port) 1)
+                    (%arity-error fresh-line (length opt-port) 0 1))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-output-port))))
+                  (if (bytevector-output-port? port)
+                      (if (bytevector-port-mid-line? port)
+                          (write-byte-to-bytevector-port 10 port))
+                      (primitive-fresh-line port))))))
+      fresh-line)))
 
 ;;; ============================================================================
 ;;; Binary I/O helpers
@@ -774,6 +790,8 @@
          (end (if (pair? rest2) (car rest2) (bytevector-length bv))))
     (cond
       ((bytevector-output-port-open? port)
+       (%require-index-range "write-bytevector" start end
+                             (bytevector-length bv))
        (%bvout-add-chunk! port (bytevector-copy bv start end)))
       ((bytevector-output-port? port)
        (error "write-bytevector: port is closed"))
@@ -810,8 +828,7 @@
 (let ((prim-read-bytevector! read-bytevector!))
   (set! read-bytevector!
     (lambda (target . args)
-      (if (not (bytevector? target))
-          (error "read-bytevector!: expected a bytevector"))
+      (bytevector-length target)        ; MIT's wrong-type error for it
       (if (> (length args) 3)
           (error "read-bytevector!: too many arguments"))
       (let* ((port (if (pair? args) (car args) (current-input-port)))
@@ -820,11 +837,8 @@
              (rest2 (if (pair? rest) (cdr rest) '()))
              (end (if (pair? rest2) (car rest2)
                       (bytevector-length target))))
-        (if (or (not (exact-nonnegative-integer? start))
-                (not (exact-nonnegative-integer? end))
-                (> start end)
-                (> end (bytevector-length target)))
-            (error "read-bytevector!: invalid bytevector range"))
+        (%require-index-range "read-bytevector!" start end
+                              (bytevector-length target))
         (cond
           ((bytevector-input-port-open? port)
            (let ((count (- end start)))
@@ -851,35 +865,41 @@
 (let ((primitive-peek-u8 peek-u8)
       (primitive-u8-ready? u8-ready?))
   (set! peek-u8
-    (lambda opt-port
-      (if (> (length opt-port) 1)
-          (error "peek-u8: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-input-port))))
-        (cond
-          ((bytevector-input-port-open? port)
-           (let ((pos (%bvin-position port)))
-             (if (>= pos (%bvin-end port))
-                 (eof-object)
-                 (bytevector-u8-ref (%bvin-bytevector port) pos))))
-          ((bytevector-input-port? port)
-           (error "peek-u8: port is closed"))
-          ((not (binary-port? port))
-           (error "peek-u8: not a binary input port"))
-          (else
-           (primitive-peek-u8 port))))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((peek-u8
+              (lambda opt-port
+                (if (> (length opt-port) 1)
+                    (%arity-error peek-u8 (length opt-port) 0 1))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-input-port))))
+                  (cond
+                    ((bytevector-input-port-open? port)
+                     (let ((pos (%bvin-position port)))
+                       (if (>= pos (%bvin-end port))
+                           (eof-object)
+                           (bytevector-u8-ref (%bvin-bytevector port) pos))))
+                    ((bytevector-input-port? port)
+                     (error "peek-u8: port is closed"))
+                    ((not (binary-port? port))
+                     (error "peek-u8: not a binary input port"))
+                    (else
+                     (primitive-peek-u8 port)))))))
+      peek-u8))
   (set! u8-ready?
-    (lambda opt-port
-      (if (> (length opt-port) 1)
-          (error "u8-ready?: expected at most one port"))
-      (let ((port (if (pair? opt-port) (car opt-port) (current-input-port))))
-        (cond
-          ((bytevector-input-port-open? port) #t)
-          ((bytevector-input-port? port)
-           (error "u8-ready?: port is closed"))
-          ((not (binary-port? port))
-           (error "u8-ready?: not a binary input port"))
-          (else
-           (primitive-u8-ready? port)))))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((u8-ready?
+              (lambda opt-port
+                (if (> (length opt-port) 1)
+                    (%arity-error u8-ready? (length opt-port) 0 1))
+                (let ((port (if (pair? opt-port) (car opt-port) (current-input-port))))
+                  (cond
+                    ((bytevector-input-port-open? port) #t)
+                    ((bytevector-input-port? port)
+                     (error "u8-ready?: port is closed"))
+                    ((not (binary-port? port))
+                     (error "u8-ready?: not a binary input port"))
+                    (else
+                     (primitive-u8-ready? port)))))))
+      u8-ready?)))
 
 (let ((primitive-input-port? input-port?)
       (primitive-output-port? output-port?)
@@ -909,18 +929,21 @@
           (bytevector-output-port-open? obj)
           (primitive-output-port-open? obj))))
   (set! flush-output-port
-    (lambda opt-port
-      (if (> (length opt-port) 1)
-          (error "flush-output-port: expected at most one port"))
-      (let ((port (if (pair? opt-port)
-                      (car opt-port)
-                      (current-output-port))))
-        (cond
-          ((bytevector-output-port-open? port) (if #f #f))
-          ((bytevector-output-port? port)
-           (error "flush-output-port: port is closed"))
-          (else
-           (apply primitive-flush-output-port opt-port))))))
+    ; Named by the letrec, so it prints by its name.
+    (letrec ((flush-output-port
+              (lambda opt-port
+                (if (> (length opt-port) 1)
+                    (%arity-error flush-output-port (length opt-port) 0 1))
+                (let ((port (if (pair? opt-port)
+                                (car opt-port)
+                                (current-output-port))))
+                  (cond
+                    ((bytevector-output-port-open? port) (if #f #f))
+                    ((bytevector-output-port? port)
+                     (error "flush-output-port: port is closed"))
+                    (else
+                     (apply primitive-flush-output-port opt-port)))))))
+      flush-output-port))
   (set! textual-port?
     (lambda (obj)
       (and (not (or (bytevector-input-port? obj)
@@ -1267,21 +1290,66 @@
 (define (condition? object)
   (error-object? object))
 
-(define (condition/report-string condition)
-  (if (not (error-object? condition))
-      (primitive-error "condition/report-string: not a condition"))
-  (let ((port (open-output-string))
-        (irritants (error-object-irritants condition)))
-    (display (error-object-message condition) port)
-    (if (list? irritants)
-        (for-each (lambda (irritant)
-                    (display " " port)
-                    (write irritant port))
-                  irritants)
-        (begin
-          (display " " port)
-          (write irritants port)))
-    (get-output-string port)))
+;; MIT's error-irritant/noise: an irritant that the report displays as it
+;; is, with no space before it, instead of writing it.
+(define %noise-type
+  (%make-record-type 'error-irritant/noise '(value) '(sealed)))
+
+(define (error-irritant/noise value)
+  (%make-record %noise-type #f value))
+
+(define (%error-irritant/noise? object)
+  (%record-of? object %noise-type))
+
+;; MIT's report of an error's message and irritants: a string message is
+;; displayed, any other message written after a space; each irritant is
+;; written after a space (a noise irritant displayed, with no space).
+;; The report runs when something has gone wrong, so the procedures it uses
+;; are captured as it is defined: rebinding a standard name (say
+;; (set! list? 5)) cannot break the reporting of errors.
+(define format-error-message
+  (let ((display display) (write write) (write-char write-char)
+        (string? string?) (pair? pair?) (null? null?) (car car) (cdr cdr)
+        (list? list?) (record-of? %record-of?) (record-ref %record-ref)
+        (noise-type %noise-type))
+    (lambda (message irritants port)
+      (if (string? message)
+          (display message port)
+          (begin
+            (write-char #\space port)
+            (write message port)))
+      (if (list? irritants)
+          (let loop ((irritants irritants))
+            (if (pair? irritants)
+                (let ((irritant (car irritants)))
+                  (if (record-of? irritant noise-type)
+                      (display (record-ref irritant noise-type 0
+                                           'error-irritant/noise)
+                               port)
+                      (begin
+                        (write-char #\space port)
+                        (write irritant port)))
+                  (loop (cdr irritants)))))
+          (begin
+            (write-char #\space port)
+            (write irritants port))))))
+
+(define condition/report-string
+  (let ((format-error-message format-error-message)
+        (open-output-string open-output-string)
+        (get-output-string get-output-string)
+        (record-of? %record-of?) (record-ref %record-ref)
+        (condition-type %condition-type)
+        (primitive-error primitive-error))
+    (lambda (condition)
+      (if (not (record-of? condition condition-type))
+          (primitive-error "condition/report-string: not a condition"))
+      (let ((port (open-output-string)))
+        (format-error-message
+         (record-ref condition condition-type 1 'error-object-message)
+         (record-ref condition condition-type 2 'error-object-irritants)
+         port)
+        (get-output-string port)))))
 
 ;; The console's output port, captured before anything can rebind
 ;; current-output-port. MIT's console-i/o-port is likewise a procedure of no
@@ -1301,15 +1369,57 @@
 ;; The report goes to the console, as MIT's does, not to current-output-port:
 ;; an error inside with-output-to-string or with-output-to-file would
 ;; otherwise write it into the string or file, where nobody sees it.
-(define (*default-exception-handler* exn . continuable)
-  (fresh-line %console-port)
-  (display "Unhandled exception: " %console-port)
-  ;; An error object is reported by its contents, not printed as a record.
-  (display (if (error-object? exn) (condition/report-string exn) exn)
-           %console-port)
-  (newline %console-port)
-  (set! *wind-stack* '())
-  #f)
+;; A non-condition is reported as MIT 12 does: "The object oops was raised."
+;; Like the report, the handler captures what it uses, so rebinding a
+;; standard name (say (set! display 5)) cannot break it. Should the report
+;; still fail (a console port that errors, say), the handler is entered
+;; again for that error: it then reports it plainly with the C output
+;; primitives, and a third entry reports nothing, so it can never re-enter
+;; itself without end. The third entry also resets the depth, so a later
+;; unhandled error (once output works again) is reported as usual.
+(define *default-exception-handler*
+  (let ((depth 0)
+        (fresh-line fresh-line)
+        (display display)
+        (newline newline)
+        (report-string condition/report-string)
+        (write-to-string write-to-string)
+        (string-append string-append)
+        (record-of? %record-of?) (record-ref %record-ref)
+        (condition-type %condition-type)
+        (raw-display %primitive-display)
+        (raw-newline %primitive-newline))
+    (lambda (exn . continuable)
+      (cond ((= depth 0)
+             (set! depth 1)
+             ;; An error object is reported by its contents, not printed as
+             ;; a record. Build the text before printing any of it.
+             (let ((text (if (record-of? exn condition-type)
+                             (report-string exn)
+                             (string-append "The object " (write-to-string exn)
+                                            " was raised."))))
+               (fresh-line %console-port)
+               (display "Unhandled exception: " %console-port)
+               (display text %console-port)
+               (newline %console-port))
+             (set! depth 0))
+            ((= depth 1)
+             (set! depth 2)
+             (raw-display "Unhandled exception: " %console-port)
+             (raw-display (if (record-of? exn condition-type)
+                              (record-ref exn condition-type 1
+                                          'error-object-message)
+                              exn)
+                          %console-port)
+             (raw-newline %console-port)
+             (set! depth 0))
+            ;; Even the plain report failed. Say nothing, and start over
+            ;; at depth 0: the unhandled error unwinds to the top level
+            ;; past both earlier entries, which never get to reset depth,
+            ;; and the next unhandled error deserves a report again.
+            (else (set! depth 0)))
+      (set! *wind-stack* '())
+      #f)))
 (define *current-exception-handler* *default-exception-handler*)
 
 ;; Per R7RS 6.11, a handler invoked by raise/raise-continuable must run
@@ -1514,15 +1624,60 @@
                         ", passed as an argument to " who
                         ", is not in the correct range.")))
 
+; The same sentence for MIT's own error procedures, whose caller argument is
+; a symbol or a procedure (written out). Any other caller (#f, a string) is
+; left out, as MIT leaves it out: "The object 5 is not the correct type."
+(define (%object-complaint object caller complaint)
+  (string-append "The object " (write-to-string object)
+                 (%argument-error-caller caller)
+                 " is not " complaint "."))
+
+; null-list? for the list traversals: who (a string) names the procedure the
+; user called in a wrong-type error for an improper tail; #f leaves it out,
+; as MIT's multi-list traversals do.
+(define (%null-list? l who)
+  (cond ((pair? l) #f)
+        ((null? l) #t)
+        (who (%wrong-type who l))
+        (else (error (%object-complaint l #f "the correct type")))))
+
+; The non-pair end of a dotted list, which MIT names in its errors; a
+; circular list (which has none) is itself.
+(define (%list-end lst)
+  (let loop ((slow lst) (fast lst))
+    (cond ((not (pair? fast)) fast)
+          ((not (pair? (cdr fast))) (cdr fast))
+          (else
+           (let ((fast2 (cddr fast)) (slow2 (cdr slow)))
+             (if (eq? fast2 slow2) lst (loop slow2 fast2)))))))
+
 (define (%require-proper-list who lst)
   (if (list? lst)
       lst
-      (%wrong-type who lst)))
+      (%wrong-type who (%list-end lst))))
 
+; A count or index into a list or string. MIT checks these as index fixnums,
+; so a negative one, or one past MIT's largest (64-bit) fixnum, is the wrong
+; type, not out of range.
 (define (%require-nonnegative-integer who k)
+  (if (and (integer? k) (exact? k) (>= k 0) (<= k 2305843009213693951))
+      k
+      (%wrong-type who k)))
+
+; The same for a vector or bytevector index or length, which MIT reports as
+; out of range when negative.
+(define (%require-vector-index who k)
   (cond ((and (integer? k) (exact? k) (>= k 0)) k)
         ((and (integer? k) (exact? k)) (%bad-range who k))
         (else (%wrong-type who k))))
+
+; start and end index a sequence of length limit: each must be an index
+; (%require-nonnegative-integer), end at most limit and start at most end.
+(define (%require-index-range who start end limit)
+  (%require-nonnegative-integer who end)
+  (if (> end limit) (%bad-range who end))
+  (%require-nonnegative-integer who start)
+  (if (> start end) (%bad-range who start)))
 
 (define (%require-exact-integer who k)
   (if (and (integer? k) (exact? k))
@@ -1561,16 +1716,20 @@
   ; Brent's cycle detection checks each item before reporting a cycle, so a
   ; key in a circular list is still found, just as in the built-in searches.
   (let loop ((rest lst) (checkpoint lst) (steps 0) (limit 1))
+    ; As MIT, a bad list is reported by its improper tail, or for an alist
+    ; by the part whose car is not a pair; who #f names no procedure.
     (cond ((null? rest) #f)
-          ((not (pair? rest)) (%wrong-type who lst))
-          ((and association? (not (pair? (car rest))))
-           (%wrong-type who lst))
+          ((or (not (pair? rest))
+               (and association? (not (pair? (car rest)))))
+           (if who
+               (%wrong-type who rest)
+               (error (%object-complaint rest #f "the correct type"))))
           ((compare obj (if association? (caar rest) (car rest)))
            (if association? (car rest) rest))
           (else
            (let ((next (cdr rest)) (new-steps (+ steps 1)))
              (cond ((eq? next checkpoint)
-                    (error (string-append who ": circular list")))
+                    (error (string-append (or who "member-procedure") ": circular list")))
                    ((= new-steps limit) (loop next next 0 (* limit 2)))
                    (else (loop next checkpoint new-steps limit))))))))
 
@@ -1584,7 +1743,7 @@
 
 (define (member-procedure predicate)
   (lambda (obj lst)
-    (%search-with-comparator obj lst predicate "member-procedure" #f)))
+    (%search-with-comparator obj lst predicate #f #f)))
 
 ; Association list functions
 (define (alist? object)
@@ -1718,10 +1877,11 @@
           ; by proc can return through map repeatedly; an earlier result
           ; must not be modified by a later return (R7RS 6.10).
           (let loop ((lst lst) (acc '()))
-            (if (null? lst)
-                (reverse acc)
-                (let ((value (proc (car lst))))
-                  (loop (cdr lst) (cons value acc))))))
+            (cond ((pair? lst)
+                   (let ((value (proc (car lst))))
+                     (loop (cdr lst) (cons value acc))))
+                  ((null? lst) (reverse acc))
+                  (else (%wrong-type "map" lst)))))
          ; Two lists: no argument lists to build per element.  The end
          ; test checks the lists left to right, as %search-list-end? does.
          ((null? (cdr lsts))
@@ -1729,11 +1889,11 @@
             (if (and (pair? a) (pair? b))
                 (let ((value (proc (car a) (car b))))
                   (loop (cdr a) (cdr b) (cons value acc)))
-                (begin (or (null-list? a) (null-list? b))
+                (begin (or (%null-list? a "map") (%null-list? b "map"))
                        (reverse acc)))))
          (else
           (let loop ((lst lst) (lsts lsts) (acc '()))
-            (if (or (null-list? lst) (%search-list-end? lsts))
+            (if (or (%null-list? lst "map") (%search-list-end? lsts "map"))
                 (reverse acc)
                 (let ((value (apply proc (car lst) (%cars lsts))))
                   (loop (cdr lst) (%cdrs lsts) (cons value acc))))))))))
@@ -1779,7 +1939,7 @@
             ; null-list? is only consulted at the end (or to report an
             ; improper tail), not called for every pair.
             (let loop ((lst lst))
-              (if (if (pair? lst) #t (not (null-list? lst)))
+              (if (if (pair? lst) #t (not (%null-list? lst "for-each")))
                   (begin
                     (proc (car lst))
                     (loop (cdr lst)))))
@@ -1789,12 +1949,12 @@
                 (let loop ((a lst) (b (car lsts)))
                   (if (if (and (pair? a) (pair? b))
                           #t
-                          (not (or (null-list? a) (null-list? b))))
+                          (not (or (%null-list? a "for-each") (%null-list? b "for-each"))))
                       (begin
                         (proc (car a) (car b))
                         (loop (cdr a) (cdr b)))))
                 (let loop ((lst lst) (lsts lsts))
-                  (if (not (or (null-list? lst) (%search-list-end? lsts)))
+                  (if (not (or (%null-list? lst "for-each") (%search-list-end? lsts "for-each")))
                       (begin
                         (apply proc (car lst) (%cars lsts))
                         (loop (cdr lst) (%cdrs lsts))))))))))
@@ -2001,7 +2161,7 @@
 (define (find pred lst)
   (let loop ((rest lst))
     (cond ((null? rest) #f)
-          ((not (pair? rest)) (%wrong-type "find" lst))
+          ((not (pair? rest)) (%wrong-type "find-tail" rest)) ; as MIT
           ((pred (car rest)) (car rest))
           (else (loop (cdr rest))))))
 
@@ -2014,15 +2174,16 @@
    ; One list: no need to build and take apart argument lists per element.
    ; The last element's call stays a tail call; an improper tail falls back
    ; to the general path, which reports it as before.
-   ((and (null? more-lists) (pair? lst))
+   ((null? more-lists)
+    (%null-list? lst "any")
     (let loop ((l lst))
       (let ((next (cdr l)))
         (cond ((null? next) (pred (car l)))
               ((pair? next) (or (pred (car l)) (loop next)))
-              (else (or (pred (car l)) (any pred next)))))))
+              (else (or (pred (car l)) (%null-list? next "any")))))))
    (else
       (let loop ((lsts (cons lst more-lists)))
-        (if (%search-list-end? lsts)
+        (if (%search-list-end? lsts #f)
             #f
             (let ((next (%cdrs lsts)))
               (if (%search-list-final? next)
@@ -2036,15 +2197,16 @@
 (define (every pred lst . more-lists)
   (cond
    ((null? lst) #t)
-   ((and (null? more-lists) (pair? lst))
+   ((null? more-lists)
+    (%null-list? lst "every")
     (let loop ((l lst))
       (let ((next (cdr l)))
         (cond ((null? next) (pred (car l)))
               ((pair? next) (and (pred (car l)) (loop next)))
-              (else (and (pred (car l)) (every pred next)))))))
+              (else (and (pred (car l)) (%null-list? next "every")))))))
    (else
       (let loop ((lsts (cons lst more-lists)))
-        (if (%search-list-end? lsts)
+        (if (%search-list-end? lsts #f)
             #t
             (let ((next (%cdrs lsts)))
               (if (%search-list-final? next)
@@ -2054,12 +2216,12 @@
 
 ; Inspect only the current pairs. Successful searches need not validate
 ; the unvisited tail; checking successors identifies the final tail call.
-(define (%search-list-end? lists)
+(define (%search-list-end? lists who)
   (and (pair? lists)
        (let ((lst (car lists)))
          (if (pair? lst)
-             (%search-list-end? (cdr lists))
-             (null-list? lst)))))
+             (%search-list-end? (cdr lists) who)
+             (%null-list? lst who)))))
 
 ; Recognize a definite final tuple without raising on an unvisited dotted
 ; tail. A preceding improper tail prevents a later empty list from ending the
@@ -2073,12 +2235,12 @@
 
 ; MIT's folds validate every current tail even if one has already ended.
 ; Map and the other traversals stop inspecting arguments at the first end.
-(define (%fold-list-end? lists)
+(define (%fold-list-end? lists who)
   (let loop ((lists lists) (ended? #f))
     (if (null? lists)
         ended?
         (let ((lst (car lists)))
-          (loop (cdr lists) (if (pair? lst) ended? (null-list? lst)))))))
+          (loop (cdr lists) (if (pair? lst) ended? (%null-list? lst who)))))))
 
 ; count - count elements satisfying predicate
 (define (count pred lst . more-lists)
@@ -2087,13 +2249,15 @@
       (begin
         (%require-circular-lists "count" (cons lst more-lists))
         (if (null? more-lists)
-            (let loop ((lst lst) (n 0))
-              (if (if (pair? lst) #f (null-list? lst))
+            (let loop ((l lst) (n 0))
+              (if (cond ((pair? l) #f)
+                        ((null? l) #t)
+                        (else (%wrong-type "count" lst)))
                   n
-                  (let ((matches? (pred (car lst))))
-                    (loop (cdr lst) (if matches? (+ n 1) n)))))
+                  (let ((matches? (pred (car l))))
+                    (loop (cdr l) (if matches? (+ n 1) n)))))
             (let loop ((lists (cons lst more-lists)) (n 0))
-              (if (%search-list-end? lists)
+              (if (%search-list-end? lists "count")
                   n
                   (let ((other-tails (%cdrs (cdr lists))))
                     (let ((matches? (apply pred (%cars lists))))
@@ -2106,7 +2270,7 @@
   (if (null? more-lists)
       ; Single-list fast path: no per-element map/append/apply.
       (let loop ((lst lst) (acc init))
-        (if (if (pair? lst) #f (null-list? lst))
+        (if (if (pair? lst) #f (%null-list? lst "fold"))
             acc
             (let ((next (proc (car lst) acc)))
               (loop (cdr lst) next))))
@@ -2117,9 +2281,9 @@
             (if (and (pair? a) (pair? b))
                 (let ((next (proc (car a) (car b) acc)))
                   (loop (cdr a) (cdr b) next))
-                (begin (null-list? a) (null-list? b) acc)))
+                (begin (%null-list? a "fold") (%null-list? b "fold") acc)))
           (let loop ((lists (cons lst more-lists)) (acc init))
-            (if (%fold-list-end? lists)
+            (if (%fold-list-end? lists "fold")
                 acc
                 (let ((next (apply proc (%cars+ lists acc))))
                   (loop (%cdrs lists) next)))))))
@@ -2141,7 +2305,7 @@
       ; Collect each tuple of pairs before calling proc, then read its
       ; elements when that tuple is processed from the right.
       (let collect ((lists (cons lst more-lists)) (tuples '()))
-        (if (%fold-list-end? lists)
+        (if (%fold-list-end? lists "fold-right")
             (let loop ((tuples tuples) (acc init))
               (if (null? tuples)
                   acc
@@ -2172,9 +2336,9 @@
               (let ((next (cdr rest)))
                 (set-cdr! rest result)
                 (reverse next rest))))
-        (if (pair? lst)
-            (loop (- n 1) (cdr lst) (cons (car lst) reversed))
-            (error "take: list is shorter than requested count")))))
+        ; A list that runs out fails as MIT's does, in car.
+        (let ((item (car lst)))
+          (loop (- n 1) (cdr lst) (cons item reversed))))))
 
 ; drop - return list without first n elements (SRFI-1/R7RS-large
 ; signature: (drop list k))
@@ -2185,9 +2349,7 @@
     ; reject a finite list that ends before all requested elements are gone.
     (if (= n 0)
         lst
-        (if (pair? lst)
-            (loop (- n 1) (cdr lst))
-            (error "drop: list is shorter than requested count")))))
+        (loop (- n 1) (cdr lst)))))   ; a short list fails in cdr, as MIT's
 
 ; partition - split list into two lists based on predicate
 (define (partition pred lst)
@@ -2239,9 +2401,9 @@
 
 ; last - return last element of list
 (define (last lst)
-  (%require-finite-list "last" lst)
   (if (not (pair? lst))
-      (error "last: expected non-empty list"))
+      (%wrong-type "last-pair" lst))   ; as MIT reports it
+  (%require-finite-list "last" lst)
   (car (last-pair lst)))
 
 ; iota - generate a list of count numbers: start, start+step, ...
@@ -2346,11 +2508,14 @@
 ; not-pair? - true if x is not a pair
 (define (not-pair? x) (not (pair? x)))
 
-; null-list? - like null? but signals error on improper list
-(define (null-list? lst)
+; null-list? - like null? but signals an error for a non-list. MIT's caller
+; names the procedure to blame.
+(define (null-list? lst #!optional caller)
   (cond ((null? lst) #t)
         ((pair? lst) #f)
-        (else (error "null-list?: not a proper list"))))
+        (else (error (%object-complaint
+                      lst (if (eq? caller '#!default) #f caller)
+                      "the correct type")))))
 
 ; proper-list? - true if x is a proper list (finite, nil-terminated). The C
 ; list? primitive, which detects cycles without allocating.
@@ -2401,7 +2566,7 @@
 (define (length+ x)
   (cond ((proper-list? x) (length x))
         ((circular-list? x) #f)
-        (else (error "length+: expected proper or circular list"))))
+        (else (%wrong-type "length+" (%list-end x)))))
 
 ; list= - compare lists element-wise using elt=
 (define (list= elt= . lists)
@@ -2476,7 +2641,7 @@
   (%require-nonnegative-integer "take-right" n)
   (let ((len (count-pairs lst)))
     (if (> n len)
-        (error "take-right: list is shorter than requested count")
+        (cdr (%list-end lst))    ; fails as MIT's does
         (if (= n len)
             lst
             (drop lst (- len n))))))
@@ -2487,7 +2652,7 @@
   (%require-nonnegative-integer "drop-right" n)
   (let ((len (count-pairs lst)))
     (if (> n len)
-        (error "drop-right: list is shorter than requested count")
+        (cdr (%list-end lst))    ; fails as MIT's does
         (if (= n len)
             '()
             (take lst (- len n))))))
@@ -2551,7 +2716,7 @@
       (begin
         (%require-circular-lists "pair-fold" (cons lst more-lists))
         (let loop ((lists (cons lst more-lists)) (acc init))
-          (if (%search-list-end? lists)
+          (if (%search-list-end? lists "pair-fold")
               acc
               (let ((next (%cdrs lists)))
                 (loop next (apply proc (append lists (list acc))))))))))
@@ -2567,14 +2732,14 @@
             ; proc runs, as the recursive form did), then fold right-to-left
             ; in constant stack depth.
             (let collect ((tail lst) (pairs '()))
-              (if (if (pair? tail) #f (null-list? tail))
+              (if (if (pair? tail) #f (%null-list? tail "pair-fold-right"))
                   (let loop ((pairs pairs) (acc init))
                     (if (null? pairs)
                         acc
                         (loop (cdr pairs) (proc (car pairs) acc))))
                   (collect (cdr tail) (cons tail pairs))))
             (let collect ((lists (cons lst more-lists)) (tuples '()))
-              (if (%search-list-end? lists)
+              (if (%search-list-end? lists "pair-fold-right")
                   (let loop ((tuples tuples) (acc init))
                     (if (null? tuples)
                         acc
@@ -2629,6 +2794,7 @@
       '()
       (begin
         (%require-circular-lists "append-map" (cons lst lsts))
+        (if (null? lsts) (%require-proper-list "append-map" lst))
         (concatenate (apply map proc lst lsts)))))
 
 ; append-map! - map then destructively append the resulting lists.
@@ -2637,6 +2803,7 @@
       '()
       (begin
         (%require-circular-lists "append-map!" (cons lst lsts))
+        (if (null? lsts) (%require-proper-list "append-map!" lst))
         (concatenate! (apply map proc lst lsts)))))
 
 ; filter-map - map and filter in one pass over one or more lists.
@@ -2650,9 +2817,9 @@
               (if (pair? l)
                   (let ((result (proc (car l))))
                     (loop (cdr l) (if result (cons result acc) acc)))
-                  (begin (null-list? l) (reverse acc))))
+                  (begin (%null-list? l "filter-map") (reverse acc))))
         (let loop ((lists (cons lst more-lists)) (acc '()))
-          (if (%search-list-end? lists)
+          (if (%search-list-end? lists #f)
               (reverse acc)
               (let ((next (%cdrs lists)))
                 (let ((result (apply proc (%cars lists))))
@@ -2667,7 +2834,7 @@
       (begin
         (%require-circular-lists "pair-for-each" (cons lst more-lists))
         (let loop ((lists (cons lst more-lists)))
-          (if (not (%search-list-end? lists))
+          (if (not (%search-list-end? lists "pair-for-each"))
               (let ((next (%cdrs lists)))
                 ; Capture successors before the callback: SRFI-1 permits the
                 ; callback to mutate the pairs it receives, without changing
@@ -2683,7 +2850,7 @@
 (define (find-tail pred lst)
   (let loop ((rest lst))
     (cond ((null? rest) #f)
-          ((not (pair? rest)) (%wrong-type "find-tail" lst))
+          ((not (pair? rest)) (%wrong-type "find-tail" rest))
           ((pred (car rest)) rest)
           (else (loop (cdr rest))))))
 
@@ -2692,11 +2859,11 @@
   (if (null? more-lists)
       (let loop ((rest lst) (i 0))
         (cond ((null? rest) #f)
-              ((not (pair? rest)) (%wrong-type "list-index" lst))
+              ((not (pair? rest)) (%wrong-type "list-index" rest))
               ((pred (car rest)) i)
               (else (loop (cdr rest) (+ i 1)))))
       (let loop ((lists (cons lst more-lists)) (i 0))
-        (if (%search-list-end? lists)
+        (if (%search-list-end? lists "list-index")
             #f
             (let ((next (%cdrs lists)))
               (if (apply pred (%cars lists))
@@ -2749,7 +2916,8 @@
       (let ((eq (%require-procedure
                  "delete"
                  (if (null? maybe-eq) equal? (car maybe-eq)))))
-        (filter (lambda (y) (not (eq x y))) lst))))
+        (filter (lambda (y) (not (eq x y)))
+                (%require-proper-list "delete" lst)))))
 
 ; delete-duplicates - remove duplicate elements
 (define %delete-duplicates-equal? equal?)
@@ -2795,8 +2963,12 @@
 
 ; alist-copy - shallow copy of alist
 (define (alist-copy alist)
-  (%require-proper-list "alist-copy" alist)
-  (map (lambda (pair) (cons (car pair) (cdr pair))) alist))
+  (let loop ((rest alist) (acc '()))
+    (cond ((null? rest) (reverse! acc))
+          ; MIT names the part of the list whose car is not a pair.
+          ((not (and (pair? rest) (pair? (car rest))))
+           (%wrong-type "alist-copy" (if (pair? rest) rest (%list-end alist))))
+          (else (loop (cdr rest) (cons (cons (caar rest) (cdar rest)) acc))))))
 
 ; alist-delete - remove entries matching key
 (define (alist-delete key alist . maybe-eq)
@@ -2870,7 +3042,7 @@
                  (loop (cdr lists)))))))
 
 (define (lset-adjoin elt= list . elts)
-  (%require-proper-list "lset-adjoin" list)
+  (%require-proper-list "member" list)   ; as MIT reports it
   (let loop ((elts elts) (result list))
     (if (null? elts)
         result
@@ -2925,14 +3097,21 @@
 
 (define (lset-xor elt= . lists)
   (%lset-require-lists "lset-xor" lists)
-  (let loop ((lists lists) (result '()))
-    (if (null? lists)
-        result
-        (if (null? result)
-            (loop (cdr lists) (list-copy (car lists)))
-            (let ((left (lset-difference elt= result (car lists)))
-                  (right (lset-difference elt= (car lists) result)))
-              (loop (cdr lists) (append (reverse left) right)))))))
+  ; The SRFI-1 reference implementation, whose result order MIT's matches.
+  (reduce (lambda (b a)
+            (call-with-values
+              (lambda () (lset-diff+intersection elt= a b))
+              (lambda (a-b a-int-b)
+                (cond ((null? a-b) (lset-difference elt= b a))
+                      ((null? a-int-b) (append b a))
+                      (else (fold (lambda (xb ans)
+                                    (if (member xb a-int-b elt=)
+                                        ans
+                                        (cons xb ans)))
+                                  (lset-difference elt= a b)
+                                  b))))))
+          '()
+          lists))
 
 (define (lset-diff+intersection elt= first . rest)
   (%require-proper-list "lset-diff+intersection" first)
@@ -2958,11 +3137,8 @@
   (cond ((= n 0) '())
         (else
          (let ((tail (drop lst (- n 1))))
-           (if (not (pair? tail))
-               (error "take!: list is shorter than requested count")
-               (begin
-                 (set-cdr! tail '())
-                 lst))))))
+           (set-cdr! tail '())   ; a short list fails here, as MIT's does
+           lst))))
 
 ; drop-right! - destructive version of drop-right
 (define (drop-right! lst n)
@@ -2970,7 +3146,7 @@
   (%require-nonnegative-integer "drop-right!" n)
   (let ((len (count-pairs lst)))
     (if (> n len)
-        (error "drop-right!: list is shorter than requested count")
+        (cdr (%list-end lst))    ; fails as MIT's does
         (take! lst (- len n)))))
 
 ; split-at! - destructive version of split-at
@@ -2978,12 +3154,10 @@
   (%require-nonnegative-integer "split-at!" n)
   (if (= n 0)
       (values '() lst)
-      (let ((tail (drop lst (- n 1))))
-        (if (not (pair? tail))
-            (error "split-at!: list is shorter than requested count")
-            (let ((rest (cdr tail)))
-              (set-cdr! tail '())
-              (values lst rest))))))
+      (let* ((tail (drop lst (- n 1)))
+             (rest (cdr tail)))   ; a short list fails here, as MIT's does
+        (set-cdr! tail '())
+        (values lst rest))))
 
 ; append! - destructive append. Every argument but the last must be a
 ; finite list; a dotted prefix is permitted and its terminal tail is
@@ -2998,6 +3172,8 @@
         (if (pair? (cdr rest))
             (begin
               (%require-finite-list "append!" (car rest))
+              (if (not (or (pair? (car rest)) (null? (car rest))))
+                  (%wrong-type "append!" (car rest)))
               (validate (cdr rest)))))
       lists)
   ; Remember the last pair of the result so each argument is walked once.
@@ -3030,7 +3206,7 @@
 
 ; reverse! - destructive reverse
 (define (reverse! lst)
-  (%require-proper-list "reverse!" lst)
+  (%require-proper-list "append-reverse!" lst)   ; as MIT names it
   (let loop ((prev '()) (curr lst))
     (if (null? curr)
         prev
@@ -3160,7 +3336,8 @@
       (let ((eq (%require-procedure
                  "delete!"
                  (if (null? maybe-eq) equal? (car maybe-eq)))))
-        (filter! (lambda (y) (not (eq x y))) lst))))
+        (filter! (lambda (y) (not (eq x y)))
+                 (%require-proper-list "delete!" lst)))))
 
 ; delete-duplicates! - destructive delete-duplicates
 ; These keys cannot contain a reference to a pair that this operation rewires.
@@ -3982,10 +4159,12 @@
 (define (stable-sort sequence less? . maybe-key)
   (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "stable-sort: too many arguments"))
-  (if (vector? sequence)
-      (list->vector (apply list-sort less? (vector->list sequence)
-                           maybe-key))
-      (apply list-sort less? sequence maybe-key)))
+  (cond ((vector? sequence)
+         (list->vector (apply list-sort less? (vector->list sequence)
+                              maybe-key)))
+        ((list? sequence) (apply list-sort less? sequence maybe-key))
+        ; MIT converts a list to a vector first, and reports it there.
+        (else (list->vector sequence))))
 
 (define sort stable-sort)
 
@@ -5025,7 +5204,7 @@
 (define (ucs-range->char-set lower upper . args)
   (if (or (not (integer? lower)) (not (exact? lower)) (< lower 0)
           (not (integer? upper)) (not (exact? upper)) (< upper lower))
-      (error "ucs-range->char-set: invalid range"))
+      (%bad-range "ucs-range->char-set" lower))
   (if (> (length args) 2)
       (error "ucs-range->char-set: too many arguments"))
   (let ((error? (if (null? args) #f (car args)))
@@ -5752,12 +5931,11 @@
 
 (define (%require-vector-range who vec start end)
   (if (not (vector? vec))
-      (error (string-append who ": expected vector")))
-  (%require-nonnegative-integer who start)
-  (%require-nonnegative-integer who end)
-  (let ((len (vector-length vec)))
-    (if (or (> start end) (> end len))
-        (error (string-append who ": invalid vector range"))))
+      (%wrong-type who vec))
+  (%require-vector-index who start)
+  (%require-vector-index who end)
+  (if (> end (vector-length vec)) (%bad-range who end))
+  (if (> start end) (%bad-range who start))
   #t)
 
 (define (vector-copy vec . rest)
@@ -5781,14 +5959,12 @@
                                                  0))))
     (%require-vector-range "vector-copy!" from start end)
     (if (not (vector? to))
-        (error "vector-copy!: expected destination vector"))
-    (%require-nonnegative-integer "vector-copy!" at)
+        (%wrong-type "vector-copy!" to))
+    (%require-vector-index "vector-copy!" at)
     (let* ((len (- end start))
            (to-len (vector-length to)))
-      (if (> at to-len)
-          (error "vector-copy!: destination index out of bounds"))
-      (if (> len (- to-len at))
-          (error "vector-copy!: destination too short"))
+      (if (or (> at to-len) (> len (- to-len at)))
+          (%bad-range "vector-copy!" at))
       (%vector-copy-range! to at from start end))))
 
 (define (vector-append . vecs)
@@ -6459,12 +6635,8 @@
 
 (define (%require-string-range who str start end)
   (if (not (string? str))
-      (error (string-append who ": expected string")))
-  (%require-nonnegative-integer who start)
-  (%require-nonnegative-integer who end)
-  (let ((len (string-length str)))
-    (if (or (> start end) (> end len))
-        (error (string-append who ": invalid string range"))))
+      (%wrong-type who str))
+  (%require-index-range who start end (string-length str))
   #t)
 
 (define (string-copy! to at from . rest)
@@ -6476,17 +6648,14 @@
                   (if (string? from) (string-length from) 0))))
     (%require-string-range "string-copy!" from start end)
     (if (not (string? to))
-        (error "string-copy!: expected destination string"))
-    ; Force the destination mutability check even when count is zero.  The
-    ; empty fill is a no-op for mutable strings and avoids silently accepting
-    ; an immutable destination when the copy loop has no iterations.
-    (string-fill! to #\space 0 0)
+        (%wrong-type "string-copy!" to))
     (%require-nonnegative-integer "string-copy!" at)
     (let ((count (- end start)))
-      (if (> at (string-length to))
-          (error "string-copy!: destination index out of bounds"))
-      (if (> count (- (string-length to) at))
-          (error "string-copy!: destination too short"))
+      (if (or (> at (string-length to))
+              (> count (- (string-length to) at)))
+          (%bad-range "string-copy!" at))
+      ; %string-copy-range! rejects an immutable destination even when
+      ; nothing is copied, after these range checks, as MIT orders them.
       (%string-copy-range! to at from start end))))
 
 ;;; ============================================================================
@@ -6794,7 +6963,7 @@
       (error "char->digit: too many arguments"))
   (let ((radix (if (null? maybe-radix) 10 (car maybe-radix))))
     (if (or (not (exact-integer? radix)) (< radix 2) (> radix 36))
-        (error "char->digit: radix must be an exact integer in [2,36]"))
+        (%wrong-type "char->digit" radix))
     (let* ((code (char->integer ch))
            (digit (cond ((< code 48) #f)
                         ((<= code 57) (- code 48))          ; 0-9
@@ -6812,10 +6981,10 @@
   (let ((radix (if (null? maybe-radix) 10 (car maybe-radix))))
     (if (or (not (integer? radix)) (not (exact? radix))
             (< radix 2) (> radix 36))
-        (error "digit->char: radix must be an exact integer in [2,36]"))
-    (if (or (not (integer? digit)) (not (exact? digit))
-            (< digit 0) (>= digit radix))
-        (error "digit->char: digit out of range"))
+        (%wrong-type "digit->char" radix))
+    (%require-nonnegative-integer "digit->char" digit)
+    (if (>= digit radix)
+        (%bad-range "digit->char" digit))
     ; MIT/GNU Scheme produces lower-case letters for digits above 9.
     (integer->char
      (if (< digit 10)
@@ -6878,8 +7047,8 @@
                              16)))
                   (if (and code (integer? code) (exact? code))
                       (integer->char code)
-                      (error "name->char: invalid character name")))
-                (error "name->char: invalid character name"))))))
+                      (%bad-range "name->char" name)))
+                (%bad-range "name->char" name))))))
 
 ;;; ============================================================================
 ;;; Pathname/File Utilities
@@ -7292,10 +7461,10 @@
 ; fold-left - fold from the left with the accumulator first: (proc acc elt ...)
 ; over one or more lists, stopping at the shortest (MIT).
 (define (fold-left proc initial lst . more-lists)
-  (%require-circular-lists "fold-left" (cons lst more-lists))
+  (%require-circular-lists "fold" (cons lst more-lists))   ; as MIT names it
   (if (null? more-lists)
       (let loop ((lst lst) (acc initial))
-        (if (if (pair? lst) #f (null-list? lst))
+        (if (if (pair? lst) #f (%null-list? lst "fold"))
             acc
             (let ((next (proc acc (car lst))))
               (loop (cdr lst) next))))
@@ -7304,16 +7473,17 @@
             (if (and (pair? a) (pair? b))
                 (let ((next (proc acc (car a) (car b))))
                   (loop (cdr a) (cdr b) next))
-                (begin (null-list? a) (null-list? b) acc)))
+                (begin (%null-list? a "fold") (%null-list? b "fold") acc)))
           (let loop ((lists (cons lst more-lists)) (acc initial))
-            (if (%fold-list-end? lists)
+            (if (%fold-list-end? lists "fold")
                 acc
                 (let ((next (apply proc acc (%cars lists))))
                   (loop (%cdrs lists) next)))))))
 
 ; reduce-left - left-associative reduce: (((a b) c) d); initial only for ().
 (define (reduce-left proc initial lst)
-  (%require-proper-list "reduce-left" lst)
+  (if (not (list? lst))
+      (%wrong-type "reduce-left" lst))   ; the whole list, as MIT reports it
   (if (null? lst)
       initial
       (fold-left proc (car lst) (cdr lst))))
@@ -7323,15 +7493,16 @@
 ; applying the predicate, so a dotted final tail remains an error even when
 ; the last element would otherwise decide the result.
 (define (%mit-quantify items predicate exists?)
-  (let loop ((rest items))
-    (if (if (pair? rest) #f (null-list? rest))
-        (not exists?)
-        (let ((next (cdr rest)))
-          (if (if (pair? next) #f (null-list? next))
-              (predicate (car rest))
-              (if exists?
-                  (or (predicate (car rest)) (loop next))
-                  (and (predicate (car rest)) (loop next))))))))
+  (let ((who (if exists? "any" "every")))   ; the names MIT reports
+    (let loop ((rest items))
+      (if (if (pair? rest) #f (%null-list? rest who))
+          (not exists?)
+          (let ((next (cdr rest)))
+            (if (if (pair? next) #f (%null-list? next who))
+                (predicate (car rest))
+                (if exists?
+                    (or (predicate (car rest)) (loop next))
+                    (and (predicate (car rest)) (loop next)))))))))
 
 (define (there-exists? items predicate)
   (%mit-quantify items predicate #t))
@@ -7339,34 +7510,35 @@
 (define (for-all? items predicate)
   (%mit-quantify items predicate #f))
 
-(define (%list-head who lst k)
+; MIT's list-head and sublist are take and drop, and report their errors
+; under those names; a list that runs out fails in car or cdr.
+(define (%list-head lst k)
   (let loop ((lst lst) (k k) (acc '()))
-    (cond ((= k 0) (reverse! acc))
-          ((pair? lst) (loop (cdr lst) (- k 1) (cons (car lst) acc)))
-          (else
-           (error (string-append who
-                                 ": list is shorter than requested count"))))))
+    (if (= k 0)
+        (reverse! acc)
+        (let ((item (car lst)))
+          (loop (cdr lst) (- k 1) (cons item acc))))))
 
 ; list-head - a fresh list of the first k elements (only those are visited)
 (define (list-head lst k)
-  (%require-nonnegative-integer "list-head" k)
-  (%list-head "list-head" lst k))
+  (%require-nonnegative-integer "take" k)
+  (%list-head lst k))
 
 ; sublist - the elements of list from index start up to (not including) end
 (define (sublist lst start end)
-  (%require-nonnegative-integer "sublist" start)
-  (%require-nonnegative-integer "sublist" end)
+  (%require-nonnegative-integer "drop" start)
+  (%require-nonnegative-integer "take" end)
   (if (> start end)
-      (error "sublist: start index is greater than end index"))
+      (%wrong-type "take" (- end start)))
   (let loop ((lst lst) (i start))
-    (cond ((= i 0) (%list-head "sublist" lst (- end start)))
-          ((pair? lst) (loop (cdr lst) (- i 1)))
-          (else (error "sublist: list is shorter than requested count")))))
+    (if (= i 0)
+        (%list-head lst (- end start))
+        (loop (cdr lst) (- i 1)))))
 
 ; except-last-pair - a fresh copy of a non-empty list without its last pair
 (define (except-last-pair lst)
   (if (not (pair? lst))
-      (error "except-last-pair: expected non-empty list"))
+      (%wrong-type "except-last-pair" lst))
   (%require-finite-list "except-last-pair" lst)
   (let loop ((lst lst) (acc '()))
     (if (pair? (cdr lst))
@@ -7376,7 +7548,7 @@
 ; except-last-pair! - the same, by cutting the list before its last pair
 (define (except-last-pair! lst)
   (if (not (pair? lst))
-      (error "except-last-pair!: expected non-empty list"))
+      (%wrong-type "except-last-pair!" lst))
   (%require-finite-list "except-last-pair!" lst)
   (if (pair? (cdr lst))
       (let loop ((prev lst))
@@ -7388,7 +7560,7 @@
       '()))
 
 (define (make-initialized-list n init-proc)
-  (%require-nonnegative-integer "make-initialized-list" n)
+  (%require-nonnegative-integer "list-tabulate" n)   ; as MIT names it
   (list-tabulate n init-proc))
 
 ; list-of-type? / vector-of-type? - is object a list (vector) whose every
@@ -7411,8 +7583,9 @@
 ; Association-list deletion. Like MIT, the whole alist is validated, and the
 ; non-destructive forms always return a fresh list.
 (define (%require-alist who alist)
+  (%require-proper-list who alist)
   (if (not (list-of-type? alist pair?))
-      (error (string-append who ": expected association list"))))
+      (%wrong-type who alist)))
 
 (define (%del-ass who same? key alist)
   (%require-alist who alist)
@@ -7445,7 +7618,7 @@
 ;;; --- Vectors ----------------------------------------------------------------
 
 (define (make-initialized-vector n initialization)
-  (%require-nonnegative-integer "make-initialized-vector" n)
+  (%require-vector-index "make-initialized-vector" n)
   (let ((vec (make-vector n)))
     (let loop ((i 0))
       (if (= i n)
@@ -7478,37 +7651,33 @@
 
 (define (vector-tail vector start)
   (if (not (vector? vector))
-      (error "vector-tail: expected vector"))
+      (%wrong-type "vector-tail" vector))
   (subvector vector start (vector-length vector)))
 
 ; vector-grow - a new vector of length n holding vector's elements first
 (define (vector-grow vector n)
   (if (not (vector? vector))
-      (error "vector-grow: expected vector"))
-  (%require-nonnegative-integer "vector-grow" n)
+      (%wrong-type "vector-grow" vector))
+  (%require-vector-index "vector-grow" n)
   (let ((len (vector-length vector)))
     (if (< n len)
-        (error "vector-grow: new length is less than the vector's length"))
+        (%bad-range "vector-grow" n))
     (let ((new (make-vector n #f)))
       (%subvector-move-left! vector 0 len new 0)
       new)))
 
+; As MIT's, these fail in vector-ref on an empty vector or a non-vector.
 (define (vector-first vector)
-  (if (not (vector? vector))
-      (error "vector-first: expected vector"))
-  (if (= (vector-length vector) 0)
-      (error "vector-first: empty vector"))
   (vector-ref vector 0))
 
 (define (vector-last vector)
   (if (not (vector? vector))
-      (error "vector-last: expected vector"))
-  (if (= (vector-length vector) 0)
-      (error "vector-last: empty vector"))
+      (%wrong-type "vector-last" vector))
   (vector-ref vector (- (vector-length vector) 1)))
 
+; vector->list and vector-fill! report a bad range under these names, as MIT.
 (define (subvector->list vector start end)
-  (%require-vector-range "subvector->list" vector start end)
+  (if (not (vector? vector)) (%wrong-type "subvector->list" vector))
   (vector->list vector start end))
 
 ; MIT: fill string[start, end) with char.
@@ -7516,7 +7685,7 @@
   (string-fill! string char start end))
 
 (define (subvector-fill! vector start end value)
-  (%require-vector-range "subvector-fill!" vector start end)
+  (if (not (vector? vector)) (%wrong-type "subvector-fill!" vector))
   (vector-fill! vector value start end))
 
 (define (%subvector-move-left! from start end to at)
@@ -7536,10 +7705,10 @@
 (define (%require-subvector-move who from start end to at)
   (%require-vector-range who from start end)
   (if (not (vector? to))
-      (error (string-append who ": expected destination vector")))
-  (%require-nonnegative-integer who at)
+      (%wrong-type who to))
+  (%require-vector-index who at)
   (if (> (+ at (- end start)) (vector-length to))
-      (error (string-append who ": destination range out of bounds"))))
+      (%bad-range who at)))
 
 ; subvector-move-left! copies in ascending index order, subvector-move-right!
 ; in descending order; within one vector they differ when the ranges overlap.
@@ -7626,7 +7795,7 @@
     (if (> index 0)
         (begin
           (if (not (stream-pair? stream))
-              (error "stream-head: stream is shorter than requested count"))
+              (%bad-range "stream-head" index))   ; the count left, as MIT
           (loop (force (cdr stream)) (- index 1) (cons (car stream) acc)))
         (reverse acc))))
 
@@ -7636,7 +7805,7 @@
     (if (> index 0)
         (begin
           (if (not (stream-pair? stream))
-              (error "stream-tail: stream is shorter than requested count"))
+              (%bad-range "stream-tail" index))   ; the count left, as MIT
           (loop (force (cdr stream)) (- index 1)))
         stream)))
 
@@ -7888,13 +8057,8 @@
 (define (guarantee predicate object . caller)
   (if (predicate object)
       object
-      (error (string-append "The object " (write-to-string object)
-                            (if (pair? caller)
-                                (string-append ", passed as an argument to "
-                                               (write-to-string (car caller))
-                                               ",")
-                                "")
-                            " is not the correct type."))))
+      (error (%object-complaint object (if (pair? caller) (car caller) #f)
+                                "the correct type"))))
 
 ;;; --- Timing -----------------------------------------------------------------
 ;;; runtime (CPU seconds as a flonum) is a primitive. MIT's internal time
@@ -8546,6 +8710,12 @@
 (define (vector-eighth v) (vector-ref v 7))
 
 (define (bytevector-fill! bytevector fill . range)
+  (if (not (and (exact-integer? fill) (<= 0 fill 255)))
+      (error (string-append "The object " (write-to-string fill)
+                            ", passed as the second argument to bytevector-fill!, is not "
+                            (if (exact-integer? fill)
+                                "in the correct range."
+                                "the correct type."))))
   (let ((end (if (and (pair? range) (pair? (cdr range))) (cadr range) (bytevector-length bytevector))))
     (do ((i (if (pair? range) (car range) 0) (+ i 1))) ((>= i end))
       (bytevector-u8-set! bytevector i fill))))
@@ -8672,6 +8842,148 @@
                              expected)
                             "the correct type")
                         ".")))
+
+;; MIT's other error signallers, in the same words. caller, when given, names
+;; the procedure to blame (see %argument-error-caller).
+(define (error:datum-out-of-range object #!optional caller)
+  (error:bad-range-argument object (if (default-object? caller) #f caller)))
+
+(define (error:wrong-type-datum object expected)
+  (error:wrong-type-argument object expected #f))
+
+(define (error:not-a predicate object #!optional caller)
+  (error:wrong-type-argument object #f
+                             (if (default-object? caller) #f caller)))
+
+(define (error:divide-by-zero operator #!optional operands)
+  (error (string-append "Division by zero signalled by "
+                        (if (symbol? operator)
+                            (symbol->string operator)
+                            (write-to-string operator))
+                        ".")))
+
+; MIT's ignore-errors: thunk's value, or the condition object of an error it
+; signals. Vesper has no condition to wrap any other raised object in, so
+; that is raised on.
+(define (ignore-errors thunk)
+  (call-with-current-continuation
+    (lambda (k)
+      (with-exception-handler
+        (lambda (e)
+          (if (error-object? e) (k e) (raise-continuable e)))
+        thunk))))
+
+;; MIT list operations specialized to eq? and eqv?.
+(define (delq item lst)
+  (%require-proper-list "delq" lst)
+  (remove (lambda (x) (eq? item x)) lst))
+(define (delv item lst)
+  (%require-proper-list "delv" lst)
+  (remove (lambda (x) (eqv? item x)) lst))
+(define (delq! item lst)
+  (%require-proper-list "delq!" lst)
+  (remove! (lambda (x) (eq? item x)) lst))
+(define (delv! item lst)
+  (%require-proper-list "delv!" lst)
+  (remove! (lambda (x) (eqv? item x)) lst))
+
+; MIT's procedure makers: deletor is list-deletor or list-deletor!, which
+; turns a predicate into a procedure that deletes what it accepts.
+(define (delete-member-procedure deletor predicate)
+  (lambda (item lst)
+    ((deletor (lambda (x) (predicate item x))) lst)))
+
+(define (delete-association-procedure deletor predicate selector)
+  (lambda (key alist)
+    ((deletor (lambda (entry) (predicate (selector entry) key))) alist)))
+
+(define (association-procedure predicate selector #!optional caller)
+  (lambda (key items)
+    (let loop ((rest items))
+      (cond ((pair? rest)
+             (if (predicate (selector (car rest)) key)
+                 (car rest)
+                 (loop (cdr rest))))
+            ((null? rest) #f)
+            (else (error (%object-complaint items #f "the correct type")))))))
+
+(define (add-member-procedure predicate #!optional caller)
+  (lambda (item lst)
+    (let loop ((rest lst))
+      (cond ((pair? rest)
+             (if (predicate item (car rest)) lst (loop (cdr rest))))
+            ((null? rest) (cons item lst))
+            ; MIT names the improper tail, and no procedure.
+            (else (error (%object-complaint rest #f "the correct type")))))))
+
+(define (reverse* lst tail)
+  (append-reverse lst tail))
+
+; cons-last! - add item to the end of lst, destructively; the result is lst
+; (or a new list, for an empty one).
+(define (cons-last! item lst)
+  (cond ((pair? lst) (set-cdr! (last-pair lst) (list item)) lst)
+        ((null? lst) (list item))
+        (else (%wrong-type "cons-last!" lst))))
+
+(define (char-set-empty? char-set)
+  (= (char-set-size char-set) 0))
+
+; MIT's argument order: the set, then the character.
+(define (char-set-member? char-set char)
+  (char-in-set? char char-set))
+
+;; Unsigned 16- and 32-bit bytevector access, little- and big-endian.
+; MIT's check of the index of a size-byte field: anything but an exact
+; integer with the field inside the bytevector is out of range under the
+; ref procedure (even for a set!). A negative index gets past it, to be
+; reported by bytevector-u8-ref or bytevector-u8-set!.
+(define (%bytevector-uint-index who bytevector index size)
+  (if (not (and (exact-integer? index)
+                (<= (+ index size) (bytevector-length bytevector))))
+      (%bad-range who index)))
+
+(define (%bytevector-uint-ref who bytevector index size big-endian?)
+  (%bytevector-uint-index who bytevector index size)
+  (let loop ((k 0) (value 0))
+    (if (= k size)
+        value
+        (loop (+ k 1)
+              (+ (* value 256)
+                 (bytevector-u8-ref bytevector
+                                    (+ index (if big-endian? k (- size 1 k)))))))))
+
+(define (%bytevector-uint-set! who bytevector index value size big-endian?)
+  (%bytevector-uint-index
+   (string-append (substring who 0 (- (string-length who) 5)) "-ref")
+   bytevector index size)
+  (if (not (and (exact-nonnegative-integer? value)
+                (< value (expt 256 size))))
+      (%wrong-type who value))
+  (let loop ((k 0) (value value))
+    (if (< k size)
+        (begin
+          (bytevector-u8-set! bytevector
+                              (+ index (if big-endian? (- size 1 k) k))
+                              (remainder value 256))
+          (loop (+ k 1) (quotient value 256))))))
+
+(define (bytevector-u16le-ref bv index)
+  (%bytevector-uint-ref "bytevector-u16le-ref" bv index 2 #f))
+(define (bytevector-u16be-ref bv index)
+  (%bytevector-uint-ref "bytevector-u16be-ref" bv index 2 #t))
+(define (bytevector-u32le-ref bv index)
+  (%bytevector-uint-ref "bytevector-u32le-ref" bv index 4 #f))
+(define (bytevector-u32be-ref bv index)
+  (%bytevector-uint-ref "bytevector-u32be-ref" bv index 4 #t))
+(define (bytevector-u16le-set! bv index value)
+  (%bytevector-uint-set! "bytevector-u16le-set!" bv index value 2 #f))
+(define (bytevector-u16be-set! bv index value)
+  (%bytevector-uint-set! "bytevector-u16be-set!" bv index value 2 #t))
+(define (bytevector-u32le-set! bv index value)
+  (%bytevector-uint-set! "bytevector-u32le-set!" bv index value 4 #f))
+(define (bytevector-u32be-set! bv index value)
+  (%bytevector-uint-set! "bytevector-u32be-set!" bv index value 4 #t))
 
 ; MIT fixnum, integer and flonum operator families, as aliases of the generic ones.
 (define fix:+ +)

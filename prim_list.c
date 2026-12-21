@@ -374,14 +374,14 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
                             bool assoc, const char *name)
 {
     kind = effective_match(kind, key);
-    unsigned list_arg = lst;
     unsigned checkpoint = lst;
     unsigned steps = 0, limit = 1;
     while (IS_PAIR(lst)) {
         unsigned x = car(lst);
         if (assoc) {
             if (!IS_PAIR(x)) {
-                error_wrong_type(list_arg, 0, name);
+                // As MIT: the part of the list whose car is not a pair.
+                error_wrong_type(lst, 0, name);
                 return TOK_ERROR;
             }
             if (keys_match(kind, key, car(x)))
@@ -401,7 +401,7 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
         }
     }
     if (lst) {
-        error_wrong_type(list_arg, 0, name);
+        error_wrong_type(lst, 0, name); // the improper tail, as MIT reports
         return TOK_ERROR;
     }
     return CELL_ATOM_FALSE;

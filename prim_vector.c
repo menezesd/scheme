@@ -54,24 +54,44 @@ static unsigned make_filled_vector(unsigned len_arg, unsigned fill,
     return make_vector((unsigned)len64, fill);
 }
 
+// One optional index argument of vector_range: out of range, as MIT says,
+// unless it is not an integer at all.
+static bool vector_range_index(unsigned arg, int64_t *out, int64_t limit,
+                               unsigned argpos, const char *who)
+{
+    if (!exact_int64_value(arg, out)) {
+        if (IS_BIGNUM(arg))
+            error_bad_range(arg, argpos, who);
+        else
+            error_wrong_type(arg, argpos, who);
+        return false;
+    }
+    if (*out < 0 || *out > limit) {
+        error_bad_range(arg, argpos, who);
+        return false;
+    }
+    return true;
+}
+
 // Parse optional start/end arguments (argv[first], argv[first+1]) against
-// the vector's length, defaulting to the full range
+// the vector's length, defaulting to the full range. A bad one is reported
+// as MIT reports it: as argument start_pos (start) or start_pos + 1 (end) of
+// who, the subvector procedure MIT implements the operation with (start_pos
+// 0: "an argument" for both).
 static bool vector_range(unsigned argc, unsigned *argv, unsigned first,
                          unsigned vec, int64_t *start, int64_t *end,
-                         const char *name)
+                         const char *who, unsigned start_pos)
 {
     unsigned len = vector_len(vec);
     *start = 0;
     *end = len;
-    if (argc > first && !expect_nonneg_int64(argv[first], start, name))
-        return false;
     if (argc > first + 1 &&
-        !expect_nonneg_int64(argv[first + 1], end, name))
+        !vector_range_index(argv[first + 1], end, len,
+                            start_pos ? start_pos + 1 : 0, who))
         return false;
-    if (*start > *end || *end > len) {
-        show_error("%s: invalid range", name);
+    if (argc > first &&
+        !vector_range_index(argv[first], start, *end, start_pos, who))
         return false;
-    }
     return true;
 }
 
@@ -94,13 +114,13 @@ static unsigned copy_vector_range(unsigned argc, unsigned *argv)
     unsigned to = argv[0], from = argv[2];
     int64_t at, start, end;
     if (!require_vector_arg(from, 3, name) ||
-        !vector_range(argc, argv, 3, from, &start, &end, name) ||
+        !vector_range(argc, argv, 3, from, &start, &end, name, 4) ||
         !require_vector_arg(to, 1, name) ||
         !expect_nonneg_int64(argv[1], &at, name))
         return TOK_ERROR;
     int64_t count = end - start;
     if (at > vector_len(to) || count > vector_len(to) - at) {
-        show_error("%s: destination range out of bounds", name);
+        error_bad_range(argv[1], 2, name);
         return TOK_ERROR;
     }
     if (!count || (to == from && at == start))
@@ -147,7 +167,7 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
         unsigned vec = argv[0];
         int64_t start, end;
         if (!require_vector(vec, "vector-copy") ||
-            !vector_range(argc, argv, 1, vec, &start, &end, "vector-copy"))
+            !vector_range(argc, argv, 1, vec, &start, &end, "vector-copy", 0))
             return TOK_ERROR;
         return make_vector_slice(vec, (unsigned)start, (unsigned)end);
     }
@@ -182,7 +202,8 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
         if (!require_vector(vec, "vector-fill!"))
             return TOK_ERROR;
         int64_t start, end;
-        if (!vector_range(argc, argv, 2, vec, &start, &end, "vector-fill!"))
+        if (!vector_range(argc, argv, 2, vec, &start, &end,
+                          "subvector-fill!", 2))
             return TOK_ERROR;
         if (argv[1])
             vector_fill_range(vec, (unsigned)start, (unsigned)end, argv[1]);
@@ -199,7 +220,8 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
         if (!require_vector(vec, "vector->list"))
             return TOK_ERROR;
         int64_t start, end;
-        if (!vector_range(argc, argv, 1, vec, &start, &end, "vector->list"))
+        if (!vector_range(argc, argv, 1, vec, &start, &end,
+                          "subvector->list", 2))
             return TOK_ERROR;
         return make_list_from_vector(vec, start, end);
     }

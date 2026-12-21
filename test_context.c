@@ -5102,7 +5102,7 @@ TEST(vm_set_and_set_void_preserve_stack_effects)
     ASSERT_EQ(result, ctx.atom_false); // set! returns the previous value
     ASSERT(deep_equal(lookup(sym, env), MAKE_FIXNUM(42)));
     ASSERT_EQ(vm_run(&vm, code, empty_environment()), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error, "VM error: unbound variable in set!");
+    ASSERT_STR_EQ(ctx.last_error, "VM error: Unbound variable: vm-set-test");
     ASSERT_EQ(vm.sp, 0);
     vm_free(&vm);
     code_free(code);
@@ -7375,37 +7375,55 @@ TEST(primitive_table_names_are_bound)
     PASS();
 }
 
-// apply_primitive_argv rejects a wrong argument count from the table, under
-// the primitive's error name and in the format the implementations used.
+// apply_primitive_argv rejects a wrong argument count from the table, in
+// MIT's words. The builtin's hash number depends on what was hashed before,
+// so only the text around it is checked.
+static bool arity_message_is(const char *name, const char *rest)
+{
+    char prefix[128], suffix[256];
+    snprintf(prefix, sizeof(prefix), "The procedure #[compiled-procedure ");
+    snprintf(suffix, sizeof(suffix), " (\"%s\") %s] has been called with %s",
+             name, name, rest);
+    const char *msg = ctx.last_error;
+    if (strncmp(msg, prefix, strlen(prefix)) != 0)
+        return false;
+    const char *tail = strstr(msg, suffix);
+    return tail && strlen(tail) == strlen(suffix);
+}
+
 TEST(primitive_arity_checked_from_table)
 {
     unsigned argv[8] = {0};
     ASSERT_EQ(apply_primitive_argv(PCAR, 0, argv), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error,
-                  "car: too few arguments (expected 1, got 0)");
+    ASSERT(arity_message_is(
+        "car", "0 arguments; it requires exactly 1 argument."));
     ASSERT_EQ(apply_primitive_argv(PCONS, 3, argv), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error,
-                  "cons: too many arguments (expected at most 2)");
+    ASSERT(arity_message_is(
+        "cons", "3 arguments; it requires exactly 2 arguments."));
     ASSERT_EQ(apply_primitive_argv(PMEMBER, 1, argv), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error,
-                  "member: too few arguments (expected 2, got 1)");
+    ASSERT(arity_message_is(
+        "%member", "1 argument; it requires exactly 2 arguments."));
     ASSERT_EQ(apply_primitive_argv(PRECORDTYPEP, 2, argv), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error,
-                  "record-type?: too many arguments (expected at most 1)");
+    ASSERT(arity_message_is(
+        "%record-type?", "2 arguments; it requires exactly 1 argument."));
     ASSERT_EQ(apply_primitive_argv(PVECSET, 2, argv), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error,
-                  "vector-set!: too few arguments (expected 3, got 2)");
-    // A primitive that reports its own count keeps its message.
+    ASSERT(arity_message_is(
+        "vector-set!", "2 arguments; it requires exactly 3 arguments."));
+    ASSERT_EQ(apply_primitive_argv(PNUM2STR, 3, argv), TOK_ERROR);
+    ASSERT(arity_message_is(
+        "number->string",
+        "3 arguments; it requires between 1 and 2 arguments."));
     ASSERT_EQ(apply_primitive_argv(PMINUS, 0, argv), TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error, "-: requires at least one argument");
+    ASSERT(arity_message_is("-",
+                            "0 arguments; it requires at least 1 argument."));
     // The engines check the control primitives' counts the same way.
     ASSERT(primitive_check_argc(PAPPLY, 1)); // MIT: (apply f) is (f)
     ASSERT(!primitive_check_argc(PAPPLY, 0));
-    ASSERT_STR_EQ(ctx.last_error,
-                  "apply: too few arguments (expected 1, got 0)");
+    ASSERT(arity_message_is(
+        "apply", "0 arguments; it requires at least 1 argument."));
     ASSERT(!primitive_check_argc(PINTERACTIONENV, 1));
-    ASSERT_STR_EQ(ctx.last_error, "interaction-environment: too many "
-                                  "arguments (expected at most 0)");
+    ASSERT(arity_message_is("interaction-environment",
+                            "1 argument; it requires exactly 0 arguments."));
     // ...and refuse to apply them as ordinary primitives.
     ASSERT_EQ(apply_primitive_argv(PEVAL, 2, argv), TOK_ERROR);
     ASSERT_STR_EQ(ctx.last_error, "eval: must be applied by the evaluator");

@@ -7,11 +7,22 @@
 unsigned apply_primitive(unsigned prim_id, unsigned args);
 unsigned apply_primitive_argv(unsigned prim_id, unsigned argc,
                               unsigned *argv);
+// Report calling primitive prim with argc arguments, which its
+// primitive_table.c entry does not accept, in MIT's words: "The procedure
+// #[compiled-procedure 17 ("car") car] has been called with 2 arguments; it
+// requires exactly 1 argument." Returns TOK_ERROR.
+unsigned primitive_arity_error(unsigned prim_id, unsigned argc);
+// Whether prim's primitive_table.c entry accepts argc arguments. The VM
+// compiler checks this before constant-folding a call: folding a call with
+// the wrong count would reach primitive_arity_error, whose message gives the
+// builtin its object-hash number, so code that is only compiled would use up
+// hash numbers that later printed procedures should get.
+bool primitive_accepts_argc(unsigned prim_id, unsigned argc);
 
 // Check argc against prim_id's primitive_table.c arity; on a mismatch set
-// ctx.last_error (naming the primitive) and return false. apply_primitive_argv
-// does this itself; the engines call it for the control primitives
-// (PRIM_SPECIAL) they apply without it.
+// ctx.last_error with primitive_arity_error's message and return false.
+// apply_primitive_argv does this itself; the engines call it for the control
+// primitives (PRIM_SPECIAL) they apply without it.
 bool primitive_check_argc(unsigned prim_id, unsigned argc);
 
 // Build a Scheme error object (a record of the stdlib's condition type with

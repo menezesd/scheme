@@ -146,9 +146,9 @@ static char *string_range_copy(unsigned argc, unsigned *argv, const char *name,
     }
     int64_t start = 0;
     int64_t end = (int64_t)char_len;
-    if (argc > 1 && !expect_nonneg_int64(argv[1], &start, name))
+    if (argc > 1 && !expect_index_fixnum(argv[1], &start, name))
         return NULL;
-    if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
+    if (argc > 2 && !expect_index_fixnum(argv[2], &end, name))
         return NULL;
     if (end < start || end > (int64_t)char_len) {
         error_bad_range_int(end > (int64_t)char_len ? end : start, 0, name);

@@ -8,8 +8,8 @@
 // To add a primitive: append its id to enum primitive_id (types.h) just
 // before PRIM_COUNT, append its entry at the end of this table, and add its
 // case to dispatch_primitive (primitives.c). apply_primitive_argv checks the
-// argument count against the entry before the case runs, reporting
-// "NAME: too few/many arguments ...", so the case needs no REQUIRE_ARGC and
+// argument count against the entry before the case runs, reporting it in
+// MIT's words (primitive_arity_error), so the case needs no REQUIRE_ARGC and
 // may index argv below min_args freely. ANY as max_args means no upper
 // bound. PRIM_AS gives the name errors use when it is not the bound name.
 // Flags (see primitive_table.h), or 0 for none:
@@ -39,9 +39,9 @@
 const primitive_info primitive_table[PRIM_COUNT] = {
     // Arithmetic
     [PPLUS] = PRIM("+", 0, ANY, FOLD | FIXNUM_ARGS),
-    [PMINUS] = PRIM("-", 1, ANY, FOLD | OWN_ARITY | FIXNUM_ARGS),
+    [PMINUS] = PRIM("-", 1, ANY, FOLD | FIXNUM_ARGS),
     [PTIMES] = PRIM("*", 0, ANY, FOLD | FIXNUM_ARGS),
-    [PDIV] = PRIM("/", 1, ANY, FOLD | OWN_ARITY | FIXNUM_ARGS),
+    [PDIV] = PRIM("/", 1, ANY, FOLD | FIXNUM_ARGS),
     [PMOD] = PRIM("modulo", 2, 2, FOLD | FIXNUM_ARGS),
     [PREMAINDER] = PRIM("remainder", 2, 2, FOLD | FIXNUM_ARGS),
     [PTRUNCATEDIVREM] = PRIM("truncate/", 2, 2, FIXNUM_ARGS),
@@ -186,16 +186,16 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PUTF8TOSTRING] = PRIM("utf8->string", 1, 3, FIXNUM_ARGS),
 
     // String comparisons
-    [PSTREQ] = PRIM("string=?", 2, ANY, OWN_ARITY),
-    [PSTRLT] = PRIM("string<?", 2, ANY, OWN_ARITY),
-    [PSTRGT] = PRIM("string>?", 2, ANY, OWN_ARITY),
-    [PSTRLE] = PRIM("string<=?", 2, ANY, OWN_ARITY),
-    [PSTRGE] = PRIM("string>=?", 2, ANY, OWN_ARITY),
-    [PSTREQI] = PRIM("string-ci=?", 2, ANY, OWN_ARITY),
-    [PSTRLTI] = PRIM("string-ci<?", 2, ANY, OWN_ARITY),
-    [PSTRGTI] = PRIM("string-ci>?", 2, ANY, OWN_ARITY),
-    [PSTRLEI] = PRIM("string-ci<=?", 2, ANY, OWN_ARITY),
-    [PSTRGEI] = PRIM("string-ci>=?", 2, ANY, OWN_ARITY),
+    [PSTREQ] = PRIM("string=?", 2, ANY, 0),
+    [PSTRLT] = PRIM("string<?", 2, ANY, 0),
+    [PSTRGT] = PRIM("string>?", 2, ANY, 0),
+    [PSTRLE] = PRIM("string<=?", 2, ANY, 0),
+    [PSTRGE] = PRIM("string>=?", 2, ANY, 0),
+    [PSTREQI] = PRIM("string-ci=?", 2, ANY, 0),
+    [PSTRLTI] = PRIM("string-ci<?", 2, ANY, 0),
+    [PSTRGTI] = PRIM("string-ci>?", 2, ANY, 0),
+    [PSTRLEI] = PRIM("string-ci<=?", 2, ANY, 0),
+    [PSTRGEI] = PRIM("string-ci>=?", 2, ANY, 0),
 
     // Character operations
     [PCHARCODE] = PRIM("char->integer", 1, 1, FOLD | FIXNUM_ARGS),
@@ -205,16 +205,16 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PCHARFOLD] = PRIM("char-foldcase", 1, 1, FIXNUM_ARGS),
 
     // Character comparisons
-    [PCHAREQ] = PRIM("char=?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARLT] = PRIM("char<?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARGT] = PRIM("char>?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARLE] = PRIM("char<=?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARGE] = PRIM("char>=?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHAREQI] = PRIM("char-ci=?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARLTI] = PRIM("char-ci<?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARGTI] = PRIM("char-ci>?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARLEI] = PRIM("char-ci<=?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
-    [PCHARGEI] = PRIM("char-ci>=?", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
+    [PCHAREQ] = PRIM("char=?", 2, ANY, FIXNUM_ARGS),
+    [PCHARLT] = PRIM("char<?", 2, ANY, FIXNUM_ARGS),
+    [PCHARGT] = PRIM("char>?", 2, ANY, FIXNUM_ARGS),
+    [PCHARLE] = PRIM("char<=?", 2, ANY, FIXNUM_ARGS),
+    [PCHARGE] = PRIM("char>=?", 2, ANY, FIXNUM_ARGS),
+    [PCHAREQI] = PRIM("char-ci=?", 2, ANY, FIXNUM_ARGS),
+    [PCHARLTI] = PRIM("char-ci<?", 2, ANY, FIXNUM_ARGS),
+    [PCHARGTI] = PRIM("char-ci>?", 2, ANY, FIXNUM_ARGS),
+    [PCHARLEI] = PRIM("char-ci<=?", 2, ANY, FIXNUM_ARGS),
+    [PCHARGEI] = PRIM("char-ci>=?", 2, ANY, FIXNUM_ARGS),
 
     // Character predicates
     [PCHARALPHA] = PRIM("char-alphabetic?", 1, 1, FIXNUM_ARGS),

@@ -265,10 +265,15 @@ static unsigned char_code_value(unsigned arg, const char *name)
 static unsigned integer_to_char_value(unsigned arg, const char *name)
 {
     int64_t code;
-    if (!expect_exact_int64(arg, &code, name))
+    if (!exact_int64_value(arg, &code)) {
+        if (IS_BIGNUM(arg))
+            error_bad_range(arg, 1, name);
+        else
+            error_wrong_type(arg, 1, name);
         return TOK_ERROR;
+    }
     if (!is_valid_unicode_scalar(code)) {
-        show_error("%s: code point out of range", name);
+        error_bad_range(arg, 1, name);
         return TOK_ERROR;
     }
     return make_char((int)code);

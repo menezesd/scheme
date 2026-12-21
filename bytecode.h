@@ -652,6 +652,11 @@ bool procedure_accepts(unsigned proc, unsigned argc);
 // "The procedure #[compound-procedure 12 f] has been called with 1 argument;
 // it requires exactly 2 arguments."
 void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc);
+// The same sentence for the procedure written as repr, which takes at least
+// min arguments and, when bounded, at most max ("exactly", "between ... and",
+// "at least"). primitive_arity_error uses it for a builtin it has no cell for.
+void format_arity_text(char *buf, size_t size, const char *repr,
+                       unsigned argc, unsigned min, unsigned max, bool bounded);
 // Append a procedure's lambda list, (name a b . rest) or (lambda (a b)), to
 // buf.
 void backtrace_lambda_label(char *buf, size_t size, const char *name,

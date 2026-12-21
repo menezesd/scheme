@@ -1409,9 +1409,16 @@ unsigned list_from_fixnum_progression(int64_t last, int64_t step, unsigned count
 
 unsigned list_reverse_copy(unsigned list)
 {
-    unsigned count;
-    if (!list_argument_length(list, &count, 0, "reverse"))
+    unsigned count, end;
+    if (!pair_chain_length_and_tail(list, &count, &end)) {
+        error_wrong_type(list, 0, "reverse");
         return TOK_ERROR;
+    }
+    if (end) {
+        // MIT's reverse is append-reverse, which reports the dotted tail.
+        error_wrong_type(end, 0, "append-reverse");
+        return TOK_ERROR;
+    }
     unsigned reversed = 0;
     unsigned cell = reserve_nursery_cells(count);
     if (cell) {
@@ -2442,7 +2449,7 @@ static unsigned concatenate_vectors(unsigned argc, unsigned *argv,
     for (unsigned i = 0; i < argc; i++) {
         unsigned vec = argv[i];
         if (!IS_VECTOR(vec) || !vector_data_well_formed(GET_VECTOR_PTR(vec))) {
-            show_error("vector-append: not a vector");
+            error_wrong_type(vec, 0, "vector-append");
             return TOK_ERROR;
         }
         unsigned len = GET_VECTOR_PTR(vec)->len;
@@ -2807,22 +2814,25 @@ static bool object_hash_by_cell(unsigned obj)
     }
 }
 
+unsigned primitive_hash_number(int64_t prim)
+{
+    if (prim < 0 || prim >= PRIM_COUNT)
+        return 0;
+    if (!builtin_hash_numbers) {
+        builtin_hash_numbers =
+            checked_calloc_array(PRIM_COUNT, sizeof(unsigned));
+        if (!builtin_hash_numbers)
+            return 0;
+    }
+    if (!builtin_hash_numbers[prim])
+        builtin_hash_numbers[prim] = next_object_hash++;
+    return builtin_hash_numbers[prim];
+}
+
 unsigned object_hash_number(unsigned obj)
 {
-    if (IS_BUILTIN(obj)) {
-        int64_t prim = CELL_ID(obj);
-        if (prim < 0 || prim >= PRIM_COUNT)
-            return 0;
-        if (!builtin_hash_numbers) {
-            builtin_hash_numbers =
-                checked_calloc_array(PRIM_COUNT, sizeof(unsigned));
-            if (!builtin_hash_numbers)
-                return 0;
-        }
-        if (!builtin_hash_numbers[prim])
-            builtin_hash_numbers[prim] = next_object_hash++;
-        return builtin_hash_numbers[prim];
-    }
+    if (IS_BUILTIN(obj))
+        return primitive_hash_number(CELL_ID(obj));
     if (object_hash_by_cell(obj)) {
         uint64_t number;
         if (weak_cell_map_get(&object_hash_cells, obj, &number))
@@ -3144,6 +3154,30 @@ bool list_argument_length(unsigned lst, unsigned *len_out, unsigned argpos,
     if (len_out)
         *len_out = len;
     return true;
+}
+
+bool apply_arg_list_checked(unsigned last, unsigned *len_out, bool *dotted)
+{
+    unsigned len, tail;
+    *dotted = false;
+    if (!walk_pair_chain(last, &tail, &len, NULL)) {
+        error_bad_range(last, 2, "apply"); // as MIT reports it
+        return false;
+    }
+    if (tail) {
+        *dotted = true;
+        return false;
+    }
+    if (len_out)
+        *len_out = len;
+    return true;
+}
+
+void show_apply_improper_list(unsigned all_args)
+{
+    char repr[512];
+    format_object_repr(repr, sizeof(repr), all_args);
+    show_error("apply: Improper argument list %s", repr);
 }
 
 bool list_length_checked(unsigned lst, unsigned *len_out, const char *name)
@@ -3591,9 +3625,12 @@ static void copy_pair_spine(unsigned *head, unsigned *tail, unsigned list,
 bool list_append_copy(unsigned *head, unsigned *tail, unsigned list,
                       const char *name)
 {
-    unsigned count;
-    if (!list_argument_length(list, &count, 0, name))
+    unsigned count, end;
+    if (!walk_pair_chain(list, &end, &count, NULL) || end) {
+        // A dotted argument is reported by its tail, as MIT reports it.
+        error_wrong_type(end && IS_PAIR(list) ? end : list, 0, name);
         return false;
+    }
     if (count)
         copy_pair_spine(head, tail, list, count);
     return true;

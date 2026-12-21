@@ -983,7 +983,14 @@ static void apply_apply(unsigned args, unsigned env, unsigned cont)
     // proper argument list.  Builtins and closures validate this
     // later, but continuations otherwise turn a cyclic list into an
     // invalid multiple-values object.
-    if (!list_length_checked(final_list, NULL, "apply")) {
+    bool dotted;
+    if (!apply_arg_list_checked(final_list, NULL, &dotted)) {
+        if (dotted) {
+            // A dotted list: report every argument apply was spreading.
+            if (tail)
+                cell_set_cdr(tail, final_list);
+            show_apply_improper_list(tail ? prefix : final_list);
+        }
         cps_signal_current_error(env, cont);
         return;
     }

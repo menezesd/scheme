@@ -47,13 +47,21 @@ char **saved_argv __attribute__((weak)) = NULL;
 // Local primitive helpers
 // ============================================================================
 
-static bool expect_u8(unsigned value, int64_t *out, const char *name)
+// A byte argument, reported as MIT reports it: as argument argpos of who,
+// which for some callers is the procedure MIT implements them with.
+static bool expect_u8(unsigned value, int64_t *out, unsigned argpos,
+                     const char *who)
 {
     int64_t byte;
-    if (!expect_exact_int64(value, &byte, name))
+    if (!exact_int64_value(value, &byte)) {
+        if (IS_BIGNUM(value))
+            error_bad_range(value, argpos, who);
+        else
+            error_wrong_type(value, argpos, who);
         return false;
+    }
     if (byte < 0 || byte > 255) {
-        show_error("%s: byte out of range", name);
+        error_bad_range(value, argpos, who);
         return false;
     }
     *out = byte;
@@ -185,7 +193,7 @@ static unsigned make_bytevector_from_u8_argv(unsigned argc, unsigned *argv,
 
     for (unsigned i = 0; i < argc; i++) {
         int64_t val;
-        if (!expect_u8(argv[i], &val, name)) {
+        if (!expect_u8(argv[i], &val, 3, "bytevector-u8-set!")) {
             bytevec_unregister(bv);
             free(bv);
             return TOK_ERROR;
@@ -517,9 +525,9 @@ static unsigned make_char_list_from_string_range(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     int64_t start = 0;
     int64_t end = (int64_t)char_len;
-    if (argc > 1 && !expect_nonneg_int64(argv[1], &start, name))
+    if (argc > 1 && !expect_index_fixnum(argv[1], &start, name))
         return TOK_ERROR;
-    if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
+    if (argc > 2 && !expect_index_fixnum(argv[2], &end, name))
         return TOK_ERROR;
     if (start == end && (uint64_t)start <= char_len)
         return 0;
@@ -627,13 +635,16 @@ static unsigned make_string_from_char_list(unsigned lst, const char *name)
             checkpoint_end = 2 * checkpoint_end + 1;
         }
     }
-    // Preserve the precedence of shape, element-type, and encoding errors.
+    // Preserve the precedence of shape, element-type, and encoding errors,
+    // in MIT's words: it measures the list with length first.
     if (it) {
-        show_error("%s: improper list", name);
+        error_wrong_type(lst, 0, "length");
         return TOK_ERROR;
     }
     if (non_character) {
-        show_error("%s: list elements must be characters", name);
+        for (it = lst; IS_CHAR(car(it)); it = cdr(it))
+            ;
+        error_wrong_type(car(it), 0, name);
         return TOK_ERROR;
     }
     if (encoding_error) {
@@ -706,7 +717,7 @@ static unsigned make_string_from_chars(unsigned count, const unsigned *chars,
     for (unsigned i = 0; i < count; i++) {
         if (!IS_CHAR(chars[i])) {
             if (from_vector)
-                show_error("list->string: list elements must be characters");
+                error_wrong_type(chars[i], 0, "vector->string");
             else
                 show_error("string: argument is not a character");
             return TOK_ERROR;
@@ -767,8 +778,12 @@ static unsigned make_string_from_vector_range(unsigned *argv)
     if (!expect_nonneg_int64(argv[1], &start, "vector->string") ||
         !expect_nonneg_int64(argv[2], &end, "vector->string"))
         return TOK_ERROR;
-    if (end < start || (uint64_t)end > vector_len(vec)) {
-        show_error("vector->string: invalid vector range");
+    if ((uint64_t)end > vector_len(vec)) {
+        error_bad_range(argv[2], 0, "vector->string");
+        return TOK_ERROR;
+    }
+    if (end < start) {
+        error_bad_range(argv[1], 0, "vector->string");
         return TOK_ERROR;
     }
     unsigned count = (unsigned)(end - start);
@@ -819,7 +834,7 @@ static unsigned fill_string_range(unsigned argc, unsigned *argv,
     if (!s)
         return TOK_ERROR;
     if (string_cell_is_immutable(argv[0])) {
-        show_error("%s: cannot modify immutable string", name);
+        error_wrong_type(argv[0], 0, name); // MIT: a constant string is the wrong type
         return TOK_ERROR;
     }
     int c;
@@ -834,9 +849,9 @@ static unsigned fill_string_range(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     int64_t start = 0;
     int64_t end = (int64_t)char_len;
-    if (argc > 2 && !expect_nonneg_int64(argv[2], &start, name))
+    if (argc > 2 && !expect_index_fixnum(argv[2], &start, name))
         return TOK_ERROR;
-    if (argc > 3 && !expect_nonneg_int64(argv[3], &end, name))
+    if (argc > 3 && !expect_index_fixnum(argv[3], &end, name))
         return TOK_ERROR;
     size_t start_byte, end_byte;
     if (!utf8_range_offsets_with_length(s, char_len, start, end, &start_byte,
@@ -864,7 +879,7 @@ static unsigned fill_string_range(unsigned argc, unsigned *argv,
         if (!s)
             return TOK_ERROR;
         if (string_cell_is_immutable(root)) {
-            show_error("%s: cannot modify immutable string", name);
+            error_wrong_type(argv[0], 0, name); // MIT: a constant string is the wrong type
             return TOK_ERROR;
         }
         if (!utf8_range_offsets(s, start, end, &start_byte, &end_byte, name))
@@ -910,7 +925,7 @@ static unsigned make_filled_string(unsigned len_arg, unsigned fill_arg,
                                    bool has_fill, const char *name)
 {
     int64_t len;
-    if (!expect_nonneg_int64(len_arg, &len, name))
+    if (!expect_index_fixnum(len_arg, &len, name))
         return TOK_ERROR;
     int fill = ' ';
     if (has_fill) {
@@ -1093,7 +1108,7 @@ static unsigned string_ref_value(unsigned str, unsigned index,
     if (!s)
         return TOK_ERROR;
     int64_t idx;
-    if (!expect_nonneg_int64(index, &idx, name))
+    if (!expect_index_fixnum(index, &idx, name))
         return TOK_ERROR;
     size_t byte_offset;
     if (!utf8_byte_offset_for_index(s, (size_t)idx, false, &byte_offset,
@@ -1121,11 +1136,11 @@ static unsigned string_set_value(unsigned str, unsigned index,
     if (!s)
         return TOK_ERROR;
     if (string_cell_is_immutable(str)) {
-        show_error("%s: cannot modify immutable string", name);
+        error_wrong_type(str, 0, name); // MIT: a constant string is the wrong type
         return TOK_ERROR;
     }
     int64_t idx;
-    if (!expect_nonneg_int64(index, &idx, name))
+    if (!expect_index_fixnum(index, &idx, name))
         return TOK_ERROR;
     int c;
     if (!expect_char_value(value, &c, name))
@@ -1153,7 +1168,7 @@ static unsigned string_set_value(unsigned str, unsigned index,
         // on the root string directly; boxing an index and recursively
         // calling this function could collect the unrooted character value.
         if (string_cell_is_immutable(root)) {
-            show_error("%s: cannot modify immutable string", name);
+            error_wrong_type(str, 0, name); // MIT: a constant string is the wrong type
             return TOK_ERROR;
         }
         str = root;
@@ -1226,9 +1241,9 @@ static unsigned string_copy_value(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     int64_t start = 0;
     int64_t end = (int64_t)char_len;
-    if (argc > 1 && !expect_nonneg_int64(argv[1], &start, name))
+    if (argc > 1 && !expect_index_fixnum(argv[1], &start, name))
         return TOK_ERROR;
-    if (argc > 2 && !expect_nonneg_int64(argv[2], &end, name))
+    if (argc > 2 && !expect_index_fixnum(argv[2], &end, name))
         return TOK_ERROR;
     size_t start_byte, end_byte;
     if (!utf8_range_offsets_with_length(s, char_len, start, end, &start_byte,
@@ -1290,7 +1305,7 @@ static unsigned string_copy_range_into(unsigned *argv, const char *name)
             return TOK_ERROR;
         }
         if (string_cell_is_immutable(dst)) {
-            show_error("%s: cannot modify immutable string", name);
+            error_bad_range(argv[0], 0, name); // as MIT reports it
             return TOK_ERROR;
         }
         dst_start += (int64_t)view->start;
@@ -1301,7 +1316,7 @@ static unsigned string_copy_range_into(unsigned *argv, const char *name)
             return TOK_ERROR;
     }
     if (string_cell_is_immutable(dst)) {
-        show_error("%s: cannot modify immutable string", name);
+        error_bad_range(argv[0], 0, name); // as MIT reports it
         return TOK_ERROR;
     }
 
@@ -1360,44 +1375,62 @@ static bytevec_data *require_bytevector(unsigned value, const char *name)
     return bv;
 }
 
+static bool bytevector_range_index(unsigned arg, int64_t *out, int64_t limit,
+                                   unsigned argpos, const char *name);
+
+// The index argument of bytevector-u8-ref and bytevector-u8-set!, which MIT
+// reports as their second argument.
 static bool bytevector_index(unsigned value, const bytevec_data *bv,
                              int64_t *idx, const char *name)
 {
-    return expect_index(value, bv->len, idx, name);
+    return bytevector_range_index(value, idx, (int64_t)bv->len - 1, 2, name);
 }
 
-static bool bytevector_range(unsigned argc, unsigned *argv,
-                             unsigned start_arg, unsigned end_arg,
-                             unsigned default_end, int64_t *start,
-                             int64_t *end, const char *name)
+// One optional index of bytevector_bounded_range, at most limit. MIT's
+// bytevector procedures (argpos > 0) call any index out of range that is not
+// an exact integer below limit; its port and utf8 procedures (argpos 0) check
+// an index fixnum, so a negative index or a bignum is the wrong type there.
+static bool bytevector_range_index(unsigned arg, int64_t *out, int64_t limit,
+                                   unsigned argpos, const char *name)
 {
-    *start = 0;
-    *end = default_end;
-    if (argc > start_arg &&
-        !expect_nonneg_int64(argv[start_arg], start, name))
+    if (!exact_int64_value(arg, out)) {
+        if (IS_BIGNUM(arg) && argpos > 0)
+            error_bad_range(arg, argpos, name);
+        else
+            error_wrong_type(arg, argpos, name);
         return false;
-    if (argc > end_arg && !expect_nonneg_int64(argv[end_arg], end, name))
+    }
+    if (*out < 0 && argpos == 0) {
+        error_wrong_type(arg, argpos, name);
         return false;
-    if (*start > *end) {
-        show_error("%s: invalid range", name);
+    }
+    if (*out < 0 || *out > limit) {
+        error_bad_range(arg, argpos, name);
         return false;
     }
     return true;
 }
 
+// Optional start and end arguments (argv[start_arg], argv[end_arg]) within
+// [0, default_end], defaulting to all of it. A bad one is reported as MIT
+// reports it, as the argument it is (start_arg + 1 or end_arg + 1), or as
+// "an argument", with MIT's index-fixnum check, when ordinal is false.
 static bool bytevector_bounded_range(unsigned argc, unsigned *argv,
                                      unsigned start_arg, unsigned end_arg,
                                      unsigned default_end, int64_t *start,
                                      int64_t *end, const char *name,
-                                     const char *bounds_error)
+                                     bool ordinal)
 {
-    if (!bytevector_range(argc, argv, start_arg, end_arg, default_end, start,
-                          end, name))
+    *start = 0;
+    *end = default_end;
+    if (argc > end_arg &&
+        !bytevector_range_index(argv[end_arg], end, default_end,
+                                ordinal ? end_arg + 1 : 0, name))
         return false;
-    if ((uint64_t)*end > default_end) {
-        show_error("%s: %s", name, bounds_error);
+    if (argc > start_arg &&
+        !bytevector_range_index(argv[start_arg], start, *end,
+                                ordinal ? start_arg + 1 : 0, name))
         return false;
-    }
     return true;
 }
 
@@ -1415,7 +1448,7 @@ static unsigned make_bytevector_from_args(unsigned argc, unsigned *argv,
     uint8_t fill = 0;
     if (argc > 1) {
         int64_t f;
-        if (!expect_u8(argv[1], &f, name))
+        if (!expect_u8(argv[1], &f, 2, "bytevector-fill!"))
             return TOK_ERROR;
         fill = (uint8_t)f;
     }
@@ -1442,7 +1475,7 @@ static unsigned bytevector_set_value(unsigned bv_arg, unsigned index_arg,
         return TOK_ERROR;
     int64_t idx, val;
     if (!bytevector_index(index_arg, bv, &idx, name) ||
-        !expect_u8(value_arg, &val, name))
+        !expect_u8(value_arg, &val, 3, name))
         return TOK_ERROR;
     bv->data[idx] = (uint8_t)val;
     return 0;
@@ -1464,7 +1497,7 @@ static unsigned bytevector_copy_value(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     int64_t start, end;
     if (!bytevector_bounded_range(argc, argv, 1, 2, src->len, &start,
-                                  &end, name, "invalid range"))
+                                  &end, name, true))
         return TOK_ERROR;
     unsigned len = (unsigned)(end - start);
     return make_bytevector_copy(len ? src->data + start : NULL, len, name);
@@ -1480,14 +1513,13 @@ static unsigned bytevector_copy_to(unsigned argc, unsigned *argv,
     if (!src)
         return TOK_ERROR;
     int64_t at, start, end;
-    if (!expect_nonneg_int64(argv[1], &at, name))
-        return TOK_ERROR;
     if (!bytevector_bounded_range(argc, argv, 3, 4, src->len, &start,
-                                  &end, name, "out of bounds"))
+                                  &end, name, true) ||
+        !bytevector_range_index(argv[1], &at, dst->len, 2, name))
         return TOK_ERROR;
     unsigned len = (unsigned)(end - start);
     if ((uint64_t)at + len > dst->len) {
-        show_error("%s: out of bounds", name);
+        error_bad_range_int(end, 5, name); // the end, as MIT reports it
         return TOK_ERROR;
     }
     if (len)
@@ -1533,7 +1565,7 @@ static unsigned utf8_to_string_value(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     int64_t start, end;
     if (!bytevector_bounded_range(argc, argv, 1, 2, bv->len, &start,
-                                  &end, name, "invalid range"))
+                                  &end, name, false))
         return TOK_ERROR;
     size_t len = (size_t)(end - start);
     const char *bytes = len ? (const char *)bv->data + start : "";
@@ -2458,7 +2490,7 @@ static unsigned write_u8_to_file(unsigned byte_arg, unsigned port_arg)
 {
     const char *name = "write-bytevector"; // Preserve file-port diagnostics.
     int64_t byte;
-    if (!expect_u8(byte_arg, &byte, name))
+    if (!expect_u8(byte_arg, &byte, 0, name))
         return TOK_ERROR;
     FILE *f = writable_binary_file(port_arg, name);
     if (!f)
@@ -2473,13 +2505,12 @@ static unsigned write_u8_to_file(unsigned byte_arg, unsigned port_arg)
 static unsigned write_bytevector_to_port(unsigned argc, unsigned *argv,
                                          const char *name)
 {
-    const char *range_name = argc > 2 ? "bytevector-copy" : name;
-    bytevec_data *bv = require_bytevector(argv[0], range_name);
+    bytevec_data *bv = require_bytevector(argv[0], name);
     if (!bv)
         return TOK_ERROR;
     int64_t start, end;
     if (!bytevector_bounded_range(argc, argv, 2, 3, bv->len, &start,
-                                  &end, range_name, "invalid range"))
+                                  &end, name, false))
         return TOK_ERROR;
     FILE *f = writable_binary_file(argv[1], name);
     if (!f)
@@ -2541,7 +2572,7 @@ static unsigned read_bytevector_into(unsigned argc, unsigned *argv,
         return TOK_ERROR;
     int64_t start, end;
     if (!bytevector_bounded_range(argc, argv, 2, 3, bv->len, &start,
-                                  &end, name, "out of bounds"))
+                                  &end, name, true))
         return TOK_ERROR;
     size_t len = (size_t)(end - start);
     if (len == 0)
@@ -4082,10 +4113,32 @@ bool primitive_check_argc(unsigned prim_id, unsigned argc)
     }
     if (primitive_argc_ok(info, argc))
         return true;
-    check_argc(argc, info->min_args,
-               info->max_args == PRIM_ARGS_ANY ? (unsigned)-1 : info->max_args,
-               primitive_error_name(info));
+    primitive_arity_error(prim_id, argc);
     return false;
+}
+
+bool primitive_accepts_argc(unsigned prim_id, unsigned argc)
+{
+    return prim_id < PRIM_COUNT &&
+           primitive_argc_ok(&primitive_table[prim_id], argc);
+}
+
+unsigned primitive_arity_error(unsigned prim_id, unsigned argc)
+{
+    const primitive_info *info = primitive_info_for(prim_id);
+    if (!info) {
+        show_error("unknown primitive: %u", prim_id);
+        return TOK_ERROR;
+    }
+    // The builtin as the writer prints it, without allocating one.
+    char repr[160];
+    snprintf(repr, sizeof(repr), "#[compiled-procedure %u (\"%s\") %s]",
+             primitive_hash_number(prim_id), info->name, info->name);
+    char message[384];
+    format_arity_text(message, sizeof(message), repr, argc, info->min_args,
+                      info->max_args, info->max_args != PRIM_ARGS_ANY);
+    show_error("%s", message);
+    return TOK_ERROR;
 }
 
 unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
@@ -4101,10 +4154,8 @@ unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
 
     const primitive_info *info = &primitive_table[prim_id];
     if (!primitive_argc_ok(info, argc) &&
-        !(info->flags & (PRIM_OWN_ARITY | PRIM_SPECIAL))) {
-        primitive_check_argc(prim_id, argc); // reports the count
-        return TOK_ERROR;
-    }
+        !(info->flags & (PRIM_OWN_ARITY | PRIM_SPECIAL)))
+        return primitive_arity_error(prim_id, argc);
 
     // Nothing can collect under a primitive that never allocates, so its
     // arguments need no roots. The dispatch switch has this one call, so

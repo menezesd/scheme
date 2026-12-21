@@ -266,10 +266,13 @@ test-repl-exit: $(TARGET)
 			actual=$$(printf '%b\n' "$$input" | ./$(TARGET) $$mode) && \
 			[ "$$actual" = "$$expected" ] || { echo "FAIL: REPL lost input (mode=$$mode, input=$$input)"; exit 1; }; \
 		done; \
-		report=$$(printf '%s\n' '(error "boom" 1 "two")' '(car 5)' | \
+		report=$$(printf '%s\n' '(error "boom" 1 "two")' '(car 5)' "(raise '(oops \"a\"))" \
+			"(error 'foo \"bar\")" | \
 			./$(TARGET) $$mode 2>/dev/null | grep '^Unhandled exception:'); \
 		expected_report=$$(printf '%s\n' 'Unhandled exception: boom 1 "two"' \
-			'Unhandled exception: The object 5, passed as the first argument to car, is not the correct type.'); \
+			'Unhandled exception: The object 5, passed as the first argument to car, is not the correct type.' \
+			'Unhandled exception: The object (oops "a") was raised.' \
+			'Unhandled exception:  foo "bar"'); \
 		[ "$$report" = "$$expected_report" ] || { echo "FAIL: unhandled error report (mode=$$mode): $$report"; exit 1; }; \
 		caught=$$(printf '%s\n' '(guard (e (#t 0)) (car 1))' \
 			'(guard (e (#t 0)) (string-ref "a" 5))' '(guard (e (#t 0)) (undefined-var))' \
@@ -305,6 +308,25 @@ test-repl-exit: $(TARGET)
 		in_file=$$(cat "$$wof"); rm -f "$$wof"; \
 		[ "$$redirected" = "$$expected_redirected" ] && [ "$$in_file" = "in-file" ] || \
 			{ echo "FAIL: error under a rebound output port (mode=$$mode): $$redirected / file: $$in_file"; exit 1; }; \
+		for name in 'list?' car 'error-object?' for-each display write-char newline; do \
+			out=$$(printf '%s\n' "(set! $$name 5)" '(vector-ref (vector) 0)' '(+ 1 2)' | \
+				./$(TARGET) $$mode 2>/dev/null | head -c 4000); \
+			reports=$$(printf '%s\n' "$$out" | grep -c '^Unhandled exception:'); \
+			[ "$$reports" = 1 ] && printf '%s\n' "$$out" | grep -q '^;Value: 3$$' || \
+				{ echo "FAIL: error report after rebinding $$name (mode=$$mode): $$out"; exit 1; }; \
+		done; \
+		recovered=$$(printf '%s\n' '(define console %console-port)' \
+			'(define p (open-output-string))' '(close-port p)' \
+			'(set! %console-port p)' '(car 1)' '(set! %console-port console)' \
+			'(car 5)' '(error "third")' | \
+			./$(TARGET) $$mode 2>/dev/null | grep -c '^Unhandled exception:'); \
+		[ "$$recovered" = 2 ] || \
+			{ echo "FAIL: errors after a failed report went unreported (mode=$$mode)"; exit 1; }; \
+		numbered=$$(printf '%s\n' '(define (f) (car 1 2))' '(define (g) (-))' \
+			'(display (lambda () 1))' | ./$(TARGET) $$mode 2>/dev/null | \
+			grep -c '^#\[compound-procedure 1\]'); \
+		[ "$$numbered" = 1 ] || \
+			{ echo "FAIL: compiling a wrong-count call used up a hash number (mode=$$mode)"; exit 1; }; \
 	done
 	@echo "PASS: REPL exit codes, input boundaries, error reports and output order"
 

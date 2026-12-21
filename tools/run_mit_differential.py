@@ -1174,6 +1174,178 @@ PROBES.extend([
 PROBES.extend(mit_library_probes())
 
 
+def mit_error_text_probes():
+    """MIT's wording for argument, arity and other errors.
+
+    Each probe yields the condition's report string. An arity report names
+    the procedure as MIT writes it - "#[compiled-procedure 17 ("list" #x10)
+    #xbc car]" there, "#[compiled-procedure 17 ("car") car]" here - so only
+    the text after the procedure is compared.
+    """
+    report = ("(call-with-current-continuation (lambda (k) "
+              "(with-exception-handler (lambda (e) (k (condition/report-string e))) "
+              "(lambda () {}))))")
+    arity = ("(call-with-current-continuation (lambda (k) "
+             "(with-exception-handler (lambda (e) (k (let ((s (condition/report-string e))) "
+             "(substring s (string-search-forward \"] has been called\" s 0) "
+             "(string-length s))))) (lambda () {}))))")
+    errors = [
+        # Improper lists: the tail is named, under the procedure called.
+        "(for-each (lambda (x) x) '(1 2 . 3))",
+        "(fold + 0 '(1 . 2))", "(fold-left + 0 '(1 . 2))",
+        "(fold-right + 0 '(1 . 2))", "(reduce + 0 '(1 . 2))",
+        "(reduce-left + 0 '(1 . 2))",
+        "(any odd? 5)", "(every odd? 5)", "(any odd? '(2 . 3))",
+        "(any odd? '(2 4) 5)", "(every odd? '(1 3) 5)",
+        "(filter-map odd? '(1 . 2))", "(map list '(1 . 2))",
+        "(map (lambda (x y) x) '(1 . 2) '(1 2))",
+        "(count odd? '(1 . 2))", "(there-exists? '(2 . 3) odd?)",
+        "(pair-for-each list '(1 . 2))", "(pair-fold cons 0 '(1 . 2))",
+        "(null-list? 5)", "(null-list? 5 'foo)", "(null-list? 5 #f)",
+        "(memq 'c '(a b . c))", "(member 1 '(2 . 3))",
+        "(assq 'b '((a 1) b))", "(assv 1 '((2 . 3) . 4))",
+        "(assoc 1 '((2 . 3) 5) =)", "(assoc 2.0 '((1 1) . 5) =)",
+        "((member-procedure eq?) 1 '(2 . 3))",
+        "(append '(1 2 . 3) '(4))", "(reverse '(1 . 2))",
+        "(append-reverse '(1 . 2) '())", "(reverse! (cons 1 2))",
+        "(append! (list 1) 5 (list 2))",
+        "(filter odd? '(1 . 2))", "(remove odd? '(1 . 2))",
+        "(delete 1 '(1 . 2))", "(delete! 1 (cons 1 2))",
+        "(partition odd? '(1 . 2))", "(delete-duplicates '(1 . 2))",
+        "(find odd? '(2 . 3))", "(find-tail odd? '(2 . 3))",
+        "(list-index even? '(1 . 3))", "(length+ '(1 . 2))",
+        "(alist-copy '((a . 1) 5))", "(del-assq 'a '((a . 1) 5))",
+        "(del-assv 'a 5)", "(del-assq! 'a '((a . 1) . 2))",
+        "(sort '(3 . 1) <)", "(lset-adjoin eq? '(1 . 2) 3)",
+        "(apply + 1 2 3)", "(apply + 1 '(2 . 3))", "(apply + 5)",
+        "(apply + (circular-list 1))",
+        "(list->string '(#\\a 1))", "(list->string '(#\\a . 1))",
+        "(vector->string (vector #\\a 1))",
+        # A list that runs out fails in car or cdr, as MIT's take and drop do.
+        "(take '(1 2) 5)", "(drop '(1 2) 5)", "(take-right '(1 2) 5)",
+        "(drop-right '(1 2) 5)", "(list-head '(1 2) 5)",
+        "(sublist '(1 2) 0 5)", "(sublist '(1 2 3) 2 1)",
+        "(split-at '(1 2) 3)", "(take! (list 1 2) 3)",
+        "(last '())", "(last 5)", "(except-last-pair 5)",
+        # Negative string and list indices are the wrong type.
+        '(string-ref "abc" -1)', '(substring "abc" 0 -1)',
+        '(string-head "abc" -1)', '(make-string -1 #\\a)',
+        '(string-copy "abc" -1)', '(string->list "abc" 0 -1)',
+        '(string-pad-left "abc" -1)', "(make-list -1)", "(iota -1)",
+        "(list-tabulate -1 list)", "(make-initialized-list -1 list)",
+        "(take '(1 2) -1)", "(list-head '(1 2) -1)",
+        "(sublist '(1 2 3) -1 2)", "(stream-head (stream 1 2) -1)",
+        # Vectors, bytevectors and strings in range.
+        "(vector-ref (vector 1) -1)", "(vector->list (vector 1 2) 1 3)",
+        "(vector->list (vector 1 2) 2 1)",
+        "(vector-fill! (make-vector 2) 0 1 3)",
+        "(subvector->list (vector 1 2) 0 3)",
+        "(subvector (vector 1 2 3 4) 1 9)", "(vector-head (vector 1 2) 5)",
+        "(vector-tail 5 1)", "(vector-grow (vector 1 2) 1)",
+        "(vector-append (vector 1) '(2))", "(vector-first (vector))",
+        "(vector-copy (vector 1 2) 0 3)",
+        "(bytevector 256)", "(make-bytevector 2 'a)",
+        "(bytevector-u8-set! (bytevector 1) 0 256)",
+        "(bytevector-fill! (bytevector 1) 256)",
+        "(bytevector-copy (bytevector 1 2) 0 3)",
+        "(bytevector-copy! (bytevector 1 2) 0 (bytevector 1 2 3))",
+        "(utf8->string (bytevector 65) 0 3)",
+        "(write-u8 256 (open-output-bytevector))",
+        "(bytevector-u16le-ref (bytevector 1 2) 1)",
+        "(bytevector-u32be-ref (bytevector 1 2 3) 0)",
+        '(string-set! "abc" 0 #\\x)',
+        '(string-copy! (make-string 1) 0 "ab")',
+        '(string->vector "abc" 0 5)',
+        '(string-search-forward "l" "hello" 10)',
+        '(string-search-backward "l" "hello" -1)',
+        '(string-search-forward "" "hello" 0)',
+        '(string-search-all "l" "hello" 10)',
+        '(string-find-next-char "abc" #\\a 5)',
+        "(stream-head (stream 1 2) 5)", "(digit->char 11 10)",
+        "(digit->char 1 40)", '(name->char "foo")',
+        "(ucs-range->char-set 5 2)", "(integer->char 'a)",
+        # MIT's error signallers and report strings.
+        "(error:bad-range-argument 5 #f)", "(error:bad-range-argument 5 'foo)",
+        "(error:wrong-type-argument 5 \"integer\" 'foo)",
+        "(error:wrong-type-argument 5 \"list\" #f)",
+        "(error:wrong-type-argument 5 #f #f)",
+        "(error:wrong-type-argument 5 'x 'foo)",
+        "(error:not-a list? 5 'foo)", "(error:not-a list? 5)",
+        "(error:datum-out-of-range 5)", "(error:wrong-type-datum 5 \"integer\")",
+        "(error:divide-by-zero '/ '(1 0))", "(guarantee integer? 'x #f)",
+        "(error 'foo \"bar\")", "(error 42)", "(error '(a \"b\") 1)",
+        "(error \"foo\" (error-irritant/noise \" bar\") 1)",
+        "(error \"foo\" 1 (error-irritant/noise \"bar\") 2)",
+        "(set! %differential-unbound-variable 2)",
+        "(let ((x 1)) (set! %differential-unbound-variable x))",
+        "(condition/report-string (ignore-errors (lambda () (error \"x\" 1))))",
+        # Index fixnums, the index named, and MIT's order of checks.
+        '(string-ref "abc" 10000000000000000000000)',
+        "(make-string 10000000000000000000000)",
+        "(make-list 10000000000000000000000)",
+        "(utf8->string (bytevector 65) -1)",
+        "(utf8->string (bytevector 65) 10000000000000000000000)",
+        "(bytevector-u8-ref (bytevector 1) -1)",
+        "(bytevector-u8-ref (bytevector 1) 'a)",
+        "(bytevector-u8-set! (bytevector 1) 1 0)",
+        "(bytevector-copy! (bytevector 1 2) 3 (bytevector 1 2 3) 0 0)",
+        "(bytevector-copy! (bytevector 1 2) -1 (bytevector 1 2 3))",
+        "(bytevector-copy! (bytevector 1 2) 'a (bytevector 1 2 3))",
+        "(bytevector-copy! (bytevector 1 2) 2 (bytevector 1 2 3) 0 1)",
+        "(write-bytevector (bytevector 1 2) (open-output-bytevector) 0 5)",
+        "(write-bytevector (bytevector 1 2) (open-output-bytevector) -1)",
+        "(read-bytevector! (make-bytevector 2) (open-input-bytevector (bytevector 1 2)) 0 5)",
+        "(read-bytevector! (make-bytevector 2) (open-input-bytevector (bytevector 1 2)) -1)",
+        "(read-bytevector! (make-bytevector 2) (open-input-bytevector (bytevector 1 2)) 2 1)",
+        "(bytevector-u16le-ref (bytevector 1 2) 'a)",
+        "(bytevector-u16le-ref (bytevector 1 2) 1.5)",
+        "(bytevector-u16le-ref (bytevector 1 2) -1)",
+        "(bytevector-u16le-set! (bytevector 1 2) 'a 1)",
+        "(bytevector-u16le-set! (bytevector 1 2) 0 'b)",
+        '(string-copy! "abc" 0 "x")', '(string-copy! "abc" 5 "x")',
+        "((add-member-procedure eq?) 'a 5)",
+        "((add-member-procedure eq?) 'a '(b . 5))",
+        "(format-error-message 5 5 5)", "(write-char #\\a 5)",
+        '(display "a" 5)', "(read-char 5)",
+        '(write-string "abc" (open-output-string) 2 1)',
+        '(write-string "abc" (open-output-string) -1)',
+        '(write-string "abc" (open-output-string) 0 5)',
+    ]
+    arities = [
+        "(car)", "(car 1 2)", "(cons 1 2 3)", "(make-vector)",
+        "(vector-ref (vector 1))", "(string-ref \"a\")", "(apply car '(1 2))",
+        "(atan 1 2 3)", "(number->string 1 2 3)", "(memq 1)", "(eval)",
+        "(-)", "(char<? #\\a)", "(string=? \"a\")", "(not)",
+        "(newline 1 2 3)", "(display 1 2 3)", "(write-char #\\a 1 2)",
+        "(write-u8 1 2 3)",
+        # (apply f) is (f), as in MIT; apply itself needs a procedure.
+        "(apply car)", "(apply)", "(call-with-values 1)",
+    ]
+    return ([report.format(e) for e in errors]
+            + [arity.format(e) for e in arities]
+            + [
+                "(ignore-errors (lambda () 42))",
+                "(condition? (ignore-errors (lambda () (car 1))))",
+                "(call-with-output-string (lambda (port) (format-error-message 'msg '(1 \"s\") port)))",
+                "(call-with-output-string (lambda (port) (format-error-message \"msg\" '(1 \"s\") port)))",
+                "(list (delq 'a '(a b a c)) (delv 1 '(1 2 1 3)) (delq! 'a (list 'a 'b)) (delv! 1 (list 1 2)))",
+                "((association-procedure eq? car) 'b '((a 1) (b 2)))",
+                "((association-procedure string=? car) \"z\" '((\"a\" 1)))",
+                "((delete-member-procedure list-deletor eq?) 'a '(a b a))",
+                "((delete-association-procedure list-deletor eq? car) 'a '((a 1) (b 2) (a 3)))",
+                "(list ((add-member-procedure eq?) 'b '(a b)) ((add-member-procedure eq?) 'c '(a b)))",
+                "(list (reverse* '(1 2 3) '(4)) (cons-last! 3 (list 1 2)) (cons-last! 3 '()))",
+                "(list (char-set-empty? (char-set)) (char-set-empty? (char-set #\\a)) (char-set-member? (char-set #\\a) #\\a))",
+                "(list (bytevector-u16le-ref (bytevector 1 2) 0) (bytevector-u16be-ref (bytevector 1 2) 0) (bytevector-u32le-ref (bytevector 1 2 3 4) 0) (bytevector-u32be-ref (bytevector 1 2 3 4) 0))",
+                "(let ((b (make-bytevector 6 0))) (bytevector-u16le-set! b 0 513) (bytevector-u32be-set! b 2 67305985) b)",
+                "(burst-string \"a b\\tc\" char-whitespace? #f)",
+                "(list (lset-xor eq? '(a b) '(b c)) (lset-xor eq? '(a b) '(b c) '(c e)) (lset-xor eq? '(a b c d e) '(a e i o u)))",
+            ])
+
+
+PROBES.extend(mit_error_text_probes())
+
+
 def exact_zero_product_probes():
     """Check exactness and non-finite components across factor orderings."""
     values = (

@@ -798,16 +798,19 @@ static unsigned write_string_value(unsigned argc, unsigned *argv,
     }
     int64_t start = 0;
     int64_t end = (int64_t)char_len;
-    if (argc >= 3) {
-        if (!expect_index(argv[2], (unsigned)char_len + 1, &start, name))
-            return TOK_ERROR;
-        if (argc >= 4) {
-            if (!expect_index(argv[3], (unsigned)char_len + 1, &end, name))
-                return TOK_ERROR;
-        }
+    // String indices, reported as MIT reports them: a negative one is the
+    // wrong type, an end past the string or a start past the end out of
+    // range.
+    if (argc >= 3 && !expect_index_fixnum(argv[2], &start, name))
+        return TOK_ERROR;
+    if (argc >= 4 && !expect_index_fixnum(argv[3], &end, name))
+        return TOK_ERROR;
+    if (end > (int64_t)char_len) {
+        error_bad_range(argv[3], 0, name);
+        return TOK_ERROR;
     }
     if (start > end) {
-        show_error("%s: invalid range", name);
+        error_bad_range(argv[2], 0, name);
         return TOK_ERROR;
     }
     size_t start_byte = 0, end_byte = 0;

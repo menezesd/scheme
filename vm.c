@@ -1684,13 +1684,9 @@ void backtrace_lambda_label(char *buf, size_t size, const char *name,
     label_append(buf, size, &len, ")");
 }
 
-void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc)
+void format_arity_text(char *buf, size_t size, const char *repr,
+                       unsigned argc, unsigned min, unsigned max, bool bounded)
 {
-    unsigned min = 0, max = 0;
-    bool bounded = true;
-    procedure_arity_bounds(proc, &min, &max, &bounded);
-    char repr[160];
-    format_object_repr(repr, sizeof(repr), proc);
     char requires[64];
     if (bounded && min != max)
         snprintf(requires, sizeof(requires), "between %u and %u arguments",
@@ -1702,6 +1698,16 @@ void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc)
              "The procedure %s has been called with %u argument%s; it "
              "requires %s.",
              repr, argc, argc == 1 ? "" : "s", requires);
+}
+
+void format_arity_error(char *buf, size_t size, unsigned proc, unsigned argc)
+{
+    unsigned min = 0, max = 0;
+    bool bounded = true;
+    procedure_arity_bounds(proc, &min, &max, &bounded);
+    char repr[160];
+    format_object_repr(repr, sizeof(repr), proc);
+    format_arity_text(buf, size, repr, argc, min, max, bounded);
 }
 
 // A call with the wrong number of arguments. Out of line and cold, so the
@@ -1932,7 +1938,18 @@ static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
     }
     unsigned last_list = argv[argc - 1];
     unsigned last_count = 0;
-    if (!list_length_checked(last_list, &last_count, "apply")) {
+    bool dotted;
+    if (!apply_arg_list_checked(last_list, &last_count, &dotted)) {
+        if (dotted) {
+            // A dotted list: report every argument apply was spreading.
+            // argv is on the VM stack, which the collector updates.
+            GC_GUARD;
+            unsigned all = last_list;
+            gc_protect(&all);
+            for (unsigned i = argc - 2; i >= 1; i--)
+                all = alloc_cons(argv[i], all);
+            show_apply_improper_list(all);
+        }
         VM_ERROR(vm, ctx.last_error); // as the interpreter reports it
         return false;
     }
@@ -2625,7 +2642,8 @@ static unsigned vm_dispatch(vm_state *vm)
             val = ensure_boxed(val);
             unsigned old = setvar(sym_id, val, vm->env);
             if (old == TOK_ERROR)
-                VM_ERROR_BREAK(vm, "unbound variable in set!");
+                VM_ERROR_BREAK(vm, ctx.last_error[0] ? ctx.last_error
+                                                  : "unbound variable in set!");
             // As in MIT, set! returns the previous value.
             if (op == OP_SET)
                 vm->stack[vm->sp++] = old == CELL_UNASSIGNED ? CELL_UNSPECIFIC

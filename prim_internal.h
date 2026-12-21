@@ -542,6 +542,25 @@ static inline bool expect_nonneg_int64(unsigned val, int64_t *out,
     return true;
 }
 
+// A string index or length. MIT checks these as index fixnums, so a negative
+// one, or a bignum, is the wrong type rather than out of range (vector and
+// bytevector indices, checked with expect_nonneg_int64, are out of range).
+static inline bool expect_index_fixnum(unsigned val, int64_t *out,
+                                       const char *name)
+{
+    if (IS_BIGNUM(val)) {
+        error_wrong_type(val, 0, name);
+        return false;
+    }
+    if (!expect_exact_int64(val, out, name))
+        return false;
+    if (*out < 0) {
+        error_wrong_type(val, 0, name);
+        return false;
+    }
+    return true;
+}
+
 static inline bool expect_exit_code(unsigned val, int *out, const char *name)
 {
     int64_t code64;
@@ -768,9 +787,10 @@ static inline bool flush_file_port(FILE *fport, const char *name)
     return true;
 }
 
-// apply_primitive_argv reports a wrong argument count with this, from the
-// primitive's primitive_table.c entry, before its implementation runs; an
-// implementation needs REQUIRE_ARGC only for a count it checks beyond that.
+// A count check for procedures outside primitive_table.c (macro transformer
+// helpers). apply_primitive_argv checks a primitive's count from its table
+// entry, in MIT's words, before its implementation runs (see
+// primitive_arity_error).
 static inline bool check_argc(unsigned argc, unsigned min, unsigned max,
                               const char *name)
 {
@@ -1344,8 +1364,7 @@ static inline int extract_explicit_port_cell(unsigned p, port_dir dir,
 
     bool is_fileport = (dir == PORT_INPUT) ? IS_INPORT(p) : IS_OUTPORT(p);
     if (!is_fileport) {
-        show_error("%s: argument must be %s port", fn_name,
-                   dir == PORT_INPUT ? "input" : "output");
+        error_wrong_type(p, 0, fn_name); // as MIT reports it
         return -1;
     }
 

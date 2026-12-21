@@ -5272,7 +5272,10 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
     bool folded = false;
     unsigned constant = 0;
     gc_protect(&constant);
-    if (all_const) {
+    // A call with the wrong argument count is left for run time, which
+    // reports it; folding it here would number the builtin (see
+    // primitive_accepts_argc) for code that may never run.
+    if (all_const && primitive_accepts_argc(prim, argc)) {
         unsigned values = 0;
         gc_protect(&values);
         for (unsigned j = argc; j > 0; j--)
