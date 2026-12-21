@@ -9820,6 +9820,61 @@
                 r)
               (let f ((n 7)) (if (procedure? f) n 0)))))
 
+;;; string-set! that changes a character's UTF-8 width splices in place
+(test "width-changing string-set! agrees with a vector model"
+      '(60 #t #t #t)
+      (let* ((chars (vector #\a #\x3bb #\x96ea #\x1d11e #\z #\xe9))
+             (n 60) (s (make-string n #\-)) (m (make-vector n #\-)) (ok #t))
+        (do ((k 0 (+ k 1))) ((= k 3000))
+          (let ((i (modulo (* k 7919) n))
+                (c (vector-ref chars (modulo (* k 31) (vector-length chars))))
+                (j (modulo (* k 13) n)))
+            (string-set! s i c)
+            (vector-set! m i c)
+            (if (not (char=? (string-ref s j) (vector-ref m j)))
+                (set! ok #f))))
+        (list (string-length s) ok
+              (string=? s (list->string (vector->list m)))
+              (string=? (substring s 3 9)
+                        (list->string (vector->list (subvector m 3 9)))))))
+(test "filling a string with wide characters and narrowing it back"
+      '(#t 2000 #t "abaa" "ABAA" (1) #t)
+      (let ((s (make-string 2000 #\a)) (t (make-string 4 #\a)))
+        (do ((i 0 (+ i 1))) ((= i 2000)) (string-set! s i #\x3bb))
+        (let ((wide (string=? s (make-string 2000 #\x3bb))))
+          (do ((i 0 (+ i 1))) ((= i 2000)) (string-set! s i #\a))
+          (string-set! t 1 #\x3bb)
+          (string-set! t 1 #\b)
+          (list wide (string-length s) (string=? s (make-string 2000 #\a))
+                t (string-upcase t) (string-search-all "b" t)
+                (string-ci=? t "AbAA")))))
+(test "width-changing string-set! through parents, slices and ports"
+      '(("λb雪def" "b雪d" 3) ("λ雪Ωxef" "雪Ωx" #\雪 #\Ω) ("λ雪yxef" "雪yx")
+        (#\λ #\l #\Ω #\o) "λa")
+      (let* ((s (string-copy "abcdef")) (v (string-slice s 1 4))
+             (first (begin (string-set! s 0 #\λ) (string-set! s 2 #\雪)
+                           (list (string-copy s) (string-copy v)
+                                 (string-length v))))
+             (second (begin (string-set! v 0 #\雪) (string-set! v 1 #\Ω)
+                            (string-set! v 2 #\x)
+                            (list (string-copy s) (string-copy v)
+                                  (string-ref s 1) (string-ref v 1))))
+             (third (begin (string-set! v 1 #\y)
+                           (list (string-copy s) (string-copy v))))
+             (h (string-copy "hello")) (p (open-input-string h)))
+        (read-char p)
+        (string-set! h 1 #\λ)
+        (string-set! h 3 #\Ω)
+        (let* ((a (read-char p)) (b (read-char p)) (c (read-char p))
+               (d (read-char p)))
+          (list first second third (list a b c d)
+                (begin (string-set! s 1 #\a) (substring s 0 2))))))
+(test "width-changing string-set! still rejects literals" 'error
+      (call-with-current-continuation
+       (lambda (k)
+         (with-exception-handler (lambda (e) (k 'error))
+           (lambda () (string-set! "abc" 0 #\λ) 'no-error)))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

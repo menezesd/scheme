@@ -222,6 +222,42 @@ static void ptr_registry_unregister(ptr_registry *registry, void *ptr)
     }
 }
 
+// Unlink ptr's node without releasing it, so it can be re-keyed with
+// ptr_registry_attach. NULL if ptr is not registered.
+static ptr_registry_node *ptr_registry_detach(ptr_registry *registry,
+                                              const void *ptr)
+{
+    if (!ptr || !registry->buckets)
+        return NULL;
+    size_t idx = ptr_registry_hash(ptr, registry->bucket_count);
+    for (ptr_registry_node **prev = &registry->buckets[idx]; *prev;
+         prev = &(*prev)->next) {
+        ptr_registry_node *node = *prev;
+        if (node->ptr == ptr) {
+            *prev = node->next;
+            registry->count--;
+            return node;
+        }
+    }
+    return NULL;
+}
+
+// Insert a node detached from this registry under its (new) ptr, which must
+// not be registered already.
+static void ptr_registry_attach(ptr_registry *registry,
+                                ptr_registry_node *node)
+{
+    if (!registry->buckets)
+        ptr_registry_rehash(registry, PTR_REGISTRY_INITIAL_BUCKETS);
+    else if (registry->count + 1 >
+             registry->bucket_count - registry->bucket_count / 4)
+        ptr_registry_rehash(registry, registry->bucket_count * 2);
+    size_t idx = ptr_registry_hash(node->ptr, registry->bucket_count);
+    node->next = registry->buckets[idx];
+    registry->buckets[idx] = node;
+    registry->count++;
+}
+
 static const ptr_registry_node *ptr_registry_find(const ptr_registry *registry,
                                                   const void *ptr)
 {
@@ -536,10 +572,12 @@ bool bignum_is_registered(const bignum *bn)
     return ptr_registry_contains(&bignum_registry, bn);
 }
 
-// Bumped whenever a string buffer is unregistered. A mutation that changes
-// character boundaries replaces the buffer, and a buffer address can only
-// be reused after unregistration. Equal-width edits leave cached byte
-// offsets valid and are visible to ports borrowing the buffer.
+// Bumped whenever a string buffer is unregistered or spliced. A mutation
+// that changes character boundaries either replaces the buffer or splices
+// it (string_buffer_splice), which gives it a new generation, and a buffer
+// address can only be reused after unregistration or a moving splice.
+// Equal-width edits leave cached byte offsets valid and are visible to
+// ports borrowing the buffer.
 uint64_t string_buffer_epoch;
 
 void string_register(char *string)
@@ -580,6 +618,46 @@ unsigned *string_buffer_info_slot(const char *string, uint64_t *generation)
     if (node && generation)
         *generation = node->generation;
     return node ? &node->len : NULL;
+}
+
+char *string_buffer_splice(char *string, size_t byte_len, size_t at,
+                           size_t removed, const char *bytes,
+                           size_t inserted)
+{
+    if (!string || at > byte_len || removed > byte_len - at ||
+        inserted > SIZE_MAX - (byte_len - removed) - 1)
+        return NULL;
+    size_t new_len = byte_len - removed + inserted;
+    size_t tail = byte_len - at - removed + 1; // including the terminator
+    // Detach the node before realloc can free the old address.
+    ptr_registry_node *node = ptr_registry_detach(&string_registry, string);
+    char *result = string;
+    if (inserted <= removed) {
+        memmove(string + at + inserted, string + at + removed, tail);
+        char *shrunk = checked_realloc_size(string, new_len + 1);
+        if (shrunk)
+            result = shrunk;
+    } else {
+        result = checked_realloc_size(string, new_len + 1);
+        if (!result) {
+            if (node)
+                ptr_registry_attach(&string_registry, node);
+            return NULL;
+        }
+        memmove(result + at + inserted, result + at + removed, tail);
+    }
+    memcpy(result + at, bytes, inserted);
+    // Ports borrowing the buffer and cached index cursors are keyed by
+    // address and generation; both must see that byte offsets moved.
+    string_buffer_epoch++;
+    if (node) {
+        node->ptr = result;
+        node->generation = string_buffer_epoch;
+        ptr_registry_attach(&string_registry, node);
+    } else {
+        string_register(result);
+    }
+    return result;
 }
 
 void string_view_register(string_view_data *view)

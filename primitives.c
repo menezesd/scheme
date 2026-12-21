@@ -1173,27 +1173,20 @@ static unsigned string_set_value(unsigned str, unsigned index,
         string_views_replace_char(str, (size_t)idx, encoded, encoded_len);
         return 0;
     }
+    // Splice the new encoding in place: only the tail moves, and the
+    // buffer keeps its cached character count, so a loop of width-changing
+    // sets does not rescan the whole string each time.
     size_t end_byte = start_byte + removed;
-    size_t old_byte_len = strlen(s);
-    if (old_byte_len < removed ||
-        encoded_len > SIZE_MAX - (old_byte_len - removed) - 1) {
-        show_error("%s: result too large", name);
-        return TOK_ERROR;
-    }
-    size_t new_len = old_byte_len - removed + encoded_len;
-    char *result = checked_malloc_flex(0, new_len + 1, 1);
+    size_t old_byte_len = end_byte + strlen(s + end_byte);
+    char *result = string_buffer_splice(s, old_byte_len, start_byte, removed,
+                                        encoded, encoded_len);
     if (!result) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
-    memcpy(result, s, start_byte);
-    memcpy(result + start_byte, encoded, encoded_len);
-    memcpy(result + start_byte + encoded_len, s + end_byte,
-           old_byte_len - end_byte + 1);
-    string_unregister(s);
-    free(s);
     CELL_PTR(str) = result;
-    string_register(result);
+    scheme_utf8_note_char_replaced(result, (size_t)idx, start_byte,
+                                   encoded_len == 1);
     string_views_refresh(str, (size_t)idx, (size_t)idx + 1);
     return 0;
 }

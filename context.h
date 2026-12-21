@@ -627,6 +627,15 @@ bool string_is_registered(const char *string);
 // and whether it is all ASCII. NULL unless string is the start of a
 // registered string buffer. Zero means nothing is cached yet.
 unsigned *string_buffer_info_slot(const char *string, uint64_t *generation);
+// Replace bytes [at, at + removed) of the registered, mutable string buffer
+// string (byte_len bytes long) with inserted bytes, resizing it with realloc
+// rather than copying it. Returns the buffer, which may have moved, or NULL
+// (leaving string unchanged) if memory is exhausted. The buffer keeps its
+// registry node, and so its info slot, which the caller must keep accurate,
+// but gets a new generation.
+char *string_buffer_splice(char *string, size_t byte_len, size_t at,
+                           size_t removed, const char *bytes,
+                           size_t inserted);
 void string_view_register(string_view_data *view);
 void string_view_unregister(string_view_data *view);
 bool string_view_is_registered(const string_view_data *view);

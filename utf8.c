@@ -118,7 +118,9 @@ bool scheme_utf8_count_range(const char *s, size_t byte_len, size_t *chars,
 // registered string buffers the result of the first count is cached in the
 // buffer's registry slot: the character count plus one, with the high bit set
 // when every character is ASCII (character and byte offsets then coincide).
-// Counts that do not fit the slot are simply not cached.
+// A clear bit only means the buffer is not known to be ASCII: replacing a
+// string's one non-ASCII character with an ASCII one leaves it clear rather
+// than rescanning. Counts that do not fit the slot are simply not cached.
 #define STRING_INFO_ASCII 0x80000000u
 #define STRING_INFO_COUNT_MASK 0x7FFFFFFFu
 
@@ -283,6 +285,24 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
     if (error_msg)
         *error_msg = "index out of bounds";
     return false;
+}
+
+void scheme_utf8_note_char_replaced(const char *s, size_t char_index,
+                                    size_t byte_offset, bool ascii_char)
+{
+    uint64_t generation;
+    unsigned *slot = string_buffer_info_slot(s, &generation);
+    if (!slot || *slot == 0)
+        return;
+    // The character count is unchanged.
+    if (!ascii_char)
+        *slot &= ~STRING_INFO_ASCII;
+    // Cursors on the old generation are stale. Resume the next lookup at
+    // the edit, so a loop filling the string scans each character once.
+    if (other_cursor.s == s)
+        other_cursor.s = NULL;
+    recent_cursor = (utf8_index_cursor){s, generation, char_index,
+                                        byte_offset};
 }
 
 size_t scheme_utf8_scalar_width(uint32_t codepoint)

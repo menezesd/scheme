@@ -723,6 +723,59 @@ TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths)
     PASS();
 }
 
+TEST(string_set_width_change_splices_and_keeps_cached_count)
+{
+    GC_GUARD;
+    unsigned source = make_string_copy("abcd");
+    gc_protect(&source);
+    size_t chars;
+    const char *error = NULL;
+    ASSERT(scheme_utf8_count_chars(GET_STRING_PTR(source), &chars, &error));
+    ASSERT_EQ(chars, 4);
+    uint64_t generation, after;
+    ASSERT(string_buffer_generation(GET_STRING_PTR(source), &generation));
+    uint64_t epoch = string_buffer_epoch;
+
+    unsigned args[] = {source, MAKE_FIXNUM(1), make_char(0x03BB)};
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    char *buffer = GET_STRING_PTR(source);
+    ASSERT_STR_EQ(buffer, "aλcd");
+    ASSERT(string_is_registered(buffer));
+    ASSERT(string_buffer_epoch != epoch);
+    ASSERT(string_buffer_generation(buffer, &after));
+    ASSERT(after != generation);
+    // The count survives the splice; the buffer is no longer ASCII.
+    unsigned *slot = string_buffer_info_slot(buffer, NULL);
+    ASSERT(slot != NULL);
+    ASSERT_EQ(*slot, 5);
+    ASSERT(!scheme_utf8_is_ascii(buffer));
+    size_t offset;
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 3, false, &offset,
+                                            &error));
+    ASSERT_EQ(offset, 4);
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 1, false, &offset,
+                                            &error));
+    ASSERT_EQ(offset, 1);
+
+    // Narrowing back keeps the count; offsets follow the new bytes.
+    args[0] = source;
+    args[2] = make_char('b');
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), 0);
+    buffer = GET_STRING_PTR(source);
+    ASSERT_STR_EQ(buffer, "abcd");
+    ASSERT(string_is_registered(buffer));
+    ASSERT_EQ(scheme_utf8_byte_length(buffer), 4);
+    ASSERT(scheme_utf8_count_chars(buffer, &chars, &error));
+    ASSERT_EQ(chars, 4);
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 3, false, &offset,
+                                            &error));
+    ASSERT_EQ(offset, 3);
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 4, true, &offset,
+                                            &error));
+    ASSERT_EQ(offset, 4);
+    PASS();
+}
+
 TEST(string_slice_set_survives_an_exhausted_nursery)
 {
     GC_GUARD;
@@ -8541,6 +8594,7 @@ int main(void)
     RUN_TEST(string_set_same_width_keeps_source_buffer_and_refreshes_views);
     RUN_TEST(string_fill_ascii_range_keeps_source_buffer_and_refreshes_views);
     RUN_TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths);
+    RUN_TEST(string_set_width_change_splices_and_keeps_cached_count);
     RUN_TEST(hash_table_enumeration_survives_gc_rehash);
     RUN_TEST(error_rejects_malformed_string_message);
     RUN_TEST(string_port_rejects_malformed_source_string);

@@ -26,6 +26,11 @@ size_t scheme_utf8_byte_length(const char *s);
 bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
                                        bool allow_end, size_t *byte_offset,
                                        const char **error_msg);
+// Keep a registered buffer's cached information valid after one character,
+// at char_index and now starting at byte_offset, was replaced in place by
+// ascii_char or a non-ASCII character of a different width.
+void scheme_utf8_note_char_replaced(const char *s, size_t char_index,
+                                    size_t byte_offset, bool ascii_char);
 // Width of an encodable Scheme string scalar, or zero if invalid or NUL.
 size_t scheme_utf8_scalar_width(uint32_t codepoint);
 bool scheme_utf8_encode_scalar(uint32_t codepoint, char out[4], size_t *len);

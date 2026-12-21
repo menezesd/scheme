@@ -129,6 +129,9 @@ PROBES = [
     '(stream-write (stream 1) (open-output-string) (open-output-string))',
     '(let* ((i (string-copy "-")) (p (string-copy "[")) (s (string-copy "]")) (j (string-joiner* \'infix i \'prefix p \'suffix s))) (string-set! i 0 #\\!) (string-set! p 0 #\\x) (string-set! s 0 #\\y) (j \'("a" "b")))',
     '(let ((b (string-builder)) (s (string-copy "abc"))) (b s) (string-set! s 0 #\\x) (list (b) (b \'mutable)))',
+    # string-set! that changes a character's UTF-8 width, seen through the
+    # string, a slice of it and an input port reading it.
+    '(let* ((s (make-string 6 #\\a)) (v (string-slice s 1 4)) (p (open-input-string s))) (read-char p) (string-set! s 1 #\\λ) (string-set! v 1 #\\雪) (string-set! s 1 #\\b) (string-set! v 2 #\\Ω) (let* ((c1 (read-char p)) (c2 (read-char p))) (list s v (string-length s) (string-ref s 3) c1 c2 (string-upcase s))))',
     # Initial ports retain their identity and participate in parameterize.
     "(list (eq? (current-input-port) (current-input-port)) (eq? (current-output-port) (current-output-port)) (eq? (current-error-port) (current-error-port)))",
     '(parameterize ((current-output-port (open-output-string))) (display "hello") (get-output-string (current-output-port)))',
