@@ -9304,6 +9304,88 @@
 (test "string concatenates display forms of any objects (MIT 12)" '("" "ab" "12" "abc1.5(1 x)")
       (list (string) (string #\a #\b) (string 1 2) (string "a" 'b #\c 1.5 '(1 "x"))))
 
+(test "file output ports buffer until flush or close (MIT 12)"
+      (list #t "hello" '("hello" "abc x1"))
+      (let* ((path (temporary-file-path))
+             (out (open-output-file path)))
+        (write 'hello out)
+        (newline out)
+        (let* ((before (call-with-input-file path read-line))
+               (after (begin (flush-output out)
+                             (call-with-input-file path read-line))))
+          (write-string "abc" out)
+          (write-char #\space out)
+          (display 'x1 out)
+          (close-port out)
+          (let ((lines (call-with-input-file path
+                         (lambda (in)
+                           (let loop ((acc '()))
+                             (let ((line (read-line in)))
+                               (if (eof-object? line)
+                                   (reverse acc)
+                                   (loop (cons line acc)))))))))
+            (delete-file path)
+            (list (eof-object? before) after lines)))))
+
+(test "textual I/O on binary file ports is refused, also after others close"
+      '(#t #t "ok")
+      (let* ((path (temporary-file-path))
+             (bout (open-binary-output-file path))
+             (refused-write
+              (guard (e (#t (string-search-forward
+                             "not a textual port" (condition/report-string e) 0)))
+                (write-char #\a bout)
+                #f)))
+        (write-u8 65 bout)
+        (close-port bout)
+        (let* ((bin (open-binary-input-file path))
+               (refused-read
+                (guard (e (#t (string-search-forward
+                               "not a textual port" (condition/report-string e) 0)))
+                  (read-char bin)
+                  #f)))
+          (close-port bin)
+          (let ((out (open-output-file path)))
+            (write-string "ok" out)
+            (close-port out))
+          (let ((text (call-with-input-file path read-line)))
+            (delete-file path)
+            (list (and refused-write #t) (and refused-read #t) text)))))
+
+(test "atoms written to string ports match write-to-string and display"
+      '()
+      (let loop ((xs (list 0 -7 4611686018427387903 -4611686018427387904
+                           (expt 2 62) 1.5 -0.0 (/ 0. 0.) (/ -1. 0.) 1e300
+                           #\a #\space #\newline #\x7f #\x1b #\null #\x80 #\xe9
+                           #\x3bb #\x200B #\" #\\ #\|
+                           'abc '|hello world| (string->symbol "")
+                           (string->symbol "#foo") (string->symbol "1abc")
+                           '... (string->symbol ".") '|a\|b| (string->symbol "Λ")
+                           (string->symbol "#t") #t #f '()))
+                 (bad '()))
+        (if (null? xs)
+            (reverse bad)
+            (let* ((x (car xs))
+                   (written (call-with-output-string (lambda (p) (write x p))))
+                   (shared (call-with-output-string (lambda (p) (write-shared x p))))
+                   (simple (call-with-output-string (lambda (p) (write-simple x p))))
+                   (displayed
+                    (if (eqv? x #\null)
+                        ""
+                        (call-with-output-string (lambda (p) (display x p)))))
+                   (expected-display
+                    (cond ((eqv? x #\null) "")
+                          ((char? x) (string x))
+                          ((symbol? x) (symbol->string x))
+                          (else (write-to-string x)))))
+              (loop (cdr xs)
+                    (if (and (string=? written (write-to-string x))
+                             (string=? shared written)
+                             (string=? simple written)
+                             (string=? displayed expected-display))
+                        bad
+                        (cons (list x written displayed) bad)))))))
+
 ;;; ============================================================================
 ;;; The unspecific object (MIT)
 ;;; ============================================================================

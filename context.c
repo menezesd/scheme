@@ -42,6 +42,8 @@
 #include <math.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // ============================================================================
 // FNV-1a Hash Constants (64-bit)
@@ -264,17 +266,44 @@ bool is_vm_continuation_object(unsigned value)
            vm_continuation_is_registered((const vm_continuation *)CELL_PTR(value));
 }
 
+// Text I/O primitives receive a FILE * and need its port's flags (binary,
+// flush_each_write) on every call. A scan of the registry costs one visit
+// per bucket, so remember recent answers in a small direct-mapped cache,
+// emptied whenever a port is registered or unregistered. An entry with a
+// NULL port records that no registered port uses the FILE *; an entry with
+// a port is trusted only while that port still holds the FILE * (close-port
+// clears it without unregistering).
+#define FILE_PORT_CACHE_SIZE 8
+static struct {
+    FILE *file;
+    file_port *port;
+} file_port_cache[FILE_PORT_CACHE_SIZE];
+static size_t binary_file_port_count;
+
+static void file_port_cache_clear(void)
+{
+    memset(file_port_cache, 0, sizeof(file_port_cache));
+}
+
 void file_port_register(file_port *port)
 {
-    if (!port)
+    if (!port || ptr_registry_contains(&file_port_registry, port))
         return;
     ptr_registry_register(&file_port_registry, port, 0,
                           "file_port_register: malloc failed");
+    if (port->binary)
+        binary_file_port_count++;
+    file_port_cache_clear();
 }
 
 void file_port_unregister(file_port *port)
 {
+    if (!ptr_registry_contains(&file_port_registry, port))
+        return;
     ptr_registry_unregister(&file_port_registry, port);
+    if (port->binary)
+        binary_file_port_count--;
+    file_port_cache_clear();
 }
 
 bool file_port_is_registered(const file_port *port)
@@ -282,19 +311,83 @@ bool file_port_is_registered(const file_port *port)
     return ptr_registry_contains(&file_port_registry, port);
 }
 
-bool file_port_is_binary_file(FILE *file)
+// The registered port whose stream is FILE, or NULL when there is none.
+file_port *file_port_for_file(FILE *file)
 {
     if (!file || !file_port_registry.buckets)
-        return false;
-    for (size_t i = 0; i < file_port_registry.bucket_count; i++) {
+        return NULL;
+    size_t slot = ((uintptr_t)file >> 4) % FILE_PORT_CACHE_SIZE;
+    if (file_port_cache[slot].file == file) {
+        file_port *cached = file_port_cache[slot].port;
+        if (!cached || cached->file == file)
+            return cached;
+    }
+    file_port *found = NULL;
+    for (size_t i = 0; i < file_port_registry.bucket_count && !found; i++) {
         for (ptr_registry_node *node = file_port_registry.buckets[i]; node;
              node = node->next) {
             file_port *port = (file_port *)node->ptr;
-            if (port->file == file)
-                return port->binary;
+            if (port->file == file) {
+                found = port;
+                break;
+            }
         }
     }
-    return false;
+    file_port_cache[slot].file = file;
+    file_port_cache[slot].port = found;
+    return found;
+}
+
+bool file_port_is_binary_file(FILE *file)
+{
+    if (binary_file_port_count == 0)
+        return false;
+    file_port *port = file_port_for_file(file);
+    return port && port->binary;
+}
+
+// True when output to FILE should be flushed after every write: a terminal,
+// pipe, socket or FIFO may have a reader waiting for it. A regular file, or a
+// device that is not a terminal (/dev/null), has none, so its output can stay
+// in the stdio buffer until a flush, close or exit.
+bool file_stream_is_interactive(FILE *file)
+{
+    if (!file)
+        return true;
+    int fd = fileno(file);
+    if (fd < 0)
+        return true;
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return true;
+    if (S_ISREG(st.st_mode))
+        return false;
+    if (S_ISCHR(st.st_mode) && !isatty(fd))
+        return false;
+    return true;
+}
+
+// Whether the console's standard output is buffered (see
+// file_stream_is_interactive); decided once, in init_keywords.
+static bool console_output_buffered;
+
+bool file_output_flushes_each_write(FILE *file)
+{
+    if (file == stdout)
+        return !console_output_buffered;
+    if (file == stderr)
+        return true;
+    file_port *port = file_port_for_file(file);
+    return !port || port->flush_each_write;
+}
+
+// Standard error is unbuffered, so output still sitting in a buffered
+// stdout would land after it when both go to the same file. Every write to
+// stderr calls this first.
+void flush_console_before_stderr(void)
+{
+    if (console_output_buffered)
+        fflush(stdout);
 }
 
 void string_port_register(string_port *port)
@@ -686,6 +779,7 @@ static bool collection_in_progress = false;
 
 void lisp_panic(const char *msg)
 {
+    flush_console_before_stderr();
     fprintf(stderr, "Fatal error: %s\n", msg);
     // A collection that stops partway leaves the heap half copied: some cells
     // forwarded and some not, some roots updated and others still pointing at
@@ -747,6 +841,7 @@ static bool gc_verify_external = false;
 #ifdef VESPER_GC_TRAP_FREE_CELLS
 void gc_report_free_cell_access(unsigned id, const char *accessor)
 {
+    flush_console_before_stderr();
     fprintf(stderr,
             "GC TRAP: %s() on reclaimed cell %u - a cell index was held "
             "across a collection without being rooted\n",
@@ -1458,6 +1553,7 @@ static void verify_external_tracked(unsigned start, unsigned end,
     unsigned span = end - start;
     unsigned char *listed = calloc(((size_t)span + 7) / 8, 1);
     if (!listed) {
+        flush_console_before_stderr();
         fprintf(stderr, "GC VERIFY: out of memory\n");
         abort();
     }
@@ -1476,6 +1572,7 @@ static void verify_external_tracked(unsigned start, unsigned end,
         if (!cell_type_owns_external(type))
             continue;
         if (!(listed[(cell - start) / 8] & (1u << ((cell - start) % 8)))) {
+            flush_console_before_stderr();
             fprintf(stderr,
                     "GC VERIFY: %s collection: cell %u of type %d owns a "
                     "payload but was never passed to gc_note_external\n",
@@ -4334,6 +4431,7 @@ void init_keywords(void)
     ctx.current_output_cell = 0;
     ctx.current_error_cell = 0;
     ctx.transcript = NULL;
+    console_output_buffered = !file_stream_is_interactive(stdout);
 
     // Initialize small integer cache (cells INT_CACHE_START to
     // INT_CACHE_START+255)

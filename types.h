@@ -252,6 +252,11 @@ typedef struct {
     bool input;
     bool owns_file;
     char *filename; // malloc'd name it was opened with; NULL for the console
+    // False for a regular file or a device with no live reader (/dev/null):
+    // writes stay in the stdio buffer until a flush, close or exit, as on
+    // MIT's buffered file ports. True for ttys, pipes, sockets and FIFOs,
+    // which get each write at once.
+    bool flush_each_write;
 } file_port;
 
 typedef enum {

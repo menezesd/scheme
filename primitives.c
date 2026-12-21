@@ -3266,6 +3266,9 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
             !expect_exit_code(argv[0], &code, "emergency-exit")) {
                 return TOK_ERROR;
         }
+        // Skip the after thunks, but not output already written: the
+        // console and file ports may be holding it in stdio buffers.
+        fflush(NULL);
         _Exit(code);
     }
     case PERROR:

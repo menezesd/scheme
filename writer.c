@@ -802,53 +802,68 @@ static void write_utf8_scalar(FILE *fp, int code)
         fwrite(bytes, 1, len, fp);
 }
 
-static void write_character_literal(FILE *fp, int c)
+// The #\ notation of the character C, at most CHAR_LITERAL_MAX bytes and
+// not NUL-terminated; returns its length.
+#define CHAR_LITERAL_MAX 16
+static size_t format_character_literal(char buf[CHAR_LITERAL_MAX], int c)
 {
+    const char *name = NULL;
     switch (c) {
     case '\a':
-        fprintf(fp, "#\\alarm");
+        name = "alarm";
         break;
     case '\b':
-        fprintf(fp, "#\\backspace");
+        name = "backspace";
         break;
     case 0x7f:
-        fprintf(fp, "#\\delete");
+        name = "delete";
         break;
     case 27:
-        fprintf(fp, "#\\escape");
+        name = "escape";
         break;
     case '\n':
-        fprintf(fp, "#\\newline");
+        name = "newline";
         break;
     case 0:
-        fprintf(fp, "#\\null");
+        name = "null";
         break;
     case '\r':
-        fprintf(fp, "#\\return");
+        name = "return";
         break;
     case ' ':
-        fprintf(fp, "#\\space");
+        name = "space";
         break;
     case '\t':
-        fprintf(fp, "#\\tab");
+        name = "tab";
         break;
     default:
-        if (c > 0x20 && c < 0x7f) {
-            fprintf(fp, "#\\%c", c);
-        } else if (c >= 0x80 && unicode_is_plain_graphic((uint32_t)c)) {
-            char encoded[4];
-            size_t len;
-            if (scheme_utf8_encode_scalar((uint32_t)c, encoded, &len)) {
-                fputs("#\\", fp);
-                fwrite(encoded, 1, len, fp);
-            } else {
-                fprintf(fp, "#\\x%x", (unsigned)c);
-            }
-        } else {
-            fprintf(fp, "#\\x%x", (unsigned)c);
-        }
         break;
     }
+    buf[0] = '#';
+    buf[1] = '\\';
+    if (name) {
+        size_t len = strlen(name);
+        memcpy(buf + 2, name, len);
+        return 2 + len;
+    }
+    if (c > 0x20 && c < 0x7f) {
+        buf[2] = (char)c;
+        return 3;
+    }
+    size_t len;
+    if (c >= 0x80 && unicode_is_plain_graphic((uint32_t)c) &&
+        scheme_utf8_encode_scalar((uint32_t)c, buf + 2, &len))
+        return 2 + len;
+    char hex[CHAR_LITERAL_MAX];
+    int n = snprintf(hex, sizeof(hex), "x%x", (unsigned)c);
+    memcpy(buf + 2, hex, (size_t)n);
+    return 2 + (size_t)n;
+}
+
+static void write_character_literal(FILE *fp, int c)
+{
+    char buf[CHAR_LITERAL_MAX];
+    fwrite(buf, 1, format_character_literal(buf, c), fp);
 }
 
 static void write_list_tail_fp(unsigned st, bool with_quotes, FILE *fp)
@@ -1391,6 +1406,84 @@ static void write_obj_fp_inner(unsigned s, bool with_quotes, FILE *fp)
         if (cur)
             cur->active = false;
     }
+}
+
+// Format an atom - the empty list, a boolean, a fixnum, a flonum, a
+// character or a symbol written without bars - into BUF exactly as write
+// (WITH_QUOTES) or display would print it, without a stream. Returns false,
+// leaving the caller to use the full writer, for anything else or when
+// CAP is too small. The text is not NUL-terminated and, for display of
+// #\null, contains a NUL byte.
+bool write_atom_to_buffer(unsigned s, bool with_quotes, char *buf, size_t cap,
+                          size_t *len_out)
+{
+    int n;
+    if (s == 0) {
+        n = snprintf(buf, cap, "()");
+    } else if (IS_FIXNUM(s)) {
+        n = snprintf(buf, cap, "%" PRId64, (int64_t)FIXNUM_VALUE(s));
+    } else if (!IS_CELL(s)) {
+        return false;
+    } else {
+        switch (CELL_TYPE(s)) {
+        case BT_ATOM: {
+            const char *text;
+            if (s == ctx.atom_true) {
+                text = "#t";
+            } else if (s == ctx.atom_false) {
+                text = "#f";
+            } else if (!atom_is_valid(s)) {
+                return false;
+            } else {
+                text = ctx.atom_table[CELL_ID(s)];
+                if (with_quotes && symbol_needs_escape(text))
+                    return false;
+            }
+            size_t len = strlen(text);
+            if (len >= cap)
+                return false;
+            memcpy(buf, text, len);
+            *len_out = len;
+            return true;
+        }
+        case BT_NUM:
+            n = snprintf(buf, cap, "%" PRId64, CELL_ID(s));
+            break;
+        case BT_INEXACT: {
+            if (cap < NUMBER_BUF_SIZE)
+                return false;
+            union {
+                double d;
+                int64_t i;
+            } u;
+            u.i = CELL_ID(s);
+            format_double_repr(buf, cap, u.d);
+            *len_out = strlen(buf);
+            return true;
+        }
+        case BT_CHAR: {
+            if (cap < CHAR_LITERAL_MAX)
+                return false;
+            int c = GET_CHAR_CODE(s);
+            if (with_quotes) {
+                *len_out = format_character_literal(buf, c);
+            } else if (c >= 0 && c < 0x80) {
+                buf[0] = (char)c;
+                *len_out = 1;
+            } else if (!scheme_utf8_encode_scalar((uint32_t)c, buf,
+                                                  len_out)) {
+                *len_out = 0;
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+    if (n < 0 || (size_t)n >= cap)
+        return false;
+    *len_out = (size_t)n;
+    return true;
 }
 
 static bool begin_writer(bool emit_shared_labels, bool label_cycles_only)

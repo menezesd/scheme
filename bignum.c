@@ -1668,6 +1668,7 @@ void bn_add_ip(bignum *a, const bignum *b)
 {
     if (bn_add_ip_checked(a, b))
         return;
+    fflush(stdout);
     fprintf(stderr, "bignum: capacity allocation failed\n");
     abort();
 }
@@ -1684,6 +1685,7 @@ void bn_sub_ip(bignum *a, const bignum *b)
 {
     if (bn_sub_ip_checked(a, b))
         return;
+    fflush(stdout);
     fprintf(stderr, "bignum: capacity allocation failed\n");
     abort();
 }
@@ -1719,6 +1721,7 @@ void bn_mul_limb_ip(bignum *a, limb_t b)
 {
     if (bn_mul_limb_ip_checked(a, b))
         return;
+    fflush(stdout);
     fprintf(stderr, "bignum: capacity allocation failed\n");
     abort();
 }
@@ -1777,6 +1780,7 @@ void bn_add_limb_ip(bignum *a, limb_t b)
 {
     if (bn_add_limb_ip_checked(a, b))
         return;
+    fflush(stdout);
     fprintf(stderr, "bignum: capacity allocation failed\n");
     abort();
 }

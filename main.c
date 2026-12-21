@@ -121,8 +121,10 @@ static bool eval_pending_batch(unsigned *batch, unsigned *batch_tail,
     unsigned result = eval_batch(*batch, env);
     flush_error_diagnostic();
     if (result == TOK_ERROR) {
-        if (warn_on_error)
+        if (warn_on_error) {
+            flush_console_before_stderr();
             fprintf(stderr, "Warning: error during load\n");
+        }
         return false;
     }
     *batch = 0;
@@ -190,8 +192,10 @@ static bool load_from_port(FILE *f, unsigned *env, bool warn_on_error,
             if (result == TOK_ERROR) {
                 gc_unprotect(1);
                 restore_reader_context(old_filename);
-                if (warn_on_error)
+                if (warn_on_error) {
+                    flush_console_before_stderr();
                     fprintf(stderr, "Warning: error during load\n");
+                }
                 return false;
             }
         } else {
@@ -470,6 +474,7 @@ int main(int argc, char **argv)
     panic_jmp_set = true;
     if (setjmp(panic_jmp) != 0) {
         if (recovering) {
+            flush_console_before_stderr();
             fprintf(stderr, "Fatal error: could not recover; exiting\n");
             return 1;
         }
@@ -486,6 +491,7 @@ int main(int argc, char **argv)
         // it here or a panic raised inside compile-time constant folding would
         // silence diagnostics for the rest of the session.
         ctx.suppress_error_output = false;
+        flush_console_before_stderr();
         fprintf(stderr, "Returning to REPL...\n");
         gc_recover_after_panic();
         gc_protect(&env);

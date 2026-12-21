@@ -942,6 +942,17 @@ PROBES.extend([
     "(let ((s (string-copy \"abc\"))) (list (eq? (string-slice s) s) (eq? (string-slice s 0 3) s) (eq? (substring s 0 3) s) (eq? ((string-trimmer) s) s) (eq? (car ((string-splitter 'delimiter #\\,) s)) s)))",
 ])
 
+# File output ports are buffered: a reader opened on the file sees nothing
+# until flush-output, and everything once the port is closed.
+PROBES.extend([
+    "(let* ((path (string-append \"/tmp/vesper-diff-buffer-\" (number->string (random 1000000000)) \".txt\")) (out (open-output-file path))) (write 'hello out) (newline out) (let* ((before (call-with-input-file path read-line)) (after (begin (flush-output out) (call-with-input-file path read-line)))) (write-string \"abc\" out) (write-char #\\space out) (display 42 out) (close-port out) (let ((all (call-with-input-file path (lambda (in) (read-string 100 in))))) (delete-file path) (list (eof-object? before) after all))))",
+])
+
+# Atoms written to a string port print as write and display print them.
+PROBES.extend([
+    "(call-with-output-string (lambda (p) (for-each (lambda (x) (write x p) (display \" \" p) (display x p) (display \" \" p)) (list 0 -7 (expt 2 62) 1.5 #\\a #\\space #\\newline #\\x3bb 'abc #t #f '())) (for-each (lambda (x) (write x p)) (list #\\x7f #\\x0 '|a b| (string->symbol \"\") (string->symbol \"1x\")))))",
+])
+
 # Hash-table equivalence must agree with eqv? for both equal and distinct
 # numeric representations, including signed zero and compound numbers.
 PROBES.extend([

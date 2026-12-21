@@ -157,8 +157,25 @@ static unsigned write_arg_to_string_port(unsigned arg, string_port *sport,
     return arg;
 }
 
+// Every textual write to a file port starts here: the port must be textual,
+// and console output still buffered must reach the file ahead of anything
+// written to standard error.
+static bool begin_file_port_text_write(FILE *fport, const char *name)
+{
+    if (!require_textual_file_port(fport, name))
+        return false;
+    if (fport == stderr)
+        flush_console_before_stderr();
+    return true;
+}
+
+// Ports with a live reader (terminals, pipes) get each write at once; a
+// regular file keeps its output buffered until a flush, close or exit, like
+// MIT's file ports. The transcript follows the console.
 static bool flush_output_and_transcript(FILE *fport, const char *name)
 {
+    if (!file_output_flushes_each_write(fport))
+        return true;
     if (!flush_file_port(fport, name))
         return false;
     if (ctx.transcript && fport == ctx.current_output &&
@@ -170,7 +187,7 @@ static bool flush_output_and_transcript(FILE *fport, const char *name)
 static bool write_arg_to_file_port(unsigned arg, FILE *fport, const char *name,
                                    object_writer writer)
 {
-    if (!require_textual_file_port(fport, name))
+    if (!begin_file_port_text_write(fport, name))
         return false;
     if (!writer(arg, fport))
         return false;
@@ -182,7 +199,7 @@ static bool write_arg_to_file_port(unsigned arg, FILE *fport, const char *name,
 
 static bool write_newline_to_file_port(FILE *fport)
 {
-    if (!require_textual_file_port(fport, "newline"))
+    if (!begin_file_port_text_write(fport, "newline"))
         return false;
     fprintf(fport, "\n");
     if (ctx.transcript && fport == ctx.current_output)
@@ -239,7 +256,7 @@ static bool write_char_to_string_port(string_port *sport, int c,
 
 static bool write_char_to_file_port(FILE *fport, int c, const char *name)
 {
-    if (!require_textual_file_port(fport, name))
+    if (!begin_file_port_text_write(fport, name))
         return false;
     char encoded[4];
     size_t encoded_len;
@@ -409,8 +426,25 @@ static unsigned write_object_with_optional_port(unsigned argc, unsigned *argv,
             return TOK_ERROR;
         return arg;
     }
-    if (ptype == 1)
+    if (ptype == 1) {
+        // Numbers, characters, symbols and the like print the same under
+        // every writer (atoms are never shared): format them in place
+        // rather than through a memory stream.
+        char buf[NUMBER_BUF_SIZE];
+        size_t len;
+        if (write_atom_to_buffer(arg, writer != display_checked, buf,
+                                 sizeof(buf), &len)) {
+            if (memchr(buf, 0, len)) {
+                show_error("%s: null character cannot be stored in a string",
+                           name);
+                return TOK_ERROR;
+            }
+            if (!string_port_append(sport, buf, len, name))
+                return TOK_ERROR;
+            return arg;
+        }
         return write_arg_to_string_port(arg, sport, name, writer);
+    }
     if (!write_arg_to_file_port(arg, fport, name, writer))
         return TOK_ERROR;
     note_object_output(fport, arg, writer == display_checked);
@@ -792,7 +826,7 @@ static unsigned write_string_value(unsigned argc, unsigned *argv,
                                              &sport, name);
     if (ptype == -1)
         return TOK_ERROR;
-    if (ptype == 0 && !require_textual_file_port(fport, name))
+    if (ptype == 0 && !begin_file_port_text_write(fport, name))
         return TOK_ERROR;
     if (ptype == 1) {
         if (!string_port_append(sport, str + start_byte, end_byte - start_byte,

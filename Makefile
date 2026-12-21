@@ -282,8 +282,17 @@ test-repl-exit: $(TARGET)
 		[ "$$uncaught" = 1 ] || { echo "FAIL: an unhandled error should be reported once (mode=$$mode)"; exit 1; }; \
 		value=$$(printf '%s\n' '(car 1)' | ./$(TARGET) $$mode 2>&1 | grep -c ';Value'); \
 		[ "$$value" = 0 ] || { echo "FAIL: REPL printed a value for an error (mode=$$mode)"; exit 1; }; \
+		scm=$$(mktemp "$${TMPDIR:-/tmp}/vesper-order.XXXXXX") || exit 1; \
+		printf '%s\n' '(display "a")' '(display "b" (current-error-port))' \
+			'(write-string "c")' '(write-char #\d (current-error-port))' '(newline)' \
+			"(define p (open-output-file \"$$scm.data\"))" "(write 'kept p)" '(exit 0)' > "$$scm"; \
+		./$(TARGET) $$mode "$$scm" > "$$scm.out" 2>&1; \
+		order=$$(grep -v '^; CPS interpreter mode' "$$scm.out"); kept=$$(cat "$$scm.data"); \
+		rm -f "$$scm" "$$scm.out" "$$scm.data"; \
+		[ "$$order" = "abcd" ] || { echo "FAIL: stdout and stderr out of order in one file (mode=$$mode): $$order"; exit 1; }; \
+		[ "$$kept" = "kept" ] || { echo "FAIL: exit lost buffered file-port output (mode=$$mode): $$kept"; exit 1; }; \
 	done
-	@echo "PASS: REPL exit codes, input boundaries and error reports"
+	@echo "PASS: REPL exit codes, input boundaries, error reports and output order"
 
 # An unhandled error prints a backtrace after its report, in both engines:
 # innermost first, a recursion collapsed into one run, top-level code by its

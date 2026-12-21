@@ -61,5 +61,7 @@ const char *primitive_name(int64_t prim);
 
 // Format a double using the shortest representation that reads back exactly
 void format_double_repr(char *buf, size_t size, double d);
+bool write_atom_to_buffer(unsigned s, bool with_quotes, char *buf, size_t cap,
+                          size_t *len_out);
 
 #endif // WRITER_H
