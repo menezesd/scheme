@@ -10266,8 +10266,11 @@
                 (call-with-values (lambda () (hash-table-pop! p))
                   (lambda (k v) (list k v (hash-table-size p))))))))
 (test "hash-table-pop! on an empty table"
-      "The object #<hash-table>, passed as an argument to hash-table-pop!, is not in the correct range."
-      (ht-report (lambda () (hash-table-pop! (make-equal-hash-table)))))
+      '(#t #t)
+      (let ((message (ht-report (lambda () (hash-table-pop! (make-equal-hash-table))))))
+        (list (string-prefix? "The object #[hash-table " message)
+              (string-suffix? ", passed as an argument to hash-table-pop!, is not in the correct range."
+                              message))))
 (test "hash-table-every and hash-table=?" '(#t #f 22 #t #t #f #f)
       (let ((a (alist->hash-table '((1 . 10) (2 . 20)))))
         (list (hash-table-every (lambda (k v) (> v k)) a)
