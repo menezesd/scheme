@@ -995,6 +995,43 @@ PROBES.extend([
     "(let () (define-structure (ds-duplicates keyword-constructor) x) (make-ds-duplicates 'x 1 'x 2))",
 ])
 
+# Control and syntax: a handler returning from a non-continuable raise passes
+# the original object outward; guard's normal return; fluid-let of the
+# procedures its expansion would otherwise call; declare; parameters;
+# 1D/2D tables, association-procedure, promises and within-continuation;
+# record procedure names and wrong-type errors; define-structure's value.
+PROBES.extend([
+    "(guard (e (#t (list 'outer e))) (with-exception-handler (lambda (e) 'ignored) (lambda () (raise 'inner))))",
+    '(guard (e (#t (list \'outer (condition/report-string e)))) (with-exception-handler (lambda (e) \'ignored) (lambda () (error "inner" 1))))',
+    "(let ((log '())) (guard (e (#t (reverse (cons e log)))) (with-exception-handler (lambda (e) (set! log (cons 'h1 log))) (lambda () (with-exception-handler (lambda (e) (set! log (cons 'h2 log))) (lambda () (raise 'x)))))))",
+    "(call-with-values (lambda () (guard (e (#t 0)) (values 1 2))) list)",
+    "(let* ((a (fluid-let ((car cdr)) (car (list 1 2)))) (b (car (list 1 2))) (c (fluid-let ((set-car! 0) (cdr 1) (list 2)) (+ cdr list))) (d (cdr (list 1 2)))) (list a b c d))",
+    "(let ((x 1) (k #f) (n 0) (log '())) (let ((v (fluid-let ((x 5)) (call/cc (lambda (c) (set! k c))) (set! x (+ x 1)) x))) (set! log (cons (list v x) log)) (set! n (+ n 1)) (if (< n 2) (k #f) (reverse log))))",
+    "(let () (define (f x) (declare (integrate x)) (define y 2) (* x y)) (f 3))",
+    "(let () (declare (integrate-operator g)) 5)",
+    "(let ((p (make-parameter 1))) (p 5) (p))",
+    "(let ((p (make-unsettable-parameter 1))) (p 5) (p))",
+    "(let ((p (make-settable-parameter 1 (lambda (x) (* x 10))))) (p 5) (p))",
+    "(let ((p (make-settable-parameter 1))) (parameterize ((p 2)) (p 3)) (p))",
+    "(list (parameter? (make-parameter 1)) (parameter? car) (parameter? current-output-port) (parameter? (make-settable-parameter 1)) (parameter? 5))",
+    "(let* ((p (make-parameter 1 (lambda (x) (* x 10)))) (inside (parameterize* (list (cons p 5)) (lambda () (p))))) (list inside (p)))",
+    "(let* ((t (make-1d-table)) (_ (1d-table/put! t 'a 1)) (_ (1d-table/put! t 'b 2)) (_ (1d-table/put! t 'c 3)) (_ (1d-table/put! t 'a 4)) (al (1d-table/alist t)) (a (1d-table/get t 'a #f)) (z (1d-table/get t 'z 'none)) (l1 (1d-table/lookup t 'a (lambda (v) (list 'found v)) (lambda () 'nf))) (l2 (1d-table/lookup t 'q (lambda (v) (list 'found v)) (lambda () 'nf))) (_ (1d-table/remove! t 'a)) (g (1d-table/get t 'a 'gone)) (al2 (1d-table/alist t))) (list al a z l1 l2 g al2 (1d-table? t) (1d-table? '())))",
+    "(let* ((t (make-1d-table)) (_ (1d-table/put! t 'a 1)) (_ (1d-table/put! t 'b 2)) (acc '())) (1d-table/for-each (lambda (k v) (set! acc (cons (list k v) acc))) t) acc)",
+    "(let* ((_ (2d-put! 'dx 'dy 5)) (_ (2d-put! 'dx 'dz 6)) (_ (2d-put! 'dw 'dy 7)) (_ (2d-put! 'dx 'dq 9)) (a (2d-get 'dx 'dy)) (b (2d-get 'dx 'nope)) (c (2d-get-alist-x 'dx)) (d (2d-get-alist-y 'dy)) (_ (2d-remove! 'dx 'dy)) (e (2d-get 'dx 'dy)) (f (2d-get-alist-x 'dx)) (g (2d-get-alist-x 'dnone))) (list a b c d e f g))",
+    "(let* ((a ((association-procedure eqv? car) 2 '((1 a) (2 b)))) (b ((association-procedure string=? cadr) \"b\" '((1 \"a\") (2 \"b\")))) (c ((association-procedure eqv? car) 9 '((1 a))))) (list a b c))",
+    "(let* ((p (delay (+ 1 2))) (a (promise-forced? p)) (b (force p)) (c (promise-forced? p)) (d (promise-value p))) (list a b c d))",
+    "(condition/report-string (call/cc (lambda (k) (with-exception-handler k (lambda () (promise-value 5))))))",
+    "(promise-value (delay 1))",
+    "(let* ((n 0) (p (make-unforced-promise (lambda () (set! n (+ n 1)) (delay (* n 10))))) (a (promise-forced? p)) (b (force p)) (c (force p))) (list a b c n))",
+    "(+ 1 (call/cc (lambda (k) (within-continuation k (lambda () 10)))))",
+    "(call-with-values (lambda () (call/cc (lambda (k) (within-continuation k (lambda () (values 1 2)))))) list)",
+    "(let ((log '())) (dynamic-wind (lambda () (set! log (cons 'in log))) (lambda () (call/cc (lambda (k) (dynamic-wind (lambda () #f) (lambda () (within-continuation k (lambda () (set! log (cons 'thunk log)) 1))) (lambda () (set! log (cons 'out2 log))))))) (lambda () (set! log (cons 'out log)))) (reverse log))",
+    "(let* ((a (int:->flonum 3)) (b (int:modulo -7 2)) (c (int:integer? 3)) (d (int:integer? 3.))) (list a b c d))",
+    "(let () (define-record-type rp (make-rp x) rp? (x rp-x set-rp-x!)) (let* ((a (write-to-string rp-x)) (b (write-to-string set-rp-x!)) (c (string-search-forward \" rp-x]\" a 0)) (d (string-search-forward \" set-rp-x!]\" b 0))) (list (number? c) (number? d))))",
+    "(let () (define-record-type rp (make-rp x) rp? (x rp-x)) (let ((e (call/cc (lambda (k) (with-exception-handler k (lambda () (rp-x 'a))))))) (string=? (condition/report-string e) (string-append \"The object a, passed as an argument to \" (write-to-string rp-x) \", is not the correct type.\"))))",
+    "(map (lambda (form) (eval form system-global-environment)) '((define-structure ds-ship x y) (define-structure (ds-s1 (predicate nil)) x) (define-structure (ds-s4 (conc-name nil) (copier cp-ds-s4)) x) (define-structure (ds-s8 (constructor nil) (predicate nil) (copier nil)))))",
+])
+
 PROBES.extend(mit_library_probes())
 
 # Standard library fast paths: two-list loops for map/for-each/fold/fold-left,
@@ -1244,6 +1281,14 @@ def build_source(probes):
 # macro defined before (it shares the frame), but not procedures written
 # before nor the standard library's macros.
 PROGRAMS = [
+    # MIT source files start with a declaration; fluid-let of car must leave
+    # car intact afterwards (it used to hang the error handler).
+    """(declare (usual-integrations))
+(define (twice x) (declare (integrate x)) (* x 2))
+(%emit (lambda () (twice 3)))
+(%emit (lambda () (fluid-let ((car cdr)) (car (list 1 2)))))
+(%emit (lambda () (car (list 1 2))))
+""",
     """(define (g x) (if x 1 2))
 (define-syntax m (syntax-rules () ((_ x) (if x 1 2))))
 (define if list)

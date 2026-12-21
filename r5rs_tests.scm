@@ -1463,7 +1463,7 @@
           (set! passes (+ passes 1)))
         (if (= passes 1) (saved #f) count))))
 (test "parameterize reentry restores the value changed inside its extent" 2
-    (let ((saved #f) (passes 0) (p (make-parameter 0)))
+    (let ((saved #f) (passes 0) (p (make-settable-parameter 0)))
       (let ((result (parameterize ((p 1))
                       (call/cc (lambda (k) (set! saved k)))
                       (set! passes (+ passes 1))
@@ -1770,12 +1770,13 @@ b")
       (case (begin (set! n (+ n 1)) 2) ((2) n) (else 'no))))
 
 (test-section "Handler returning from a non-continuable raise")
-;; R7RS 6.11: the secondary exception is raised in the dynamic environment of
-;; the handler, where the OUTER handler is installed - so it is catchable.
+;; R7RS 6.11: a further exception is raised in the dynamic environment of
+;; the handler, where the OUTER handler is installed - so it is catchable. As
+;; in MIT, what the outer handler receives is the original object.
 (test "guard catches a handler that falls off the end" 'caught
     (guard (e (#t 'caught))
       (with-exception-handler (lambda (e) 'ret) (lambda () (raise 'x)))))
-(test "outer with-exception-handler sees the secondary exception" 'outer
+(test "outer with-exception-handler sees the exception again" 'outer
     (call/cc
       (lambda (k)
         (with-exception-handler
@@ -1783,8 +1784,8 @@ b")
           (lambda ()
             (with-exception-handler (lambda (e) 'ret)
                                     (lambda () (raise 'x))))))))
-(test "the secondary exception is an error object" #t
-    (guard (e (#t (error-object? e)))
+(test "the outer handler receives the original object (MIT)" 'x
+    (guard (e (#t e))
       (with-exception-handler (lambda (e) 'ret) (lambda () (raise 'x)))))
 (test "a returning handler does not re-enter itself" 1
     (let ((calls 0))

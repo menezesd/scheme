@@ -367,6 +367,16 @@ MIT's restart protocol is available: `with-simple-restart`, `with-restart`,
 `retry` and `store-value`, plus `access-condition` for `message` and
 `irritants`.
 
+A handler that returns from a non-continuable `raise` or `error` passes the
+original object on to the next outer handler, as MIT does. As in MIT, only a
+parameter from `make-settable-parameter` (or a port parameter such as
+`current-output-port`) accepts a new value when called with one argument;
+`parameter?` and the procedural `parameterize*` are available. Compiler
+declarations such as `(declare (usual-integrations))` are accepted and
+ignored. MIT's 1D and 2D association tables (`make-1d-table`, `2d-put!`, ...),
+`association-procedure`, `promise-forced?`, `promise-value`,
+`make-unforced-promise` and `within-continuation` are provided too.
+
 ### MIT-style structures and libraries
 
 `define-structure` builds on the record implementation. It supports positional

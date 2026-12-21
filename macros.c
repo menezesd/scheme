@@ -805,6 +805,9 @@ static unsigned expand_procedure(unsigned params, unsigned body,
             if (bindings_out && local)
                 append_bindings_chain(bindings_out, local);
             *expanded = true;
+            // The closure will hold this copy: keep the position and name
+            // the reader gave the body (an internal define's name).
+            reader_source_alias(body, full);
             return full;
         }
         gc_unprotect(1); // local: its slot dies here, the walk below allocates
@@ -815,7 +818,10 @@ static unsigned expand_procedure(unsigned params, unsigned body,
     unsigned walked = expand_body_in(body, binder_env, bindings_out);
     core_heads_only = saved_heads_only;
     ctx.suppress_error_output = saved_suppress;
-    return walked == TOK_ERROR ? body : walked;
+    if (walked == TOK_ERROR)
+        return body;
+    reader_source_alias(body, walked);
+    return walked;
 }
 
 // The head marking a lambda as expanded, or 0 if that alias is bound here

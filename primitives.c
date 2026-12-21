@@ -3478,6 +3478,32 @@ static bool compound_procedure_p(unsigned proc)
     return is_bytecode_closure_object(proc) || IS_FUNCTION(proc);
 }
 
+// MIT's continuation?: what call/cc hands its receiver - the stdlib's
+// dynamic-wind wrapper, named %continuation (the writer prints it as
+// #[continuation N] by the same test) - or a raw engine continuation.
+static bool continuation_p(unsigned proc)
+{
+    if (IS_CONT(proc) || (IS_CELL(proc) && CELL_TYPE(proc) == BT_VMCONT))
+        return true;
+    if (!compound_procedure_p(proc))
+        return false;
+    const char *name = procedure_name(proc);
+    return name && strcmp(name, "%continuation") == 0;
+}
+
+// True if a and b are closures made by evaluating the same lambda: they
+// share a code object (VM) or a body list (interpreter). The stdlib's
+// parameter? uses it to recognise its parameter procedures.
+static bool same_procedure_code_p(unsigned a, unsigned b)
+{
+    if (is_bytecode_closure_object(a) && is_bytecode_closure_object(b))
+        return GET_CLOSURE_CODE(a) == GET_CLOSURE_CODE(b);
+    if (IS_FUNCTION(a) && IS_FUNCTION(b) && IS_PAIR(CELL_CDR(a)) &&
+        IS_PAIR(CELL_CDR(b)))
+        return CELL_CAR(CELL_CDR(a)) == CELL_CAR(CELL_CDR(b));
+    return false;
+}
+
 // The primitive's own implementation. apply_primitive_argv has already
 // checked the argument count against primitive_table, and rooted argv unless
 // the primitive is PRIM_NO_ALLOC.
@@ -3886,6 +3912,10 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
         return runtime_value();
     case PCOMPOUNDPROCP:
         return scheme_bool(compound_procedure_p(argv[0]));
+    case PCONTINUATIONP:
+        return scheme_bool(continuation_p(argv[0]));
+    case PSAMEPROCCODEP:
+        return scheme_bool(same_procedure_code_p(argv[0], argv[1]));
 
     default:
         // c[ad]{2,4}r, memq ... assoc, list-tail

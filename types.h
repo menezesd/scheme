@@ -864,6 +864,8 @@ enum primitive_id {
     // MIT library support (stdlib.scm "MIT library procedures")
     PRUNTIME,          // runtime: CPU seconds as a flonum
     PCOMPOUNDPROCP,    // compound-procedure?: a closure in either engine
+    PCONTINUATIONP,    // continuation?: call/cc's procedure, or a raw one
+    PSAMEPROCCODEP,    // %same-procedure-code?: closures of one lambda
     // Procedural macro transformers (macros.c)
     PMACRORENAME,
     PMACROCOMPARE,

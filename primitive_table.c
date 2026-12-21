@@ -443,6 +443,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     // MIT library support (stdlib.scm "MIT library procedures")
     [PRUNTIME] = PRIM("runtime", 0, 0, 0),
     [PCOMPOUNDPROCP] = PRIM("compound-procedure?", 1, 1, NO_ALLOC),
+    [PCONTINUATIONP] = PRIM("continuation?", 1, 1, NO_ALLOC),
+    [PSAMEPROCCODEP] = PRIM("%same-procedure-code?", 2, 2, NO_ALLOC),
     // Procedural macro transformers (macros.c)
     [PMACRORENAME] = PRIM_AS("%macro-rename", 1, 1, 0, "rename"),
     [PMACROCOMPARE] = PRIM_AS("%macro-compare", 2, 2, 0, "compare"),

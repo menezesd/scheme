@@ -1232,7 +1232,22 @@
                               (if optional? required (cons field required))
                               (if optional? (cons field optional) optional)
                               optional? (cons field seen) rest-field)))))))
-             constructors))))))
+             constructors)
+          ;; The form's value is the name MIT's expansion defines last: the
+          ;; copier, else the predicate, else the last modifier or accessor,
+          ;; else the type descriptor.
+          (,(rename 'quote)
+           ,(or copier
+                predicate-name
+                (let loop ((fs fields) (ds descriptions) (last #f))
+                  (cond ((null? fs) last)
+                        ((read-only? (car ds)) (loop (cdr fs) (cdr ds) last))
+                        (else
+                         (loop (cdr fs) (cdr ds)
+                               (join "set-" (symbol->string (accessor-name (car fs)))
+                                     "!")))))
+                (and (pair? fields) (accessor-name (car (last-pair fields))))
+                (if (null? descriptor-options) (join "rtd:" text) descriptor))))))))
 
 ;; MIT names for the top-level environment. Evaluating in them is evaluating
 ;; in the interaction environment.
@@ -1308,18 +1323,16 @@
                        (if (and (pair? continuable) (car continuable))
                            result
                            ;; The handler returned from a non-continuable
-                           ;; raise. R7RS 6.11 raises a secondary exception
-                           ;; "in the same dynamic environment as the
-                           ;; handler" - i.e. right here, where old-handler
-                           ;; is installed - so an enclosing guard or
-                           ;; with-exception-handler can catch it. Raising
-                           ;; after the dynamic-wind has restored
+                           ;; raise. As in MIT, the ORIGINAL object goes on
+                           ;; to the next outer handler, so an enclosing
+                           ;; guard (or the REPL) sees the real error rather
+                           ;; than a generic secondary one. It is raised
+                           ;; right here, in the handler's dynamic
+                           ;; environment where old-handler is installed;
+                           ;; raising after the dynamic-wind has restored
                            ;; wrapped-handler would instead re-enter the
                            ;; handler that just returned.
-                           (raise (make-error-object
-                                   'error
-                                   "handler returned from non-continuable exception"
-                                   '())))))
+                           (raise obj))))
                    (lambda () (set! *current-exception-handler* wrapped-handler))))))
       (dynamic-wind
         (lambda () (set! *current-exception-handler* wrapped-handler))
@@ -1328,7 +1341,7 @@
 
 ;; raise dispatches through raise-now (engine machinery) with a pinned
 ;; return marker. A wrapped handler never returns from a non-continuable
-;; raise (it raises the secondary exception above), so the marker now only
+;; raise (it passes the object on to the outer handler, above), so the marker now only
 ;; fires for the default handler - the designed unhandled path, already
 ;; reported - or for a bare procedure installed directly into
 ;; *current-exception-handler*, which stays an engine-level error.
@@ -1366,10 +1379,15 @@
           (lambda ()
             (call-with-values
              (lambda () body ...)
+             ;; A normal return needs no escape: returning the thunk from
+             ;; the with-exception-handler body already uninstalls the
+             ;; handler, and the outer application calls it. Invoking
+             ;; guard-k here (as the R7RS reference expansion does) would
+             ;; restore a copied stack on every exit, which makes nested or
+             ;; recursive guards quadratic.
              (lambda args
-               (guard-k
-                (lambda ()
-                  (apply values args)))))))))))))
+               (lambda ()
+                 (apply values args))))))))))))
 
 (define-syntax guard-aux
   (syntax-rules (else =>)
@@ -3300,19 +3318,32 @@
     (primitive-exit code)))
 
 ; dynamic-wind: establish before/after thunks around body
+; The exit path restores the stack saved on entry rather than taking its cdr,
+; so that it calls nothing between the body and the after thunk: fluid-let
+; runs its restoring swap there, and its target may be cdr itself.
 (define dynamic-wind
   (lambda (before body after)
     (before)
-    (set! *wind-stack* (cons (cons before after) *wind-stack*))
-    (call-with-values
-      body
-      (lambda results
-        (set! *wind-stack* (cdr *wind-stack*))
-        (after)
-        (apply values results)))))
+    (let ((outer *wind-stack*))
+      (set! *wind-stack* (cons (cons before after) outer))
+      (call-with-values
+        body
+        (lambda results
+          (set! *wind-stack* outer)
+          (after)
+          (apply values results))))))
+
+; fluid-let's expansion calls this alias, so that fluid-let of dynamic-wind
+; itself still works.
+(define %dynamic-wind dynamic-wind)
 
 ; Wrap call/cc to handle dynamic-wind. The procedure handed to proc is
-; named %continuation so that it prints as #[continuation N] (see writer.c).
+; named %continuation so that it prints as #[continuation N] (see writer.c),
+; and continuation? recognises it by that name. within-continuation leaves
+; its thunk in %within-continuation-thunk and calls the continuation with no
+; values: the thunk then runs once the continuation has wound to its own
+; dynamic state, and its values are passed on.
+(define %within-continuation-thunk #f)
 (define call-with-current-continuation
   (let ((primitive-call/cc call-with-current-continuation))
     (lambda (proc)
@@ -3320,7 +3351,12 @@
         (primitive-call/cc
          (lambda (cont)
            (define (%continuation . vals)
-             (do-wind *wind-stack* winds)
+             (if %within-continuation-thunk
+                 (let ((thunk %within-continuation-thunk))
+                   (set! %within-continuation-thunk #f)
+                   (do-wind *wind-stack* winds)
+                   (call-with-values thunk cont))
+                 (do-wind *wind-stack* winds))
              (apply cont vals))
            (proc %continuation)))))))
 
@@ -3340,31 +3376,59 @@
 (define %parameter-raw-set-tag (list 'parameter-raw-set))
 (define %parameter-convert-tag (list 'parameter-convert))
 
-(define (%make-parameter-procedure getter setter converter)
-  (lambda args
+(define (%parameter-arity-error parameter argc settable?)
+  (error (string-append "The procedure " (write-to-string parameter)
+                        " has been called with " (number->string argc)
+                        (if (= argc 1) " argument" " arguments")
+                        (if settable?
+                            "; it requires between 0 and 1 arguments."
+                            "; it requires exactly 0 arguments."))))
+
+;; As in MIT, only a settable parameter (make-settable-parameter, and the
+;; port parameters) accepts a new value; one from make-parameter or
+;; make-unsettable-parameter takes no arguments. The tagged two-argument
+;; calls are parameterize's protocol and work for both.
+(define (%make-parameter-procedure getter setter converter settable?)
+  (define (parameter . args)
     (cond ((null? args)
            (getter))
-          ((null? (cdr args))
-           (setter (converter (car args))))
-          ((and (null? (cddr args)) (eq? (cadr args) %parameter-raw-set-tag))
+          ((and (pair? (cdr args)) (null? (cddr args))
+                (eq? (cadr args) %parameter-raw-set-tag))
            (setter (car args)))
-          ((and (null? (cddr args)) (eq? (cadr args) %parameter-convert-tag))
+          ((and (pair? (cdr args)) (null? (cddr args))
+                (eq? (cadr args) %parameter-convert-tag))
            (converter (car args)))
+          ((and settable? (null? (cdr args)))
+           (setter (converter (car args))))
           (else
-           (error "parameter: expected zero or one argument")))))
+           (%parameter-arity-error parameter (length args) settable?))))
+  parameter)
 
-(define (make-parameter init . maybe-converter)
-  (if (> (length maybe-converter) 1)
-      (error "make-parameter: too many arguments"))
-  (let ((converter (if (null? maybe-converter)
-                       (lambda (x) x)
-                       (car maybe-converter)))
-        (cell (vector 'parameter #f)))
+;; parameter? recognises what %make-parameter-procedure made by the code it
+;; shares with this sample (continuation? works the same way).
+(define %sample-parameter
+  (%make-parameter-procedure (lambda () #f) (lambda (value) value)
+                             (lambda (value) value) #f))
+(define (parameter? object)
+  (%same-procedure-code? object %sample-parameter))
+
+(define (%make-parameter init converter settable?)
+  (let ((cell (vector 'parameter #f)))
     (vector-set! cell 1 (converter init))
     (%make-parameter-procedure
       (lambda () (vector-ref cell 1))
       (lambda (value) (vector-set! cell 1 value))
-      converter)))
+      converter
+      settable?)))
+
+(define (make-parameter init . maybe-converter)
+  (if (> (length maybe-converter) 1)
+      (error "make-parameter: too many arguments"))
+  (%make-parameter init
+                   (if (null? maybe-converter)
+                       (lambda (x) x)
+                       (car maybe-converter))
+                   #f))
 
 ;; Use the runtime's port cells so parameterize, the explicit setters, and
 ;; primitive I/O all observe the same value. Validation must not change it.
@@ -3373,7 +3437,8 @@
     (lambda (value)
       (if (port? value)
           value
-          (error name "invalid port" value)))))
+          (error name "invalid port" value)))
+    #t))
 
 (set! current-input-port
   (%make-port-parameter current-input-port set-current-input-port!
@@ -3388,6 +3453,7 @@
 (define (%call-with-parameterization parameters vals thunk)
   ; Evaluate and convert every value before changing the dynamic environment.
   (let ((bindings (map (lambda (p val)
+                         (guarantee parameter? p 'parameterize*)
                          (cons p (p val %parameter-convert-tag)))
                        (reverse parameters) (reverse vals))))
     (let bind ((remaining bindings))
@@ -3405,6 +3471,11 @@
             (dynamic-wind swap!
                           (lambda () (bind (cdr remaining)))
                           swap!))))))
+
+;; MIT's procedural parameterize: bindings is a list of (parameter . value).
+(define (parameterize* bindings thunk)
+  (guarantee list? bindings 'parameterize*)
+  (%call-with-parameterization (map car bindings) (map cdr bindings) thunk))
 
 (define-syntax parameterize
   (syntax-rules ()
@@ -3565,6 +3636,9 @@
        predicate-name
        (field-name . field-procedures) ...))))
 
+;; The accessor and modifier are named after their bindings, as in MIT (the
+;; letrec names them in both engines), and pass themselves to %record-ref and
+;; %record-set! so that a wrong-type error names the procedure as MIT does.
 (define-syntax %define-record-field
   (syntax-rules ()
     ((_ type-name (field-name accessor-name))
@@ -3572,7 +3646,9 @@
        (let ((rtd type-name)
              (index (%record-type-field-index type-name 'field-name
                                               'accessor-name)))
-         (lambda (obj) (%record-ref obj rtd index 'accessor-name)))))
+         (letrec ((accessor-name
+                   (lambda (obj) (%record-ref obj rtd index accessor-name))))
+           accessor-name))))
     ((_ type-name (field-name accessor-name mutator-name))
      (begin
        (%define-record-field type-name (field-name accessor-name))
@@ -3580,8 +3656,10 @@
          (let ((rtd type-name)
                (index (%record-type-field-index type-name 'field-name
                                                 'mutator-name)))
-           (lambda (obj value)
-             (%record-set! obj rtd index value 'mutator-name))))))))
+           (letrec ((mutator-name
+                     (lambda (obj value)
+                       (%record-set! obj rtd index value mutator-name))))
+             mutator-name)))))))
 
 ;;; ============================================================================
 ;;; MIT Scheme record procedures
@@ -7565,20 +7643,38 @@
 
 ; fluid-let - dynamically rebind existing variables for the extent of the
 ; body, swapping values on every entry and exit (continuations included).
-; The values not currently bound are kept in a list, one per variable.
+; Each variable's other value lives in a temporary of its own, and the swap
+; calls no procedure, so the target may be car, cdr, list or any other global
+; the expansion would otherwise use; dynamic-wind is reached through a
+; private alias for the same reason. %fluid-let-swaps nests one scope per
+; variable, chaining each swap onto the previous ones (one tmp per scope, so
+; the temporaries never need distinct names).
 (define-syntax fluid-let
   (syntax-rules ()
     ((_ () body ...) (let () body ...))
-    ((_ ((var value) ...) body ...)
-     (let ((saved (list value ...)))
+    ((_ bindings body ...)
+     (let ((swap! (lambda () #t)))
+       (%fluid-let-swaps bindings swap! body ...)))))
+
+(define-syntax %fluid-let-swaps
+  (syntax-rules ()
+    ((_ () swap! body ...)
+     (%dynamic-wind swap! (lambda () body ...) swap!))
+    ((_ ((var value) more ...) prev body ...)
+     (let ((tmp value))
        (let ((swap! (lambda ()
-                      (let ((rest saved))
-                        (let ((old var))
-                          (set! var (car rest))
-                          (set-car! rest old)
-                          (set! rest (cdr rest)))
-                        ...))))
-         (dynamic-wind swap! (lambda () body ...) swap!))))))
+                      (prev)
+                      (let ((old var))
+                        (set! var tmp)
+                        (set! tmp old)))))
+         (%fluid-let-swaps (more ...) swap! body ...))))))
+
+; declare - MIT's compiler declarations ((declare (usual-integrations)),
+; (declare (integrate x)), ...) are accepted and ignored. The empty begin is
+; legal both at top level and among a body's leading definitions.
+(define-syntax declare
+  (syntax-rules ()
+    ((_ . declarations) (begin))))
 
 ; define-integrable - MIT's inlining hint; here an ordinary define
 (define-syntax define-integrable
@@ -8252,8 +8348,9 @@
   (let ((h (if (string? object) (string-hash object) (hash object))))
     (if (default-object? modulus) h (modulo h modulus))))
 (define (make-settable-parameter value #!optional converter)
-  (if (default-object? converter) (make-parameter value) (make-parameter value converter)))
-(define make-unsettable-parameter make-settable-parameter)
+  (%make-parameter value (if (default-object? converter) (lambda (x) x) converter) #t))
+(define (make-unsettable-parameter value #!optional converter)
+  (%make-parameter value (if (default-object? converter) (lambda (x) x) converter) #f))
 
 ; More MIT/SRFI conveniences.
 (define (string-concatenate strings) (apply string-append strings))
@@ -8494,3 +8591,116 @@
           (let ((r (predicate (vector-ref vector i)))) (and r (loop (+ i 1) r)))
           last))))
 (define (%exit . args) (apply exit args))
+
+;;; --- MIT associations: 1D tables, 2D tables, association-procedure ----------
+;;; A 1D table maps keys (compared with eqv?) to values. MIT holds its keys
+;;; weakly; here they are strong. The alist is kept newest first, and listed
+;;; oldest first, as MIT lists it.
+(define %1d-table-type (%make-record-type '1d-table '(alist) '(opaque sealed)))
+(define (make-1d-table) (%make-record %1d-table-type #f '()))
+(define (1d-table? object) (%record-of? object %1d-table-type))
+(define (%1d-table-alist table who)
+  (guarantee 1d-table? table who)
+  (%record-ref table %1d-table-type 0 who))
+(define (1d-table/put! table key value)
+  (let ((entry (assv key (%1d-table-alist table '1d-table/put!))))
+    (if entry
+        (set-cdr! entry value)
+        (%record-set! table %1d-table-type 0
+                      (cons (cons key value) (%record-ref table %1d-table-type 0 '1d-table/put!))
+                      '1d-table/put!))))
+(define (1d-table/get table key default)
+  (let ((entry (assv key (%1d-table-alist table '1d-table/get))))
+    (if entry (cdr entry) default)))
+(define (1d-table/lookup table key if-found if-not-found)
+  (let ((entry (assv key (%1d-table-alist table '1d-table/lookup))))
+    (if entry (if-found (cdr entry)) (if-not-found))))
+(define (1d-table/remove! table key)
+  (let ((alist (%1d-table-alist table '1d-table/remove!)))
+    (%record-set! table %1d-table-type 0
+                  (remove (lambda (entry) (eqv? (car entry) key)) alist)
+                  '1d-table/remove!)))
+(define (1d-table/alist table)
+  (map (lambda (entry) (cons (car entry) (cdr entry)))
+       (reverse (%1d-table-alist table '1d-table/alist))))
+(define (1d-table/for-each procedure table)
+  (for-each (lambda (entry) (procedure (car entry) (cdr entry)))
+            (1d-table/alist table)))
+
+;;; 2D association tables: a global property list keyed by two objects (eqv?).
+;;; Each x has its alist of (y . value), newest first, as MIT lists them.
+(define %2d-table '())
+(define (2d-put! x y value)
+  (let ((row (assv x %2d-table)))
+    (if row
+        (let ((entry (assv y (cdr row))))
+          (if entry
+              (set-cdr! entry value)
+              (set-cdr! row (cons (cons y value) (cdr row)))))
+        (set! %2d-table (cons (list x (cons y value)) %2d-table)))))
+(define (2d-get x y)
+  (let ((row (assv x %2d-table)))
+    (and row
+         (let ((entry (assv y (cdr row))))
+           (and entry (cdr entry))))))
+(define (2d-remove! x y)
+  (let ((row (assv x %2d-table)))
+    (and row
+         (begin
+           (set-cdr! row (remove (lambda (entry) (eqv? (car entry) y)) (cdr row)))
+           (if (null? (cdr row))
+               (set! %2d-table (remove (lambda (r) (eq? r row)) %2d-table)))))))
+(define (2d-get-alist-x x)
+  (let ((row (assv x %2d-table)))
+    (if row
+        (map (lambda (entry) (cons (car entry) (cdr entry))) (cdr row))
+        '())))
+(define (2d-get-alist-y y)
+  (let loop ((rows %2d-table) (result '()))
+    (if (null? rows)
+        (reverse result)
+        (let ((entry (assv y (cdar rows))))
+          (loop (cdr rows)
+                (if entry (cons (cons (caar rows) (cdr entry)) result) result))))))
+
+;;; (association-procedure eqv? selector) => (lambda (key items) ...), which
+;;; returns the first item whose selected part is eqv? to key, or #f.
+(define (association-procedure eqv? selector)
+  (lambda (key items)
+    (let loop ((rest items))
+      (cond ((pair? rest)
+             (if (eqv? (selector (car rest)) key)
+                 (car rest)
+                 (loop (cdr rest))))
+            ((null? rest) #f)
+            (else
+             (error (string-append "The object " (write-to-string items)
+                                   " is not the correct type.")))))))
+
+;;; --- MIT promise procedures ---------------------------------------------------
+(define (promise-forced? promise)
+  (guarantee promise? promise 'promise-forced?)
+  (if (car (%promise-state promise)) #t #f))
+;; The thunk's value must itself be a promise, as with delay-force.
+(define (make-unforced-promise thunk)
+  (%make-lazy-promise thunk))
+(define (promise-value promise)
+  (guarantee promise? promise 'promise-value)
+  (let ((state (%promise-state promise)))
+    (if (car state)
+        (cdr state)
+        (error "Promise not yet forced:" promise))))
+
+;;; (within-continuation k thunk) calls thunk in k's dynamic state and passes
+;;; its values to k; the call/cc wrapper does the winding (see %continuation).
+(define (within-continuation continuation thunk)
+  (guarantee continuation? continuation 'within-continuation)
+  (if (compound-procedure? continuation)
+      (begin
+        (set! %within-continuation-thunk thunk)
+        (continuation))
+      (call-with-values thunk continuation)))
+
+(define int:->flonum exact->inexact)
+(define int:modulo modulo)
+(define int:integer? exact-integer?)

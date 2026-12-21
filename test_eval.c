@@ -8567,13 +8567,14 @@ TEST(eval_record_primitives_check_their_arguments)
         for (int compiled = 0; compiled < 2; compiled++)
             ASSERT_EQ(eval_in_engine(bad[i], compiled), TOK_ERROR);
     }
-    // The accessor's own name and the type's, brackets dropped. (The VM
+    // MIT's wrong-type wording, naming the symbol passed as who. (The VM
     // rewrites last_error on its way out, so read the interpreter's.)
     ASSERT_EQ(eval_in_engine("(let ((rt (%make-record-type '<pt> '(a))))"
                              "  (%record-ref 5 rt 0 'pt-a))",
                              false),
               TOK_ERROR);
-    ASSERT_STR_EQ(ctx.last_error, "pt-a: not a pt record");
+    ASSERT_STR_EQ(ctx.last_error, "The object 5, passed as the first argument "
+                                  "to pt-a, is not the correct type.");
     PASS();
 }
 

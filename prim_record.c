@@ -19,18 +19,35 @@ static const char *who_name(unsigned who, const char *fallback)
                                                 : fallback;
 }
 
-// Record type names print without the brackets of the conventional <name>, in
-// messages as in #[point 12].
-static void show_not_a_record_of(const char *who, unsigned rtd)
+// An accessor or modifier given something other than its type's record
+// reports MIT's wrong-type error. define-record-type's procedures pass
+// themselves as who, and are named in MIT's way:
+//   The object a, passed as an argument to #[compound-procedure 12 point-x],
+//   is not the correct type.
+// Other callers pass a symbol, the name of the procedure taking the record
+// as its first argument.
+static void show_not_a_record_of(unsigned rec, unsigned who,
+                                 const char *fallback)
 {
-    const char *name = record_type_well_formed(rtd)
-                           ? record_type_name_string(rtd)
-                           : "record";
-    size_t len = strlen(name);
-    if (len > 2 && name[0] == '<' && name[len - 1] == '>')
-        show_error("%s: not a %.*s record", who, (int)(len - 2), name + 1);
-    else
-        show_error("%s: not a %s record", who, name);
+    char message[512];
+    if (IS_SYMBOL(who) || !IS_CELL(who)) {
+        format_wrong_type_message(message, sizeof(message), rec, 1,
+                                  who_name(who, fallback));
+    } else {
+        char repr[160];
+        format_object_repr(repr, sizeof(repr), who);
+        format_wrong_type_message(message, sizeof(message), rec, 0, repr);
+    }
+    show_error("%s", message);
+}
+
+// who as a name: a symbol's, or a procedure's own.
+static const char *who_label(unsigned who, const char *fallback)
+{
+    if (IS_SYMBOL(who))
+        return who_name(who, fallback);
+    const char *name = IS_CELL(who) ? procedure_name(who) : NULL;
+    return name ? name : fallback;
 }
 
 static bool require_record_type(unsigned rtd, const char *who)
@@ -269,7 +286,7 @@ unsigned *record_field_slot(unsigned rec, unsigned rtd, unsigned index,
                             unsigned who)
 {
     if (!record_of_type(rec, rtd)) {
-        show_not_a_record_of(who_name(who, "record-accessor"), rtd);
+        show_not_a_record_of(rec, who, "record-accessor");
         return NULL;
     }
     // Only the record's own payload is touched, so checking its stored type
@@ -281,7 +298,7 @@ unsigned *record_field_slot(unsigned rec, unsigned rtd, unsigned index,
     else if (IS_NUM(index))
         i = CELL_ID(index);
     if (i < 0 || i >= (int64_t)(vd->len - RECORD_FIELDS_START)) {
-        show_error("%s: invalid field index", who_name(who, "record-accessor"));
+        show_error("%s: invalid field index", who_label(who, "record-accessor"));
         return NULL;
     }
     return &vd->data[RECORD_FIELDS_START + i];
