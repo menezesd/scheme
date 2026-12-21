@@ -151,52 +151,37 @@ static bool load_from_port(FILE *f, unsigned *env, bool warn_on_error,
     // much as at EOF - has to be evaluated anyway. Dropping it would mean a
     // typo near the end of a file silently skipped every form since the last
     // define-syntax, while the forms before that define-syntax still ran.
-    unsigned batch = 0, batch_tail = 0;
+    unsigned batch = 0, batch_tail = 0, expr = 0;
     gc_protect(&batch);
     gc_protect(&batch_tail);
+    gc_protect(&expr); // the form just read, while earlier ones run
 
+    bool ok = true;
     for (;;) {
-        unsigned expr = read_obj_port(f);
-        if (expr == TOK_ERROR) {
-            flush_error_diagnostic();
-            eval_pending_batch(&batch, &batch_tail, *env, warn_on_error);
-            restore_reader_context(old_filename);
-            return false;
-        }
+        expr = read_obj_port(f);
         if (is_eof_object(expr))
             break;
-        if (expr == TOK_CLOSE || expr == TOK_DOT) {
-            show_error("unexpected reader token at top level");
+        if (expr == TOK_ERROR || expr == TOK_CLOSE || expr == TOK_DOT) {
+            if (expr != TOK_ERROR)
+                show_error("unexpected reader token at top level");
             flush_error_diagnostic();
             eval_pending_batch(&batch, &batch_tail, *env, warn_on_error);
-            restore_reader_context(old_filename);
-            return false;
+            ok = false;
+            break;
         }
 
-        // Protect expr - it can become stale if GC runs during eval_batch
-        gc_protect(&expr);
-
         if (is_define_syntax(expr)) {
-            // Evaluate any pending batch first
-            if (batch) {
-                if (!eval_pending_batch(&batch, &batch_tail, *env,
-                                        warn_on_error)) {
-                    gc_unprotect(1);
-                    restore_reader_context(old_filename);
-                    return false;
-                }
+            // Run the pending batch, then the define-syntax on its own.
+            if (!eval_pending_batch(&batch, &batch_tail, *env,
+                                    warn_on_error)) {
+                ok = false;
+                break;
             }
-            // Evaluate define-syntax immediately
-            unsigned result = eval_expr(expr, *env);
-            flush_error_diagnostic();
-            if (result == TOK_ERROR) {
-                gc_unprotect(1);
-                restore_reader_context(old_filename);
-                if (warn_on_error) {
-                    flush_console_before_stderr();
-                    fprintf(stderr, "Warning: error during load\n");
-                }
-                return false;
+            list_append(&batch, &batch_tail, expr);
+            if (!eval_pending_batch(&batch, &batch_tail, *env,
+                                    warn_on_error)) {
+                ok = false;
+                break;
             }
         } else {
             // A procedural macro's transformer runs when the batch holding
@@ -205,29 +190,23 @@ static bool load_from_port(FILE *f, unsigned *env, bool warn_on_error,
             if (batch && macros_form_uses_procedural_macro(expr, *env) &&
                 !eval_pending_batch(&batch, &batch_tail, *env,
                                     warn_on_error)) {
-                gc_unprotect(1);
-                restore_reader_context(old_filename);
-                return false;
+                ok = false;
+                break;
             }
             list_append(&batch, &batch_tail, expr);
         }
-        gc_unprotect(1); // expr - per-iteration cleanup
 
         *env = maybe_gc(*env, 75);
     }
 
-    // Evaluate final batch
-    if (batch) {
-        if (!eval_pending_batch(&batch, &batch_tail, *env,
-                                warn_on_error)) {
-            restore_reader_context(old_filename);
-            return false;
-        }
+    // Evaluate the final batch
+    if (ok) {
+        ok = eval_pending_batch(&batch, &batch_tail, *env, warn_on_error);
+        if (ok)
+            *env = gc(*env);
     }
-
-    *env = gc(*env);
     restore_reader_context(old_filename);
-    return true;
+    return ok;
 }
 
 // ============================================================================
