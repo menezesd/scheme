@@ -970,6 +970,38 @@ unsigned defvar(unsigned var, unsigned aval, unsigned env)
     return define_variable(var, aval, env, false);
 }
 
+// The search is over a few bindings, and cannot meet a cycle that way.
+#define ENV_DEFINE_LOCAL_SCAN 8
+
+bool env_define_local(int64_t var, unsigned aval, unsigned env)
+{
+    if (!IS_PAIR(env) || !IS_PAIR(car(env)) || env_is_toplevel(env))
+        return false;
+    unsigned frame = car(env);
+    unsigned vars = CELL_CAR(frame);
+    unsigned vals = CELL_CDR(frame);
+    unsigned scanned = 0;
+    for (unsigned v = vars, w = vals; v; v = CELL_CDR(v), w = CELL_CDR(w)) {
+        if (scanned++ == ENV_DEFINE_LOCAL_SCAN || !IS_PAIR(v) || !IS_PAIR(w) ||
+            !IS_ATOM(CELL_CAR(v)) || CELL_ID(CELL_CAR(v)) == var ||
+            CELL_ID(CELL_CAR(v)) == IMMUTABLE_ENV_MARKER_ID)
+            return false;
+    }
+    if (env_index_for(frame))
+        return false;
+
+    // The epoch of env_binding_list_acyclic can stay as it is: it has no
+    // verdict yet about a cell just allocated.
+    unsigned atom = ctx.nursery_ptr++;
+    CELL_TYPE(atom) = BT_ATOM;
+    CELL_ID(atom) = var;
+    note_binder(atom);
+    cell_set_car(frame, alloc_cons(atom, vars));
+    cell_set_cdr(frame, alloc_cons(aval, vals));
+    note_binding_added(var, true, frame);
+    return true;
+}
+
 unsigned defvar_compiled(unsigned var, unsigned aval, unsigned env)
 {
     return define_variable(var, aval, env, true);

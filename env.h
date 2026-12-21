@@ -208,6 +208,13 @@ void env_note_primitive_guard(int64_t var, unsigned env);
 void env_note_primitive_define(int64_t var);
 unsigned defvar_compiled(unsigned var, unsigned aval, unsigned env);
 
+// defvar_compiled for the common case, a new variable in a small frame that
+// is not top level. Returns false, having done nothing, in any other. It
+// does not collect: the caller sees to nursery_has_room for
+// ENV_DEFINE_LOCAL_CELLS.
+#define ENV_DEFINE_LOCAL_CELLS 3
+bool env_define_local(int64_t var, unsigned aval, unsigned env);
+
 // Bind parameters to arguments, supporting variadic (a b . rest) syntax
 unsigned bind_params(unsigned params, unsigned args);
 

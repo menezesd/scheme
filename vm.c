@@ -715,6 +715,8 @@ ic_lookup_miss(code_object *code, unsigned word, int64_t symbol, unsigned env)
     unsigned value = ic_resolve(symbol, env, &site, &cacheable);
     if (value == TOK_ERROR || !cacheable)
         return value;
+    // The cache words of OP_GUARD_PRIMITIVE follow other operands, one of
+    // which may look like the opcode.
     if (ic_fill(code, word, symbol, stamp, &site) && code->verified &&
         code->code[word - 2] == OP_LOOKUP &&
         instruction_boundary(code->instruction_boundaries, word - 2)) {
@@ -1640,6 +1642,8 @@ static code_object *get_cwv_finish_code(void)
     code_emit(code, OP_CWV_FINISH);
     code_emit(code, OP_RETURN);
     code->gc_pinned = true;
+    if (!vm_code_is_well_formed(code))
+        return NULL;
     cwv_finish_code = code;
     return code;
 }
@@ -2773,6 +2777,9 @@ static inline unsigned *vm_vector_slot(unsigned vec, unsigned idx)
     return i >= 0 && (unsigned)i < vd->len ? &vd->data[i] : NULL;
 }
 
+// The most arguments a call takes the short way when they become a list.
+#define VM_FAST_ARGS 64
+
 __attribute__((noinline)) static void vm_run_fast(vm_state *vm)
 {
 #if defined(__clang__)
@@ -2795,6 +2802,10 @@ __attribute__((noinline)) static void vm_run_fast(vm_state *vm)
         [OP_TAILCALL] = &&op_tailcall,
         [OP_TAILCALL_TRMC] = &&op_tailcall_trmc,
         [OP_RECURSE] = &&op_recurse,
+        [OP_CWV_FINISH] = &&op_cwv_finish,
+        [OP_DEFINE] = &&op_define,
+        [OP_LETREC_MARK] = &&op_letrec_mark,
+        [OP_LETREC_DONE] = &&op_letrec_done,
         [OP_RETURN] = &&op_return,
         [OP_RETURN_LOCALS] = &&op_return_locals,
         [OP_JUMP] = &&op_jump,
@@ -2875,6 +2886,16 @@ __attribute__((noinline)) static void vm_run_fast(vm_state *vm)
     unsigned *bp = stack + vm->bp;
     vm_frame *frames = vm->frames;
     vm_frame *fr = frames + vm->fp;
+    // An activation about to begin (see enter), and a primitive about to be
+    // applied (see apply_primitive).
+    struct {
+        code_object *code;
+        unsigned env;
+        unsigned *args;
+        unsigned argc;
+        bool tail;
+    } to;
+    unsigned prim_id, prim_argc;
 
 #define SYNC_ROOTS()                                                           \
     (vm->sp = (unsigned)(sp - stack), vm->fp = (unsigned)(fr - frames))
@@ -3008,55 +3029,114 @@ op_call: {
     unsigned argc = pc[1];
     SLOW_UNLESS((size_t)(sp - stack) > argc);
     unsigned fn = sp[-1];
-    SLOW_UNLESS(vm_is_closure_cell(fn));
-    code_object *callee = GET_CLOSURE_CODE(fn);
-    SLOW_UNLESS(callee && callee->fast_argc == argc);
-    unsigned callee_env = GET_CLOSURE_ENV(fn);
-    unsigned *args = sp - 1 - argc;
-    bool tail = *pc != OP_CALL;
-    if (!tail)
-        SLOW_UNLESS(fr < frames + vm->frames_cap);
-
-    if (callee->use_locals) {
+    to.args = sp - 1 - argc;
+    to.tail = *pc != OP_CALL;
+    if (!vm_is_closure_cell(fn)) {
+        SLOW_UNLESS(IS_BUILTIN(fn));
+        prim_id = (unsigned)CELL_ID(fn);
+        SLOW_UNLESS(vm_is_plain_primitive(prim_id));
+        prim_argc = argc;
         sp--;
+        pc += 2;
+        goto apply_primitive;
+    }
+    SLOW_UNLESS(to.tail || fr < frames + vm->frames_cap);
+    to.code = GET_CLOSURE_CODE(fn);
+    SLOW_UNLESS(to.code);
+    to.env = GET_CLOSURE_ENV(fn);
+    if (to.code->fast_argc != argc) {
+        // Stack-local parameters with a rest list after them, which takes
+        // one slot: that of the first extra argument, or of the procedure.
+        unsigned fixed = to.code->arity;
+        SLOW_UNLESS(to.code->verified && to.code->has_rest &&
+                    to.code->use_locals && !to.code->optional_max_plus_one &&
+                    argc >= fixed && argc <= VM_FAST_ARGS &&
+                    nursery_has_room(2 * argc));
+        unsigned rest = 0;
+        for (unsigned i = argc; i-- > fixed;)
+            rest = alloc_cons(ensure_boxed(to.args[i]), rest);
+        to.args[fixed] = rest;
+        argc = fixed + 1;
     } else {
+        SLOW_UNLESS(to.code->use_locals ||
+                    (argc <= VM_FAST_ARGS && nursery_has_room(2 * argc + 2)));
+    }
+    to.argc = argc;
+    pc += 2;
+}
+enter:
+    // Call to.code in to.env with the to.argc arguments at to.args, all that
+    // is above them being done with, to return to pc. A tail call has a frame
+    // to return through already; another has room to push one.
+    if (!to.code->use_locals) {
         // The parameters live in an environment frame, which holds boxed
         // integers: one cell per argument, at most one more to box it, and
         // two for the frame and its link.
-        SLOW_UNLESS(argc <= 64 && nursery_has_room(2 * argc + 2));
         unsigned list = 0;
-        for (unsigned i = argc; i-- > 0;)
-            list = alloc_cons(ensure_boxed(args[i]), list);
-        list = alloc_cons(callee->constants[callee->params], list);
-        callee_env = alloc_cons(list, callee_env);
-        sp = args;
-        argc = 0;
+        for (unsigned i = to.argc; i-- > 0;)
+            list = alloc_cons(ensure_boxed(to.args[i]), list);
+        list = alloc_cons(to.code->constants[to.code->params], list);
+        to.env = alloc_cons(list, to.env);
+        to.argc = 0;
     }
-
-    if (tail) {
+    if (to.tail) {
         // Drop the caller's locals.
         if (code->use_locals) {
-            for (unsigned i = 0; i < argc; i++)
-                bp[i] = args[i];
-            sp = bp + argc;
+            for (unsigned i = 0; i < to.argc; i++)
+                bp[i] = to.args[i];
+            to.args = bp;
         }
-        if (callee->use_locals)
-            bp = sp - argc;
     } else {
         fr->code = code;
-        fr->ip = (unsigned)(pc + 2 - code->code);
+        fr->ip = (unsigned)(pc - code->code);
         fr->bp = (unsigned)(bp - stack);
-        fr->sp = (unsigned)(args - stack);
+        fr->sp = (unsigned)(to.args - stack);
         fr->env = env;
         fr++;
-        if (callee->use_locals)
-            bp = args;
     }
+    sp = to.args + to.argc;
+    if (to.code->use_locals)
+        bp = to.args;
     vm->bp = (unsigned)(bp - stack);
-    vm->env = env = callee_env;
-    vm->code = code = callee;
-    pc = callee->code;
+    vm->env = env = to.env;
+    vm->code = code = to.code;
+    pc = code->code;
     NEXT;
+
+op_cwv_finish: {
+    // Stack: [.., consumer, producer-result]. Unpack the result where the
+    // consumer is and tail call that with it.
+    SLOW_UNLESS(fr > frames);
+    NEED(2);
+    unsigned consumer = sp[-2], result = sp[-1];
+    SLOW_UNLESS(vm_is_closure_cell(consumer));
+    to.code = GET_CLOSURE_CODE(consumer);
+    SLOW_UNLESS(to.code);
+    to.env = GET_CLOSURE_ENV(consumer);
+    to.args = sp - 2;
+    to.tail = true;
+    to.argc = 1;
+    if (IS_MULTIVAL(result)) {
+        unsigned count = to.code->fast_argc, rest = CELL_CAR(result);
+        SLOW_UNLESS(count <= VM_FAST_ARGS);
+        ROOM(count);
+        // The operands are overwritten only once all is known to be well.
+        for (unsigned i = 0; i < count; i++, rest = CELL_CDR(rest)) {
+            SLOW_UNLESS(IS_PAIR(rest));
+            sp[i] = CELL_CAR(rest);
+        }
+        SLOW_UNLESS(rest == 0 &&
+                    (to.code->use_locals || nursery_has_room(2 * count + 2)));
+        for (unsigned i = 0; i < count; i++)
+            to.args[i] = sp[i];
+        to.argc = count;
+    } else {
+        SLOW_UNLESS(to.code->fast_argc == 1 &&
+                    (to.code->use_locals || nursery_has_room(4)));
+        to.args[0] = result;
+    }
+    pc++;
+    goto enter;
 }
 
 op_recurse: {
@@ -3120,7 +3200,7 @@ pop_frame:
     vm->bp = fr->bp;
     bp = stack + fr->bp;
     pc = code->code + fr->ip;
-    // The pinned driver codes are never verified, and run in vm_dispatch.
+    // error_return_code is never verified, and runs in vm_dispatch.
     SLOW_UNLESS(code->verified);
     NEXT;
 
@@ -3161,28 +3241,67 @@ op_jumpifnotzero:
     NEXT;
 
 op_guard_primitive:
-    SLOW_UNLESS(env_primitive_guard_stable(pc[2]));
+    if (__builtin_expect(!env_primitive_guard_stable(pc[2]), 0)) {
+        // Reassigned at some time, or an alias (a macro's renamed reference):
+        // look at what the name holds now.
+        unsigned fn =
+            ic_lookup(code, (unsigned)(pc + 6 - code->code), pc[2], env);
+        SLOW_UNLESS(fn != TOK_ERROR && IS_BUILTIN(fn) && CELL_ID(fn) == pc[3]);
+    }
     pc += 8;
     NEXT;
 
-op_prim: {
-    // An ordinary primitive, applied as vm_dispatch would.
-    unsigned prim_id = pc[1];
-    unsigned argc = pc[2] & ~PRIM_TAIL_FLAG;
-    SLOW_UNLESS(vm_is_plain_primitive(prim_id));
+op_define: {
+    NEED(1);
+    // A cell to box the value, and what env_define_local takes.
+    SLOW_UNLESS(nursery_has_room(1 + ENV_DEFINE_LOCAL_CELLS));
+    unsigned value = ensure_boxed(sp[-1]);
+    SLOW_UNLESS(env_define_local(pc[1], value, env));
+    sp--;
+    pc += 2;
+    NEXT;
+}
+
+op_letrec_mark:
+    SLOW_UNLESS(vm->letrec_depth < vm->letrec_cap);
+    vm->letrecs[vm->letrec_depth].frame = env;
+    vm->letrecs[vm->letrec_depth].count = pc[1];
+    vm->letrec_depth++;
+    pc += 2;
+    NEXT;
+
+op_letrec_done:
+    SLOW_UNLESS(vm->letrec_depth);
+    vm->letrec_depth--;
+    pc++;
+    NEXT;
+
+op_prim:
+    prim_id = pc[1];
+    prim_argc = pc[2] & ~PRIM_TAIL_FLAG;
     // A call in tail position may have to freeze the accumulator first
     // (vm_prepare_tailcall).
     SLOW_UNLESS(!(pc[2] & PRIM_TAIL_FLAG) || code->trmc_mode == TRMC_MODE_NONE);
-    SLOW_UNLESS((size_t)(sp - stack) >= argc);
+    SLOW_UNLESS((size_t)(sp - stack) >= prim_argc);
     ROOM(1);
+    if (__builtin_expect(!vm_is_plain_primitive(prim_id), 0)) {
+        if (prim_id == PVALUES)
+            goto prim_values;
+        if (prim_id == PCALLWITHVALUES)
+            goto prim_call_with_values;
+        goto slow;
+    }
     pc += 3;
+apply_primitive: {
+    // An ordinary primitive, applied as vm_dispatch would, to the prim_argc
+    // values on top of the stack.
     SYNC();
-    unsigned *argv = sp - argc;
+    unsigned *argv = sp - prim_argc;
     if (!(primitive_table[prim_id].flags & PRIM_FIXNUM_ARGS)) {
-        for (unsigned i = 0; i < argc; i++)
+        for (unsigned i = 0; i < prim_argc; i++)
             argv[i] = ensure_boxed(argv[i]);
     }
-    unsigned result = apply_primitive_argv(prim_id, argc, argv);
+    unsigned result = apply_primitive_argv(prim_id, prim_argc, argv);
     sp = argv;
     if (__builtin_expect(result == TOK_ERROR, 0)) {
         vm->sp = (unsigned)(sp - stack);
@@ -3195,6 +3314,54 @@ op_prim: {
     NEXT;
 }
 
+prim_values: {
+    if (prim_argc != 1) {
+        SLOW_UNLESS(prim_argc && prim_argc <= VM_FAST_ARGS &&
+                    nursery_has_room(2 * prim_argc + 1));
+        unsigned list = 0;
+        for (unsigned i = 0; i < prim_argc; i++)
+            list = alloc_cons(ensure_boxed(*--sp), list);
+        list = alloc_cons(list, 0);
+        CELL_TYPE(list) = BT_MULTIVAL;
+        *sp++ = list;
+    }
+    pc += 3;
+    NEXT;
+}
+
+prim_call_with_values: {
+    // As vm_handle_call_with_values: the producer returns to the finisher,
+    // which finds the consumer below the result.
+    SLOW_UNLESS(prim_argc == 2 && frames + vm->frames_cap - fr >= 2);
+    unsigned producer = sp[-2], consumer = sp[-1];
+    SLOW_UNLESS(vm_is_closure_cell(producer));
+    to.code = GET_CLOSURE_CODE(producer);
+    code_object *finish = cwv_finish_code;
+    SLOW_UNLESS(to.code && to.code->fast_argc == 0 && finish &&
+                finish->verified &&
+                (to.code->use_locals || nursery_has_room(2)));
+    to.env = GET_CLOSURE_ENV(producer);
+    to.tail = false;
+    to.argc = 0;
+    sp -= 2;
+    if ((pc[2] & PRIM_TAIL_FLAG) && fr > frames) {
+        if (fr[-1].sp <= (unsigned)(sp - stack))
+            sp = stack + fr[-1].sp;
+    } else {
+        fr->code = code;
+        fr->ip = (unsigned)(pc + 3 - code->code);
+        fr->bp = (unsigned)(bp - stack);
+        fr->sp = (unsigned)(sp - stack);
+        fr->env = env;
+        fr++;
+    }
+    *sp++ = consumer;
+    to.args = sp;
+    vm->code = code = finish;
+    pc = code->code;
+    goto enter;
+}
+
 op_pushenv: {
     SLOW_UNLESS(nursery_has_room(2));
     vm->env = env = alloc_cons(alloc_cons(0, 0), env);
@@ -3203,7 +3370,8 @@ op_pushenv: {
 }
 
 op_popenv:
-    SLOW_UNLESS(env && vm->letrec_depth == 0);
+    SLOW_UNLESS(env && (vm->letrec_depth == 0 ||
+                        vm->letrecs[vm->letrec_depth - 1].frame != env));
     vm->env = env = cdr(env);
     pc++;
     NEXT;
