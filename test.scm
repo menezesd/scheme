@@ -11335,6 +11335,84 @@
 (test "a procedure assigned inside a warm loop" '(0 2 4 (3) (4))
       (fast-caller 5))
 
+;; The guard of an integrated primitive whose name was reassigned keeps the
+;; call's argument count, whatever it is, while it fills its lookup cache.
+(define (fast-guards)
+  (list (+) (+ 1) (+ 1 2) (+ 1 2 3) (+ 1 2 3 4) (+ 1 2 3 4 5)
+        (+ 1 2 3 4 5 6) (+ 1 2 3 4 5 6 7)
+        (vector) (vector 1) (vector 1 2) (vector 1 2 3) (vector 1 2 3 4)
+        (append) (append '(1)) (append '(1) '(2)) (append '(1) '(2) '(3))
+        (append '(1) '(2) '(3) '(4)) (append '(1) '(2) '(3) '(4) '(5))
+        (string-append) (string-append "a") (string-append "a" "b")
+        (string-append "a" "b" "c") (string-append "a" "b" "c" "d")))
+(define fast-guards-plain (fast-guards))
+(define fast-saved (list + vector append string-append))
+(define (fast-tagged f) (lambda args (cons 'mine (apply f args))))
+(set! + (lambda args (list 'mine (apply (car fast-saved) args))))
+(set! append (lambda args (cons 'mine (apply (caddr fast-saved) args))))
+(set! string-append
+      (lambda args (list 'mine (apply (cadddr fast-saved) args))))
+(define fast-guards-mine (list (fast-guards) (fast-guards)))
+(set! + (car fast-saved))
+(set! append (caddr fast-saved))
+(set! string-append (cadddr fast-saved))
+(test "guarded calls of a reassigned primitive keep their argument counts"
+      '(#t #t #t
+        ((mine 0) (mine 1) (mine 3) (mine 6) (mine 10) (mine 15) (mine 21)
+         (mine 28) #() #(1) #(1 2) #(1 2 3) #(1 2 3 4)
+         (mine) (mine 1) (mine 1 2) (mine 1 2 3) (mine 1 2 3 4)
+         (mine 1 2 3 4 5)
+         (mine "") (mine "a") (mine "ab") (mine "abc") (mine "abcd")))
+      (list (equal? (fast-guards) fast-guards-plain)
+            (equal? (fast-guards) fast-guards-plain)
+            (equal? (car fast-guards-mine) (cadr fast-guards-mine))
+            (car fast-guards-mine)))
+
+(define (fast-rest a . r) (if (null? r) (list a) (cons a r)))
+(define (fast-rest-loop n . r)
+  (if (= n 0) r (apply fast-rest-loop (- n 1) n r)))
+(define (fast-values n)
+  (let loop ((i 0) (acc '()))
+    (if (= i n)
+        (reverse acc)
+        (loop (+ i 1)
+              (cons (call-with-values
+                        (lambda () (if (even? i) (values i (* i i)) (values)))
+                      (lambda r (apply + r)))
+                    (cons (call-with-values (lambda () (values i 'x 2.5))
+                            (lambda (a b c) (list c b a)))
+                          acc))))))
+(test "rest arguments and multiple values in warm code"
+      '((1) (1 2) (1 2 3) (1 2 3 4 5) (2.5 x 3) 6 (2.5 x 2) (caught caught))
+      (begin
+        (fast-values 20)
+        (let ((v (reverse (fast-values 4))))
+          (list (fast-rest 1) (fast-rest 1 2) (fast-rest-loop 3)
+                (fast-rest 1 2 3 4 5)
+                (cadr v) (caddr v) (cadddr v)
+                (map (lambda (thunk)
+                       (call/cc (lambda (k)
+                                  (with-exception-handler
+                                   (lambda (e) (k 'caught)) thunk))))
+                     (list (lambda ()
+                             (call-with-values (lambda () (values 1 2))
+                               (lambda (a) a)))
+                           (lambda ()
+                             (call-with-values (lambda () 1)
+                               (lambda (a b) a)))))))))
+(define (fast-inner n)
+  (define a n)
+  (define (even? k) (if (= k 0) #t (odd? (- k 1))))
+  (define (odd? k) (if (= k 0) #f (even? (- k 1))))
+  (define a2 (* a 2))
+  (let* ((b (+ a2 1)) (c (lambda () (+ a b))))
+    (set! a 100)
+    (define d (c))
+    (list a a2 b d (even? n) (odd? n))))
+(test "internal definitions in warm code"
+      '((100 14 15 115 #f #t) (100 16 17 117 #t #f))
+      (begin (fast-warm fast-inner 5) (list (fast-inner 7) (fast-inner 8))))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

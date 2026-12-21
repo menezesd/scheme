@@ -716,7 +716,8 @@ ic_lookup_miss(code_object *code, unsigned word, int64_t symbol, unsigned env)
     if (value == TOK_ERROR || !cacheable)
         return value;
     if (ic_fill(code, word, symbol, stamp, &site) && code->verified &&
-        code->code[word - 2] == OP_LOOKUP) {
+        code->code[word - 2] == OP_LOOKUP &&
+        instruction_boundary(code->instruction_boundaries, word - 2)) {
         code->code[word - 2] = OP_LOOKUP_CACHED;
         code->code[word + 1] = env_bind_bucket(symbol);
     }
