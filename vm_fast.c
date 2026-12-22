@@ -1082,7 +1082,7 @@ CALL_VAR:
     if (__builtin_expect(is_simple_closure(fn, pc[2]), 1))
         CALL_PROCEDURE(GET_CLOSURE_CODE(fn), GET_CLOSURE_ENV(fn), sp - pc[2]);
 call_other:
-    if (!IS_BUILTIN(fn))
+    if (!IS_BUILTIN(fn) && !vm_is_closure_cell(fn))
         VARIABLE(fn, 4);
     to.tail = false;
     prim_size = CALL_VAR_SIZE;
@@ -1107,7 +1107,7 @@ TAILCALL_VAR:
         TAILCALL_PROCEDURE(GET_CLOSURE_CODE(fn), GET_CLOSURE_ENV(fn),
                            sp - pc[2]);
 tailcall_other:
-    if (!IS_BUILTIN(fn))
+    if (!IS_BUILTIN(fn) && !vm_is_closure_cell(fn))
         VARIABLE(fn, 4);
     to.tail = true;
     prim_size = CALL_VAR_SIZE;

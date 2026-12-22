@@ -1707,7 +1707,7 @@ bool backtrace_hides(const char *name, const char *file)
     static const char *const machinery[] = {
         "raise", "raise-continuable", "error", "syntax-error",
         "with-exception-handler", "dynamic-wind", "%continuation",
-        "call-with-current-continuation", "call/cc", "do-wind",
+        "call-with-current-continuation", "call/cc", "do-wind", "%rewind",
     };
     for (size_t i = 0; i < sizeof(machinery) / sizeof(machinery[0]); i++)
         if (strcmp(name, machinery[i]) == 0)

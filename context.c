@@ -1925,23 +1925,10 @@ static void collect_vm_continuation_roots(vm_continuation *cont,
     }
 }
 
-// Safe absolute value for int64_t (handles INT64_MIN)
-static inline uint64_t safe_abs(int64_t x)
-{
-    return x < 0 ? -(uint64_t)x : (uint64_t)x;
-}
-
 // Helper: compute GCD for rationals
 static int64_t gcd_helper(int64_t a, int64_t b)
 {
-    uint64_t ua = safe_abs(a);
-    uint64_t ub = safe_abs(b);
-    while (ub != 0) {
-        uint64_t t = ub;
-        ub = ua % ub;
-        ua = t;
-    }
-    return (int64_t)ua;
+    return (int64_t)limb_gcd(safe_abs(a), safe_abs(b));
 }
 
 unsigned normalize_rational(int64_t num, int64_t denom)
@@ -3838,6 +3825,10 @@ typedef struct {
 
 #define EQUAL_INLINE_WORK_ITEMS 16
 #define EQUAL_INLINE_SEEN_SLOTS 32
+// Visits that are not recorded. Recording serves to end the comparison of
+// circular structures, and to compare shared parts once; neither matters
+// until a comparison has gone on for a while.
+#define EQUAL_UNRECORDED_VISITS 16384
 
 typedef struct {
     unsigned a, b;
@@ -3852,6 +3843,7 @@ typedef struct {
 } equal_worklist;
 
 typedef struct {
+    unsigned unrecorded;
     equal_seen_pair *slots;
     size_t len;
     size_t cap;
@@ -3910,6 +3902,10 @@ typedef enum {
 static bool equal_seen_insert(equal_seen_set *seen, equal_seen_pair *slot,
                               unsigned a, unsigned b)
 {
+    if (seen->unrecorded < EQUAL_UNRECORDED_VISITS) {
+        seen->unrecorded++;
+        return true;
+    }
     if (seen->cap == 0) {
         memset(seen->inline_slots, 0, sizeof(seen->inline_slots));
         seen->slots = seen->inline_slots;
@@ -4163,6 +4159,7 @@ bool deep_equal(unsigned a, unsigned b)
         break;
     }
     equal_seen_set seen;
+    seen.unrecorded = 0;
     seen.slots = NULL;
     seen.len = 0;
     seen.cap = 0;

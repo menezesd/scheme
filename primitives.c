@@ -965,13 +965,31 @@ static unsigned make_symbol_from_string(unsigned str, const char *name)
     return s ? atom_from_string(s) : TOK_ERROR;
 }
 
+// The name of a symbol, or NULL after an error if sym is not one.
+static const char *require_symbol_name(unsigned sym, const char *name)
+{
+    if (IS_SYMBOL(sym) && atom_is_valid(sym))
+        return ctx.atom_table[CELL_ID(sym)];
+    error_wrong_type(sym, 0, name);
+    return NULL;
+}
+
+static unsigned symbol_less(unsigned a, unsigned b)
+{
+    const char *left = require_symbol_name(a, "symbol<?");
+    const char *right = left ? require_symbol_name(b, "symbol<?") : NULL;
+    if (!right)
+        return TOK_ERROR;
+    // Byte order is code point order in UTF-8.
+    return scheme_bool(strcmp(left, right) < 0);
+}
+
 static unsigned make_string_from_symbol(unsigned sym, const char *name)
 {
-    if (!IS_SYMBOL(sym) || !atom_is_valid(sym)) {
-        error_wrong_type(sym, 0, name);
+    const char *symbol_name = require_symbol_name(sym, name);
+    if (!symbol_name)
         return TOK_ERROR;
-    }
-    char *copy = checked_string_copy(ctx.atom_table[CELL_ID(sym)]);
+    char *copy = checked_string_copy(symbol_name);
     if (!copy) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
@@ -1650,18 +1668,31 @@ typedef enum {
     BITWISE_XOR,
 } bitwise_op;
 
+// The value of result, a new bignum or NULL for lack of memory.
+static unsigned store_integer_or_oom(bignum *result, const char *name)
+{
+    if (result)
+        return store_integer(result);
+    show_error("%s: out of memory", name);
+    return TOK_ERROR;
+}
+
 static unsigned bitwise_fold(unsigned argc, unsigned *argv, const char *name,
                              bitwise_op op)
 {
-    if (argc == 0)
-        return store(op == BITWISE_AND ? -1 : 0);
+    // Up to the first bignum, machine words do.
+    int64_t bits = op == BITWISE_AND ? -1 : 0;
+    int64_t word;
+    unsigned i = 0;
+    for (; i < argc && exact_int64_value(argv[i], &word); i++)
+        bits = op == BITWISE_AND   ? bits & word
+               : op == BITWISE_IOR ? bits | word
+                                   : bits ^ word;
+    if (i == argc)
+        return store(bits);
 
-    bignum *result = to_bignum(argv[0]);
-    if (!result) {
-        show_error("%s: expected exact integer", name);
-        return TOK_ERROR;
-    }
-    for (unsigned i = 1; i < argc; i++) {
+    bignum *result = bn_from_int(bits);
+    for (; result && i < argc; i++) {
         bignum *operand = to_bignum(argv[i]);
         if (!operand) {
             bn_free(result);
@@ -1671,94 +1702,84 @@ static unsigned bitwise_fold(unsigned argc, unsigned *argv, const char *name,
         bignum *next = bn_bitwise(result, operand, (int)op);
         bn_free(result);
         bn_free(operand);
-        if (!next) {
-            show_error("%s: out of memory", name);
-            return TOK_ERROR;
-        }
         result = next;
     }
-    return store_integer(result);
+    return store_integer_or_oom(result, name);
 }
 
 static unsigned bitwise_not_value(unsigned value, const char *name)
 {
-    bignum *input = to_bignum(value);
+    int64_t word;
+    if (exact_int64_value(value, &word))
+        return store(~word);
+    const bignum *input = IS_BIGNUM(value) ? get_bignum(value) : NULL;
     if (!input) {
         show_error("%s: expected exact integer", name);
         return TOK_ERROR;
     }
-    bignum *result = bn_bitwise_not(input);
-    bn_free(input);
-    if (!result) {
-        show_error("%s: out of memory", name);
-        return TOK_ERROR;
-    }
-    return store_integer(result);
+    return store_integer_or_oom(bn_bitwise_not(input), name);
 }
 
-static unsigned arithmetic_shift_value(unsigned value_arg,
-                                       unsigned count_arg,
+static unsigned arithmetic_shift_value(unsigned value, unsigned count_arg,
                                        const char *name)
 {
-    bignum *count_value = to_bignum(count_arg);
-    if (!count_value) {
-        show_error("%s: expected exact integer", name);
-        return TOK_ERROR;
-    }
-    int64_t count;
-    if (bn_to_int64(count_value, &count) != 0) {
-        bool left = bn_sign(count_value) > 0;
-        bn_free(count_value);
-        bignum *value = to_bignum(value_arg);
-        if (!value) {
-            show_error("%s: expected exact integer", name);
-            return TOK_ERROR;
-        }
-        int sign = bn_sign(value);
-        bn_free(value);
-        // Zero shifts to zero in either direction; any other value shifted
-        // left this far has no representation.
-        if (left && sign != 0) {
-            show_error("%s: count too large", name);
-            return TOK_ERROR;
-        }
-        return store(sign < 0 ? -1 : 0);
-    }
-    bn_free(count_value);
-    bignum *value = to_bignum(value_arg);
-    if (!value) {
-        show_error("%s: expected exact integer", name);
-        return TOK_ERROR;
-    }
-    if (count >= 0) {
-        if ((uint64_t)count > SIZE_MAX ||
-            ((uint64_t)count > MAX_SHIFT_BITS && bn_sign(value) != 0)) {
-            bn_free(value);
-            show_error("%s: count too large", name);
-            return TOK_ERROR;
-        }
-        bignum *shifted = bn_lshift(value, (size_t)count);
-        bn_free(value);
-        if (!shifted) {
-            show_error("%s: out of memory", name);
-            return TOK_ERROR;
-        }
-        return store_integer(shifted);
+    int64_t word = 0, count;
+    const bignum *large = IS_BIGNUM(value) ? get_bignum(value) : NULL;
+    bool valid = large || exact_int64_value(value, &word);
+    if (IS_BIGNUM(count_arg)) {
+        const bignum *large_count = get_bignum(count_arg);
+        valid = valid && large_count;
+        count = valid && bn_sign(large_count) < 0 ? INT64_MIN : INT64_MAX;
     } else {
-        uint64_t shift = -(uint64_t)count;
-        if (shift > SIZE_MAX) {
-            bn_free(value);
-            show_error("%s: count too large", name);
-            return TOK_ERROR;
-        }
-        bignum *shifted = bn_arshift(value, (size_t)shift);
-        bn_free(value);
-        if (!shifted) {
-            show_error("%s: out of memory", name);
-            return TOK_ERROR;
-        }
-        return store_integer(shifted);
+        valid = valid && exact_int64_value(count_arg, &count);
     }
+    if (!valid) {
+        show_error("%s: expected exact integer", name);
+        return TOK_ERROR;
+    }
+
+    if (count < 0) {
+        uint64_t shift = -(uint64_t)count;
+        if (large)
+            return store_integer_or_oom(
+                bn_arshift(large, shift < SIZE_MAX ? (size_t)shift : SIZE_MAX),
+                name);
+        return store(word >> (shift < 63 ? shift : 63));
+    }
+    if (!large && word == 0)
+        return store(0);
+    if ((uint64_t)count > MAX_SHIFT_BITS) {
+        show_error("%s: count too large", name);
+        return TOK_ERROR;
+    }
+    if (large)
+        return store_integer_or_oom(bn_lshift(large, (size_t)count), name);
+    int64_t shifted;
+    if (count < 63 &&
+        !__builtin_mul_overflow(word, INT64_C(1) << count, &shifted))
+        return store(shifted);
+    bignum *wide = bn_from_int(word);
+    bignum *result = wide ? bn_lshift(wide, (size_t)count) : NULL;
+    bn_free(wide);
+    return store_integer_or_oom(result, name);
+}
+
+// The greatest common divisor of two exact integers.
+static unsigned gcd_value(unsigned a, unsigned b)
+{
+    int64_t left, right;
+    if (exact_int64_value(a, &left) && exact_int64_value(b, &right)) {
+        uint64_t divisor = limb_gcd(safe_abs(left), safe_abs(right));
+        if (divisor <= INT64_MAX)
+            return store((int64_t)divisor);
+        return store_integer_or_oom(bn_from_uint(divisor), "gcd");
+    }
+    bignum *x = to_bignum(a);
+    bignum *y = to_bignum(b);
+    bignum *divisor = x && y ? bn_gcd(x, y) : NULL;
+    bn_free(x);
+    bn_free(y);
+    return store_integer_or_oom(divisor, "gcd");
 }
 
 static unsigned number_to_string_value(unsigned num, int radix,
@@ -2012,6 +2033,8 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     }
     case PSYM2STR:
         return make_string_from_symbol(argv[0], "symbol->string");
+    case PSYMLT:
+        return symbol_less(argv[0], argv[1]);
     case PNUM2STR: {
         int radix;
         if (!parse_optional_radix(argc, argv, "number->string", &radix))
@@ -2116,6 +2139,8 @@ static unsigned apply_bitwise_primitive(unsigned prim_id, unsigned argc,
         return bitwise_not_value(argv[0], "bitwise-not");
     case PARITHSHIFT:
         return arithmetic_shift_value(argv[0], argv[1], "arithmetic-shift");
+    case PGCD:
+        return gcd_value(argv[0], argv[1]);
     case PINTEGERLENGTH:
         return integer_length_value(argv[0]);
     default:
@@ -3840,6 +3865,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTR2SYM:
     case PSTR2UNINTSYM:
     case PSYM2STR:
+    case PSYMLT:
     case PNUM2STR:
     case PSTR2NUM:
     case PMAKESTR:
@@ -4091,6 +4117,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PBITWISENOT:
     case PBITWISEXOR:
     case PARITHSHIFT:
+    case PGCD:
     case PINTEGERLENGTH:
         return apply_bitwise_primitive(prim_id, argc, argv);
 

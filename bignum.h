@@ -108,6 +108,22 @@ bignum *bn_bitwise_not(const bignum *a);
 // ============================================================================
 
 bignum *bn_gcd(const bignum *a, const bignum *b);
+
+static inline limb_t limb_gcd(limb_t a, limb_t b)
+{
+    while (b) {
+        limb_t rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+// The magnitude of x, INT64_MIN included.
+static inline uint64_t safe_abs(int64_t x)
+{
+    return x < 0 ? -(uint64_t)x : (uint64_t)x;
+}
 bignum *bn_pow(const bignum *base, uint64_t exp);
 
 #endif // BIGNUM_H

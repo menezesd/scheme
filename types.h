@@ -575,6 +575,7 @@ enum primitive_id {
     PSTR2SYM,
     PSTR2UNINTSYM,
     PSYM2STR,
+    PSYMLT,
     PNUM2STR,
     PSTR2NUM,
     // Character operations
@@ -912,6 +913,7 @@ enum primitive_id {
     PBYTEVECCOLLECTCHUNKS,
     PWRITEU8FILE,
     PREADU8FILE,
+    PGCD,
     PINTEGERLENGTH,
     PLISTCOPY,
     PVECSPLICE,

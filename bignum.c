@@ -1481,15 +1481,10 @@ bignum *bn_gcd(const bignum *a, const bignum *b)
 
     while (!bn_is_zero(y)) {
         if (x->len == 1) {
-            uint64_t u = x->limbs[0], v = y->limbs[0];
-            while (v) {
-                uint64_t r = u % v;
-                u = v;
-                v = r;
-            }
+            limb_t divisor = limb_gcd(x->limbs[0], y->limbs[0]);
             bn_free(x);
             bn_free(y);
-            return bn_from_uint(u);
+            return bn_from_uint(divisor);
         }
         if (!bn_gcd_step(&x, &y)) {
             bn_free(x);

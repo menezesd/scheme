@@ -1535,17 +1535,15 @@
                          (raise-continuable condition)))
                       clause ...))))))))
           (lambda ()
-            (call-with-values
-             (lambda () body ...)
-             ;; A normal return needs no escape: returning the thunk from
-             ;; the with-exception-handler body already uninstalls the
-             ;; handler, and the outer application calls it. Invoking
-             ;; guard-k here (as the R7RS reference expansion does) would
-             ;; restore a copied stack on every exit, which makes nested or
-             ;; recursive guards quadratic.
-             (lambda args
-               (lambda ()
-                 (apply values args))))))))))))
+            ;; Multiple values too are one object.
+            (let ((result (let () body ...)))
+              ;; A normal return needs no escape: returning the thunk from
+              ;; the with-exception-handler body already uninstalls the
+              ;; handler, and the outer application calls it. Invoking
+              ;; guard-k here (as the R7RS reference expansion does) would
+              ;; restore a copied stack on every exit, which makes nested or
+              ;; recursive guards quadratic.
+              (lambda () result))))))))))
 
 (define-syntax guard-aux
   (syntax-rules (else =>)
@@ -1872,20 +1870,6 @@
 ; case discards b, and lcm2's returns a fresh 0, so a zero operand would
 ; otherwise silently drop the inexactness of the whole call. Track it across
 ; the argument list and coerce once at the end.
-(define (%gcd2 a b)
-  (cond ((= b 0) (abs a))
-        ((= a 0) (abs b))
-        ((and (< -1073741824 a 1073741824) (< -1073741824 b 1073741824))
-         (let loop ((a a) (b b))
-           (if (= b 0)
-               (abs a)
-               (loop b (remainder a b)))))
-        ; Large operands: reducing b/a runs the native (Lehmer) bignum gcd,
-        ; and the reduced denominator is a / gcd.
-        (else
-         (let ((a (abs a)) (b (abs b)))
-           (quotient a (denominator (/ b a)))))))
-
 (define (%fold-exact-integers who combine initial args)
   (let loop ((result initial) (rest args) (any-inexact? #f))
     (if (null? rest)
@@ -3467,6 +3451,12 @@
                    (if (null? maybe-eq) equal? (car maybe-eq)))))
           (filter! (lambda (pair) (not (eq key (car pair)))) alist)))))
 
+; named-lambda - a lambda with a name for debugging; as in MIT, the name is
+; not bound in the body.
+(define-syntax named-lambda
+  (syntax-rules ()
+    ((_ (name . formals) body ...) (lambda formals body ...))))
+
 ;;; ============================================================================
 ;;; Dynamic-wind (R5RS)
 ;;; ============================================================================
@@ -3474,76 +3464,35 @@
 ; Wind stack: list of (before . after) pairs
 (define *wind-stack* '())
 
-; Helper: execute wind thunks when jumping between continuation points.
-; `from`/`to` are wind-stacks (innermost frame at the head, see
-; *wind-stack* above), and any real common ancestor context corresponds to
-; a common TAIL of the two lists - so this is the classic "find the
-; convergence point of two lists that may differ in length" problem.
-; Popping one frame off *each* side per step (as a naive implementation
-; might) only finds that point when the lists happen to have equal
-; length; when they don't, the shorter side hits '() first and the
-; unequal-length remainder of the longer side gets misidentified as
-; divergent, spuriously unwinding/rewinding dynamic-wind frames that were
-; never actually left. Fix: first equalize lengths by consuming the
-; longer list's extra head frames (running their thunks - after-thunks
-; for `from`, before-thunks for `to`), then walk the equal-length
-; remainders together to find the true common tail.
+; Leave the frames of `from` that `to` does not have, innermost first, and
+; enter those of `to`, outermost first. The two are wind stacks (see above) of
+; the given depths, so the frames that they share are a common tail.
+;
+; Every before/after thunk runs in the dynamic extent OUTSIDE its own frame
+; (R7RS 6.10): *wind-stack* is the frame's tail while the thunk runs. Leaving
+; the frame on the stack made a continuation escape from an after thunk unwind
+; through that same frame and re-run the thunk.
+(define (%rewind from from-depth to to-depth)
+  (if (not (eq? from to))
+      (let ((leave? (>= from-depth to-depth))
+            (enter? (<= from-depth to-depth)))
+        (if leave?
+            (begin
+              (set! *wind-stack* (cdr from))
+              ((cdar from))))
+        (%rewind (if leave? (cdr from) from)
+                 (if leave? (- from-depth 1) from-depth)
+                 (if enter? (cdr to) to)
+                 (if enter? (- to-depth 1) to-depth))
+        (if enter?
+            (begin
+              (set! *wind-stack* (cdr to))
+              ((caar to)))))))
+
+; Run the thunks that jumping from one continuation to another calls for.
 (define (do-wind from to)
-  (define (length-of lst)
-    (if (circular-list? lst)
-        (error "dynamic-wind: circular wind stack")
-        (let loop ((l lst) (n 0))
-          (if (null? l) n (loop (cdr l) (+ n 1))))))
-  ; Every before/after thunk runs in the dynamic extent OUTSIDE its own
-  ; frame (R7RS 6.10): *wind-stack* is the frame's tail while the thunk
-  ; runs.  Leaving the frame on the stack made a continuation escape from
-  ; an after thunk unwind through that same frame and re-run the thunk.
-  ;
-  ; Run after-thunks for the n innermost (head) frames of `from` that have
-  ; no counterpart in `to` because `to` is shorter. Innermost-first order
-  ; (head to tail) is correct for unwinding.
-  (define (unwind-extra from n)
-    (if (= n 0)
-        from
-        (begin
-          (set! *wind-stack* (cdr from))
-          ((cdar from))
-          (unwind-extra (cdr from) (- n 1)))))
-  ; Run before-thunks for the n innermost (head) frames of `to` that have
-  ; no counterpart in `from` because `from` is shorter. Must run
-  ; outermost-first (reverse of `to`'s head-to-tail order), so recurse
-  ; down to the equal-length point first and run each thunk as the
-  ; recursion returns.
-  (define (rewind-extra to n)
-    (if (= n 0)
-        to
-        (let ((rest (rewind-extra (cdr to) (- n 1))))
-          (set! *wind-stack* (cdr to))
-          ((caar to))
-          rest)))
-  ; `from`/`to` now have equal length. Find the common tail: unwind from's
-  ; divergent prefix innermost-first (before recursing), then rewind to's
-  ; divergent prefix outermost-first (after recursing).
-  (define (converge from to)
-    (if (eq? from to)
-        to
-        (begin
-          (set! *wind-stack* (cdr from))
-          ((cdar from))
-          (let ((common (converge (cdr from) (cdr to))))
-            (set! *wind-stack* (cdr to))
-            ((caar to))
-            common))))
-  (unless (eq? from to)
-    (let* ((from-len (length-of from))
-           (to-len (length-of to))
-           (from1 (if (> from-len to-len)
-                      (unwind-extra from (- from-len to-len))
-                      from))
-           (to1 (if (> to-len from-len)
-                    (rewind-extra to (- to-len from-len))
-                    to)))
-      (converge from1 to1)))
+  (if (not (eq? from to))
+      (%rewind from (length from) to (length to)))
   (set! *wind-stack* to))
 
 ; exit runs dynamic-wind after-thunks before terminating (R7RS 6.11: exit
@@ -3567,12 +3516,10 @@
     (before)
     (let ((outer *wind-stack*))
       (set! *wind-stack* (cons (cons before after) outer))
-      (call-with-values
-        body
-        (lambda results
-          (set! *wind-stack* outer)
-          (after)
-          (apply values results))))))
+      (let ((result (body))) ; multiple values too are one object
+        (set! *wind-stack* outer)
+        (after)
+        result))))
 
 ; fluid-let's expansion calls this alias, so that fluid-let of dynamic-wind
 ; itself still works.
@@ -3591,15 +3538,15 @@
       (let ((winds *wind-stack*))
         (primitive-call/cc
          (lambda (cont)
-           (define (%continuation . vals)
-             (if %within-continuation-thunk
-                 (let ((thunk %within-continuation-thunk))
-                   (set! %within-continuation-thunk #f)
-                   (do-wind *wind-stack* winds)
-                   (call-with-values thunk cont))
-                 (do-wind *wind-stack* winds))
-             (apply cont vals))
-           (proc %continuation)))))))
+           (proc
+            (named-lambda (%continuation . vals)
+              (if %within-continuation-thunk
+                  (let ((thunk %within-continuation-thunk))
+                    (set! %within-continuation-thunk #f)
+                    (do-wind *wind-stack* winds)
+                    (call-with-values thunk cont))
+                  (do-wind *wind-stack* winds))
+              (apply cont vals)))))))))
 
 (define call/cc call-with-current-continuation)
 
@@ -3691,27 +3638,35 @@
   (%make-port-parameter current-error-port set-current-error-port!
                         output-port? "current-error-port"))
 
+; Exchange the value of each parameter with the one beside it in bindings, a
+; list of (parameter . value). Swapping preserves changes made inside the
+; extent when a continuation reenters it, without running the converter again.
+(define (%swap-parameters! bindings)
+  (if (pair? bindings)
+      (let* ((binding (car bindings))
+             (parameter (car binding))
+             (previous (parameter)))
+        (parameter (cdr binding) %parameter-raw-set-tag)
+        (set-cdr! binding previous)
+        (%swap-parameters! (cdr bindings)))))
+
 (define (%call-with-parameterization parameters vals thunk)
-  ; Evaluate and convert every value before changing the dynamic environment.
-  (let ((bindings (map (lambda (p val)
-                         (guarantee parameter? p 'parameterize*)
-                         (cons p (p val %parameter-convert-tag)))
-                       (reverse parameters) (reverse vals))))
-    (let bind ((remaining bindings))
-      (if (null? remaining)
-          (thunk)
-          (let* ((binding (car remaining))
-                 (p (car binding))
-                 (value (cdr binding)))
-            ; Swapping preserves changes made inside the extent when a
-            ; continuation reenters it, without running the converter again.
-            (define (swap!)
-              (let ((previous (p)))
-                (p value %parameter-raw-set-tag)
-                (set! value previous)))
-            (dynamic-wind swap!
-                          (lambda () (bind (cdr remaining)))
-                          swap!))))))
+  ; Convert every value, the last one first, before changing anything.
+  (let loop ((parameters (reverse parameters))
+             (vals (reverse vals))
+             (bindings '()))
+    (if (pair? parameters)
+        (let ((parameter (car parameters)))
+          (guarantee parameter? parameter 'parameterize*)
+          (loop (cdr parameters)
+                (cdr vals)
+                (cons (cons parameter
+                            (parameter (car vals) %parameter-convert-tag))
+                      bindings)))
+        ; Of two values for one parameter the first counts, so it is set last.
+        (dynamic-wind (lambda () (%swap-parameters! (reverse bindings)))
+                      thunk
+                      (lambda () (%swap-parameters! bindings))))))
 
 ;; MIT's procedural parameterize: bindings is a list of (parameter . value).
 (define (parameterize* bindings thunk)
@@ -7761,19 +7716,25 @@
   (if (not (vector? vector)) (%wrong-type "subvector-fill!" vector))
   (vector-fill! vector value start end))
 
+; These copy element by element, from the left and from the right. That is what
+; copying all at once does, unless it runs into what it has already copied.
 (define (%subvector-move-left! from start end to at)
-  (let loop ((i start) (j at))
-    (if (< i end)
-        (begin
-          (vector-set! to j (vector-ref from i))
-          (loop (+ i 1) (+ j 1))))))
+  (if (and (eq? from to) (< start at end))
+      (let loop ((i start) (j at))
+        (if (< i end)
+            (begin
+              (vector-set! to j (vector-ref from i))
+              (loop (+ i 1) (+ j 1)))))
+      (%vector-copy-range! to at from start end)))
 
 (define (%subvector-move-right! from start end to at)
-  (let loop ((i (- end 1)) (j (+ at (- end start 1))))
-    (if (>= i start)
-        (begin
-          (vector-set! to j (vector-ref from i))
-          (loop (- i 1) (- j 1))))))
+  (if (and (eq? from to) (< at start (+ at (- end start))))
+      (let loop ((i (- end 1)) (j (+ at (- end start 1))))
+        (if (>= i start)
+            (begin
+              (vector-set! to j (vector-ref from i))
+              (loop (- i 1) (- j 1)))))
+      (%vector-copy-range! to at from start end)))
 
 ; MIT's subvector-move-left! and -right! (from start end to at) check every
 ; argument's type in order, then the ranges of end, start and at, and name
@@ -8045,12 +8006,6 @@
 
 ;;; --- Special forms ----------------------------------------------------------
 
-; named-lambda - a lambda with a name for debugging; as in MIT, the name is
-; not bound in the body.
-(define-syntax named-lambda
-  (syntax-rules ()
-    ((_ (name . formals) body ...) (lambda formals body ...))))
-
 ; fluid-let - dynamically rebind existing variables for the extent of the
 ; body, swapping values on every entry and exit (continuations included).
 ; Each variable's other value lives in a temporary of its own, and the swap
@@ -8107,11 +8062,6 @@
 
 (define (symbol-append . objects)
   (string->symbol (apply string objects)))
-
-(define (symbol<? x y)
-  (if (not (and (symbol? x) (symbol? y)))
-      (error "symbol<?: expected symbols"))
-  (string<? (symbol->string x) (symbol->string y)))
 
 (define (char-ascii? char)
   (< (char->integer char) 128))

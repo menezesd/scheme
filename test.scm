@@ -11992,6 +11992,124 @@
                         wrong
                         (cons bits wrong)))))))
 
+;;; A continuation is entered through the before thunks of its extent, the
+;;; outermost first, once the after thunks of the one left have run
+(define wind-trace '())
+(define (within-winds names thunk)
+  (define (note! what)
+    (set! wind-trace (cons (cons what (car names)) wind-trace)))
+  (if (null? names)
+      (thunk)
+      (dynamic-wind (lambda () (note! 'in))
+                    (lambda () (within-winds (cdr names) thunk))
+                    (lambda () (note! 'out)))))
+(define (winds-between shared from to)
+  (let ((entry #f) (entered? #f))
+    (within-winds shared
+      (lambda ()
+        (within-winds to
+          (lambda ()
+            (call-with-current-continuation (lambda (k) (set! entry k)))))
+        (if (not entered?)
+            (begin
+              (set! entered? #t)
+              (set! wind-trace '())
+              (within-winds from (lambda () (entry #f))))
+            (set! wind-trace (reverse wind-trace)))))
+    wind-trace))
+(test "winding to a deeper extent"
+      '((in . a) (out . a) (in . b) (in . c) (out . c) (out . b))
+      (winds-between '() '(a) '(b c)))
+(test "winding to a shallower extent, within another"
+      '((out . s) (in . a) (in . b) (out . b) (out . a) (in . c) (out . c))
+      (winds-between '(s) '(a b) '(c)))
+(test "winding between extents as deep"
+      '((in . a) (in . b) (out . b) (out . a)
+        (in . c) (in . d) (out . d) (out . c))
+      (winds-between '() '(a b) '(c d)))
+
+;;; One dynamic extent serves all the parameters of a parameterize
+(define converted '())
+(define (converting-parameter name value)
+  (make-settable-parameter value
+    (lambda (x) (set! converted (cons (list name x) converted)) x)))
+(define param-a (converting-parameter 'a 0))
+(define param-b (converting-parameter 'b 10))
+(set! converted '())
+(test "of two values for one parameter the first counts" 1
+      (parameterize ((param-a 1) (param-a 2)) (param-a)))
+(test "values are converted last to first" '((a 1) (a 2)) converted)
+(test "both values are undone" '(0 10) (list (param-a) (param-b)))
+(test "a parameter changed inside is changed again on reentry"
+      '((1 2 3) 0 10)
+      (let ((entry #f) (seen '()))
+        (parameterize ((param-a 1) (param-b 20))
+          (call-with-current-continuation (lambda (k) (set! entry k)))
+          (set! seen (cons (param-a) seen))
+          (param-a (+ (param-a) 1)))
+        (if (< (length seen) 3) (entry #f))
+        (list (reverse seen) (param-a) (param-b))))
+(test "multiple values leave a dynamic extent" '(1 2)
+      (call-with-values
+        (lambda () (parameterize ((param-a 1)) (values (param-a) 2)))
+        list))
+(test "multiple values leave a guard" '(1 2)
+      (call-with-values (lambda () (guard (e (#t 0)) (values 1 2))) list))
+(test "a guard body may define" 3
+      (guard (e (#t 0)) (define x 1) (define y 2) (+ x y)))
+
+;;; Bit operations are done on machine words where they fit
+(test "shifts around the size of a word"
+      '(4611686018427387904 9223372036854775808 -9223372036854775808
+        -18446744073709551616 0 -1 -1 0)
+      (list (arithmetic-shift 1 62) (arithmetic-shift 1 63)
+            (arithmetic-shift -1 63) (arithmetic-shift -1 64)
+            (arithmetic-shift 5 -63) (arithmetic-shift -5 -63)
+            (arithmetic-shift -5 (- (expt 2 80)))
+            (arithmetic-shift 5 (- (expt 2 80)))))
+(test "bit operations on small and big integers"
+      '(18446744073709551615 -1 0 18446744073709551613 -18446744073709551617)
+      (let ((big (- (expt 2 64) 1)))
+        (list (bitwise-and -1 big -1) (bitwise-ior -1 big)
+              (bitwise-xor 5 big 5 big) (bitwise-xor 2 big)
+              (bitwise-not (+ big 1)))))
+(test "gcd around the size of a word"
+      (list (expt 2 63) (expt 2 63) 1 (expt 3 30) 6)
+      (list (gcd (- (expt 2 63)) 0) (gcd (- (expt 2 63)) (expt 2 70))
+            (gcd (expt 3 50) (expt 2 70)) (gcd (expt 3 30) (- (expt 3 60)))
+            (gcd 12 -18)))
+
+;;; Comparisons that go on for long, of circular and of shared structures
+(define (circular-iota n)
+  (let ((items (iota n)))
+    (set-cdr! (last-pair items) items)
+    items))
+(define (shared-tree depth)
+  (let loop ((i 0) (tree (list 1)))
+    (if (= i depth) tree (loop (+ i 1) (cons tree tree)))))
+(test "equal? of long, circular and shared structures" '(#t #f #t #f #t #f)
+      (list (equal? (circular-iota 20000) (circular-iota 20000))
+            (equal? (circular-iota 20000) (circular-iota 20001))
+            (equal? (shared-tree 100) (shared-tree 100))
+            (equal? (shared-tree 100) (shared-tree 101))
+            (equal? (iota 50000) (iota 50000))
+            (equal? (iota 50000) (append (iota 49999) '(x)))))
+
+;;; Moving a part of a vector within it, in either direction
+(define (moved move! start end at)
+  (let ((v (vector 0 1 2 3 4 5 6 7)))
+    (move! v start end v at)
+    (vector->list v)))
+(test "overlapping subvector moves"
+      '((2 3 4 5 4 5 6 7) (0 1 0 1 0 1 6 7) (4 5 4 5 4 5 6 7) (0 1 0 1 2 3 6 7))
+      (list (moved subvector-move-left! 2 6 0)
+            (moved subvector-move-left! 0 4 2)
+            (moved subvector-move-right! 2 6 0)
+            (moved subvector-move-right! 0 4 2)))
+(test "symbol<? orders by code points" '(#t #f #f #t)
+      (list (symbol<? 'abc 'abd) (symbol<? 'abc 'abc) (symbol<? 'b 'abc)
+            (symbol<? 'z 'λ)))
+
 ;;; Source nested deeply: compiling it takes time in proportion, more or less,
 ;;; whatever each level closes over or assigns
 (define (nested-source n innermost wrap)
