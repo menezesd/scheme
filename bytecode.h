@@ -287,6 +287,9 @@ typedef struct code_object {
     // arity, once the code is verified, if there are no optional or rest
     // parameters; otherwise CODE_NO_FAST_CALL.
     unsigned fast_argc;
+    // Likewise, that it can be called the short way with arity arguments or
+    // more, the rest of them becoming a list.
+    bool fast_rest;
     bool has_rest;     // True if has rest parameter
     unsigned optional_max_plus_one; // 0 if unbounded or no optional formals
     bool use_locals;   // True if params are stack locals (not in env)
@@ -334,6 +337,7 @@ static inline void code_unverify(code_object *code)
 {
     code->verified = false;
     code->fast_argc = CODE_NO_FAST_CALL;
+    code->fast_rest = false;
 }
 
 // Where a code object came from. The strings are permanent and not owned:
@@ -523,7 +527,13 @@ typedef struct compile_ctx {
     code_object *code;          // Code object being built
     struct compile_ctx *parent; // Parent context (for nested lambdas)
     unsigned env;               // Compile-time environment (for macros)
-    bool tail_position;         // True if compiling in tail position
+    // What the expression being compiled is in tail position of: this many of
+    // the loops compiled in place around it, innermost first, then the
+    // procedure itself. 0 if it is not a tail position; all of them and the
+    // procedure is open_loop_count + 1.
+    unsigned tail_levels;
+    struct open_loop *open_loop; // innermost loop being compiled in place
+    unsigned open_loop_count;
     bool immutable_base;       // All externally supplied frames are immutable
     unsigned known_lambdas;     // Alist of (var-id . lambda-expr) for inlining
     // Stack locals: map param symbol IDs to stack slots
@@ -569,8 +579,9 @@ typedef struct compile_ctx {
     struct let_slot_binding *let_bindings; // open slot bindings, innermost last
     unsigned let_binding_count;
     unsigned let_binding_cap;
-    unsigned let_scope_counter;  // inlined scopes seen in this attempt
-    unsigned *let_scope_bans;    // scopes a previous attempt found unsafe
+    uint64_t let_scope;          // path of the current scope (let_scope_enter)
+    unsigned let_scope_children; // scopes seen so far directly inside it
+    uint64_t *let_scope_bans;    // scopes a previous attempt found unsafe
     unsigned let_scope_ban_count;
     unsigned let_scope_ban_cap;
     bool let_slot_retry;         // this attempt banned a scope: recompile

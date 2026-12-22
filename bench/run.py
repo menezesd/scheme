@@ -3,8 +3,10 @@
 
     bench/run.py [--vesper PATH] [--against PATH] [--mit] [-n RUNS] [NAME ...]
 
-Each program runs RUNS times and the fastest run counts; the time a script
-that does nothing takes is listed as "startup" and is not subtracted.
+Each program runs RUNS times and the run that took the least processor time
+counts (what else the machine is doing affects that less than elapsed time);
+what a script that does nothing takes is listed as "startup" and is not
+subtracted.
 --against names another vesper binary (a build of an earlier commit, say) and
 adds a column with the speedup over it; the two take turns, so that a change
 in the machine's speed affects both alike. --mit also times one run of each under
@@ -13,24 +15,26 @@ mit-scheme's interpreter and reports any program whose output differs.
 import argparse
 import math
 import pathlib
+import resource
 import shutil
 import subprocess
 import sys
-import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 
 
 def run_once(command):
-    start = time.perf_counter()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     done = subprocess.run(command, stdin=subprocess.DEVNULL,
                           capture_output=True)
-    elapsed = time.perf_counter() - start
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    seconds = (after.ru_utime - before.ru_utime
+               + after.ru_stime - before.ru_stime)
     if done.returncode != 0:
         sys.exit(f"{' '.join(map(str, command))} exited with "
                  f"{done.returncode}:\n{done.stdout.decode()}"
                  f"{done.stderr.decode()}")
-    return elapsed, done.stdout.decode()
+    return seconds, done.stdout.decode()
 
 
 def best_of(runs, *commands):

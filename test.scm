@@ -11413,6 +11413,60 @@
       '((100 14 15 115 #f #t) (100 16 17 117 #t #f))
       (begin (fast-warm fast-inner 5) (list (fast-inner 7) (fast-inner 8))))
 
+;; apply, rest parameters some closure captures, and list walks.
+(define (fast-report thunk)
+  (call/cc (lambda (k)
+             (with-exception-handler
+              (lambda (e) (k (condition/report-string e))) thunk))))
+(define (fast-captured a b . r) (lambda () (list a b r)))
+(define (fast-captured-all . r) (lambda () (set! r (cons 'n r)) r))
+(define (fast-apply f . args) (apply f args))
+(define (fast-apply-mid f l) (apply f 1 2 l))
+(define (fast-apply-tail n l)
+  (if (= n 0) (apply list n l) (apply fast-apply-tail (- n 1) (list l))))
+(define (fast-lists l) (list (length l) (reverse l) (list? l)))
+(define fast-circle (let ((l (list 1 2 3))) (set-cdr! (cddr l) l) l))
+(test "apply and rest parameters in warm code"
+      '((1 2 ()) (1 2 (3 4)) (n) (n 1 2) (1 2 (3)) 6.5 (1 2) #(1 2 3 4)
+        (n 1 2 7) (0 5 6) 499500)
+      (let ((once (lambda ()
+                    (list ((fast-captured 1 2)) ((fast-captured 1 2 3 4))
+                          ((fast-captured-all)) ((fast-captured-all 1 2))
+                          ((fast-apply fast-captured 1 2 3))
+                          (fast-apply + 1 2 3.5)
+                          (fast-apply-mid list '())
+                          (fast-apply-mid vector '(3 4))
+                          ((fast-apply-mid fast-captured-all '(7)))
+                          (fast-apply-tail 1000 '(5 6))
+                          (apply + (iota 1000))))))
+        (fast-warm once)
+        (once)))
+(test "warm apply and list walks report improper lists"
+      '("apply: Improper argument list (1 2 . 3)"
+        "The object (1 . 2), passed as an argument to length, is not the correct type."
+        #f #f)
+      (begin
+        (fast-warm fast-lists '(1 2 3))
+        (list (fast-report (lambda () (fast-apply-mid list 3)))
+              (fast-report (lambda () (length '(1 . 2))))
+              (list? '(1 2 . 3))
+              (list? fast-circle))))
+(test "list walks of any length" '((3 (3 2 1) #t) (0 () #t) 5000 5000 #t)
+      (let ((long (iota 5000)))
+        (list (fast-lists '(1 2 3)) (fast-lists '())
+              (length long) (+ 1 (car (reverse long))) (list? long))))
+(define fast-cell 1)
+(define (fast-exchange v) (set! fast-cell v))
+(test "set! returns the old value from warm code" '(1 2 3)
+      (begin (fast-warm fast-exchange 1)
+             (let* ((a (fast-exchange 2)) (b (fast-exchange 3))
+                    (c (fast-exchange 4)))
+               (list a b c))))
+(define (fast-abs x) (abs x))
+(fast-warm fast-abs -1)
+(test "abs of every kind of number" '(1 1073741824 1.5 1/2 9223372036854775808)
+      (map fast-abs '(-1 -1073741824 -1.5 -1/2 -9223372036854775808)))
+
 ;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================

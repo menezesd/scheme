@@ -4117,8 +4117,7 @@ TEST(vm_pair_mutators_reuse_the_operand_slots)
         unsigned pair = vm.stack[0];
         ASSERT(IS_PAIR(pair));
         unsigned stored = opcodes[i] == OP_SETCAR ? car(pair) : cdr(pair);
-        ASSERT(IS_NUM(stored));
-        ASSERT_EQ(CELL_ID(stored), 42);
+        ASSERT_EQ(stored, MAKE_FIXNUM(42)); // unboxed, as cons leaves it
         ASSERT_EQ(opcodes[i] == OP_SETCAR ? cdr(pair) : car(pair),
                   ctx.atom_false);
         vm_free(&vm);
