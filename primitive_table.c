@@ -421,13 +421,13 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PRECORDTYPEFIELDINDEX] = PRIM("%record-type-field-index", 3, 3, 0),
     [PRECORDTYPESEALEDP] = PRIM("%record-type-sealed?", 1, 1, 0),
     [PRECORDLAYOUT] = PRIM("%record-layout", 3, 3, 0),
-    [PMAKERECORD] = PRIM("%make-record", 2, ANY, OWN_ARITY),
+    [PMAKERECORD] = PRIM("%make-record", 2, ANY, OWN_ARITY | FIXNUM_ARGS),
     [PRECORDP] = PRIM_AS("%record?", 1, 1, 0, "record?"),
     [PRECORDOFP] = PRIM("%record-of?", 2, 2, 0),
     [PRECORDTYPEDESCRIPTOR] = PRIM_AS("%record-type-descriptor", 1, 1, 0,
                                       "record-type-descriptor"),
-    [PRECORDREF] = PRIM("%record-ref", 4, 4, 0),
-    [PRECORDSET] = PRIM("%record-set!", 5, 5, UNSPEC),
+    [PRECORDREF] = PRIM("%record-ref", 4, 4, FIXNUM_ARGS),
+    [PRECORDSET] = PRIM("%record-set!", 5, 5, FIXNUM_ARGS | UNSPEC),
     [PREGISTERBUILTINRECORDTYPE] =
         PRIM("%register-builtin-record-type!", 2, 2, 0),
 

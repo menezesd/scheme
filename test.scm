@@ -11813,6 +11813,49 @@
 ;;; Summary
 ;;; ============================================================================
 
+;;; An integer in a variable, a pair, a vector or a record is the same whether
+;;; it was computed there or read from the source
+(define (computed-three) (+ 1 2))
+(define integer-global (computed-three))
+(set! integer-global (- (+ integer-global 1) 1))
+(define-record-type integer-box (make-integer-box value) integer-box?
+  (value integer-box-value set-integer-box-value!))
+(define integer-vector (make-vector 2 0))
+(vector-set! integer-vector 0 (computed-three))
+(vector-set! integer-vector 1 integer-global)
+(define integer-places
+  (let ((box (make-integer-box (computed-three)))
+        (assigned (make-integer-box #f)))
+    (set-integer-box-value! assigned (computed-three))
+    (list integer-global
+          (vector-ref integer-vector 0)
+          (integer-box-value box)
+          (integer-box-value assigned)
+          ((lambda (x) ((lambda () x))) (computed-three))
+          (car ((lambda rest rest) (computed-three)))
+          (call-with-values (lambda () (values (computed-three) 4))
+            (lambda (x y) x)))))
+(test "computed integers" '(#t #t (3) (3 . b) d "3" 3. yes 8)
+      (let ((results
+             (map (lambda (x)
+                    (list (eq? x 3) (equal? (vector x) '#(3)) (memv x '(1 2 3))
+                          (assoc x '((3 . b))) (vector-ref '#(a b c d) x)
+                          (number->string x) (exact->inexact x)
+                          (case x ((3) 'yes) (else 'no)) (expt 2 x)))
+                  integer-places)))
+        (and (apply = integer-places)
+             (every (lambda (r) (equal? r (car results))) results)
+             (car results))))
+(test "computed integers as hash table keys" '(2 3 3)
+      (let ((table (make-equal-hash-table)))
+        (for-each (lambda (x)
+                    (hash-table-set! table x x)
+                    (hash-table-set! table (vector x) x))
+                  integer-places)
+        (list (hash-table-size table)
+              (hash-table-ref/default table 3 #f)
+              (hash-table-ref/default table '#(3) #f))))
+
 ;;; Source nested deeply: compiling it takes time in proportion, more or less,
 ;;; whatever each level closes over or assigns
 (define (nested-source n innermost wrap)

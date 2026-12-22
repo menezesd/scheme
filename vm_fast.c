@@ -50,9 +50,18 @@ static inline bool has_type(unsigned v, int type)
     return !IS_FIXNUM(v) && CELL_TYPE(v) == type;
 }
 
+// The cell of a pair, or NULL if v is something else.
+static inline const cons_cell *pair_cell(unsigned v)
+{
+    if (IS_FIXNUM(v))
+        return NULL;
+    const cons_cell *cell = &cons_cells[v];
+    return cell->type == BT_CONS ? cell : NULL;
+}
+
 static inline bool is_pair(unsigned v)
 {
-    return has_type(v, BT_CONS);
+    return pair_cell(v) != NULL;
 }
 
 static inline bool is_vector(unsigned v)
@@ -65,11 +74,15 @@ static inline bool is_flonum(unsigned v)
     return has_type(v, BT_INEXACT);
 }
 
-enum answer { NO, YES, UNDECIDED };
+struct answer {
+    bool decided;
+    bool holds;
+};
+#define UNDECIDED ((struct answer){false, false})
 
-static inline enum answer answer(bool holds)
+static inline struct answer answer(bool holds)
 {
-    return holds ? YES : NO;
+    return (struct answer){true, holds};
 }
 
 #define FIX_BOTH(a, b) ((a) & (b) & FIXNUM_TAG)
@@ -136,71 +149,41 @@ static inline bool make_flonum(double value, unsigned *out)
 }
 
 // a op b for exact integers that fit an int64_t but not both a fixnum, or
-// whose result does not. These are kept out of the loop, whose registers
-// they would take.
-static bool make_int64(int64_t value, unsigned *out)
+// whose result does not; NO_VALUE for what the loop leaves to vm_dispatch.
+// These are kept out of the loop, whose registers they would take, and return
+// their result so that the loop can have its own in a register.
+#define NO_VALUE TOK_ERROR
+
+static unsigned make_int64(int64_t value)
 {
-    if (FITS_FIXNUM(value)) {
-        *out = MAKE_FIXNUM((int32_t)value);
-        return true;
+    if (FITS_FIXNUM(value))
+        return MAKE_FIXNUM((int32_t)value);
+    return nursery_has_room(1) ? store(value) : NO_VALUE;
+}
+
+#define INT64_OPERATION(name, possible, result)                                \
+    __attribute__((noinline)) static unsigned int64_##name(unsigned a,         \
+                                                           unsigned b)         \
+    {                                                                          \
+        int64_t x, y, r;                                                       \
+        if (!int64_operand(a, &x) || !int64_operand(b, &y) || !(possible))     \
+            return NO_VALUE;                                                   \
+        return make_int64(result);                                             \
     }
-    if (!nursery_has_room(1))
-        return false;
-    *out = store(value);
-    return true;
-}
+INT64_OPERATION(add, !__builtin_add_overflow(x, y, &r), r)
+INT64_OPERATION(sub, !__builtin_sub_overflow(x, y, &r), r)
+INT64_OPERATION(mul, !__builtin_mul_overflow(x, y, &r), r)
+// INT64_MIN over -1 is out of range, and its remainder is a trap too.
+INT64_OPERATION(quotient, y != 0 && (y != -1 || x != INT64_MIN), (r = x / y))
+INT64_OPERATION(remainder, y != 0, (r = y == -1 ? 0 : x % y))
+INT64_OPERATION(mod, y != 0,
+                (r = y == -1 ? 0 : x % y, r != 0 && (r ^ y) < 0 ? r + y : r))
+#undef INT64_OPERATION
 
-__attribute__((noinline)) static bool int64_add(unsigned a, unsigned b,
-                                                unsigned *out)
+static inline bool has_value(unsigned value, unsigned *out)
 {
-    int64_t x, y, sum;
-    return int64_operand(a, &x) && int64_operand(b, &y) &&
-           !__builtin_add_overflow(x, y, &sum) && make_int64(sum, out);
-}
-
-__attribute__((noinline)) static bool int64_sub(unsigned a, unsigned b,
-                                                unsigned *out)
-{
-    int64_t x, y, difference;
-    return int64_operand(a, &x) && int64_operand(b, &y) &&
-           !__builtin_sub_overflow(x, y, &difference) &&
-           make_int64(difference, out);
-}
-
-__attribute__((noinline)) static bool int64_mul(unsigned a, unsigned b,
-                                                unsigned *out)
-{
-    int64_t x, y, product;
-    return int64_operand(a, &x) && int64_operand(b, &y) &&
-           !__builtin_mul_overflow(x, y, &product) && make_int64(product, out);
-}
-
-__attribute__((noinline)) static bool int64_mod(unsigned a, unsigned b,
-                                                unsigned *out)
-{
-    int64_t x, y;
-    if (!int64_operand(a, &x) || !int64_operand(b, &y) || y == 0)
-        return false;
-    int64_t r = y == -1 ? 0 : x % y;
-    if (r != 0 && (r ^ y) < 0)
-        r += y;
-    return make_int64(r, out);
-}
-
-__attribute__((noinline)) static bool int64_quotient(unsigned a, unsigned b,
-                                                     unsigned *out)
-{
-    int64_t x, y;
-    return int64_operand(a, &x) && int64_operand(b, &y) && y != 0 &&
-           (y != -1 || x != INT64_MIN) && make_int64(x / y, out);
-}
-
-__attribute__((noinline)) static bool int64_remainder(unsigned a, unsigned b,
-                                                      unsigned *out)
-{
-    int64_t x, y;
-    return int64_operand(a, &x) && int64_operand(b, &y) && y != 0 &&
-           make_int64(y == -1 ? 0 : x % y, out);
+    *out = value;
+    return value != NO_VALUE;
 }
 
 // -1, 0 or 1 as a is less than, equal to or greater than b; 2 if they are not
@@ -225,7 +208,7 @@ static inline bool do_ADD(unsigned a, unsigned b, unsigned *out)
     }
     if (double_operands(a, b, &x, &y))
         return make_flonum(x + y, out);
-    return int64_add(a, b, out);
+    return has_value(int64_add(a, b), out);
 }
 
 static inline bool do_SUB(unsigned a, unsigned b, unsigned *out)
@@ -240,7 +223,7 @@ static inline bool do_SUB(unsigned a, unsigned b, unsigned *out)
     }
     if (double_operands(a, b, &x, &y))
         return make_flonum(x - y, out);
-    return int64_sub(a, b, out);
+    return has_value(int64_sub(a, b), out);
 }
 
 static inline bool do_MUL(unsigned a, unsigned b, unsigned *out)
@@ -256,7 +239,7 @@ static inline bool do_MUL(unsigned a, unsigned b, unsigned *out)
     }
     if (double_factors(a, b, &x, &y))
         return make_flonum(x * y, out);
-    return int64_mul(a, b, out);
+    return has_value(int64_mul(a, b), out);
 }
 
 static inline bool do_DIV(unsigned a, unsigned b, unsigned *out)
@@ -268,7 +251,7 @@ static inline bool do_DIV(unsigned a, unsigned b, unsigned *out)
 static inline bool do_MOD(unsigned a, unsigned b, unsigned *out)
 {
     if (__builtin_expect(!FIX_BOTH(a, b) || b == MAKE_FIXNUM(0), 0))
-        return int64_mod(a, b, out);
+        return has_value(int64_mod(a, b), out);
     int32_t divisor = FIXNUM_VALUE(b);
     int32_t r = FIXNUM_VALUE(a) % divisor;
     if (r != 0 && (r ^ divisor) < 0)
@@ -280,7 +263,7 @@ static inline bool do_MOD(unsigned a, unsigned b, unsigned *out)
 static inline bool do_QUOTIENT(unsigned a, unsigned b, unsigned *out)
 {
     if (__builtin_expect(!FIX_BOTH(a, b) || FIXNUM_VALUE(b) <= 0, 0))
-        return int64_quotient(a, b, out);
+        return has_value(int64_quotient(a, b), out);
     *out = MAKE_FIXNUM(FIXNUM_VALUE(a) / FIXNUM_VALUE(b));
     return true;
 }
@@ -288,7 +271,7 @@ static inline bool do_QUOTIENT(unsigned a, unsigned b, unsigned *out)
 static inline bool do_REMAINDER(unsigned a, unsigned b, unsigned *out)
 {
     if (__builtin_expect(!FIX_BOTH(a, b) || b == MAKE_FIXNUM(0), 0))
-        return int64_remainder(a, b, out);
+        return has_value(int64_remainder(a, b), out);
     *out = MAKE_FIXNUM(FIXNUM_VALUE(a) % FIXNUM_VALUE(b));
     return true;
 }
@@ -368,17 +351,19 @@ static inline bool do_CHARCODE(unsigned c, unsigned *out)
 
 static inline bool do_CAR(unsigned a, unsigned *out)
 {
-    if (!is_pair(a))
+    const cons_cell *pair = pair_cell(a);
+    if (!pair)
         return false;
-    *out = car(a);
+    *out = pair->car;
     return true;
 }
 
 static inline bool do_CDR(unsigned a, unsigned *out)
 {
-    if (!is_pair(a))
+    const cons_cell *pair = pair_cell(a);
+    if (!pair)
         return false;
-    *out = cdr(a);
+    *out = pair->cdr;
     return true;
 }
 
@@ -444,14 +429,14 @@ static inline bool do_REVERSE(unsigned a, unsigned *out)
     return true;
 }
 
-static inline enum answer do_LISTP(unsigned a)
+static inline struct answer do_LISTP(unsigned a)
 {
     unsigned end;
     short_list(a, &end);
     return is_pair(end) ? UNDECIDED : answer(end == 0);
 }
 
-static inline enum answer do_ZEROP(unsigned a)
+static inline struct answer do_ZEROP(unsigned a)
 {
     if (IS_FIXNUM(a))
         return answer(a == MAKE_FIXNUM(0));
@@ -460,24 +445,24 @@ static inline enum answer do_ZEROP(unsigned a)
     return is_flonum(a) ? answer(flonum(a) == 0) : UNDECIDED;
 }
 
-static inline enum answer do_NULLP(unsigned a) { return answer(IS_NIL(a)); }
-static inline enum answer do_PAIRP(unsigned a) { return answer(is_pair(a)); }
-static inline enum answer do_NOT(unsigned a) { return answer(IS_FALSE(a)); }
-static inline enum answer do_SYMBOLP(unsigned a)
+static inline struct answer do_NULLP(unsigned a) { return answer(IS_NIL(a)); }
+static inline struct answer do_PAIRP(unsigned a) { return answer(is_pair(a)); }
+static inline struct answer do_NOT(unsigned a) { return answer(IS_FALSE(a)); }
+static inline struct answer do_SYMBOLP(unsigned a)
 {
     return answer(IS_SYMBOL(a));
 }
-static inline enum answer do_VECTORP(unsigned a)
+static inline struct answer do_VECTORP(unsigned a)
 {
     return answer(is_vector(a));
 }
-static inline enum answer do_STRINGP(unsigned a)
+static inline struct answer do_STRINGP(unsigned a)
 {
     return answer(IS_STRING(a));
 }
 
 #define ORDERING(name, op)                                                     \
-    static inline enum answer do_##name(unsigned a, unsigned b)                \
+    static inline struct answer do_##name(unsigned a, unsigned b)                \
     {                                                                          \
         if (__builtin_expect(FIX_BOTH(a, b), 1))                               \
             return answer(FIX_HIGH(a) op FIX_HIGH(b));                         \
@@ -494,26 +479,26 @@ ORDERING(GE, >=)
 ORDERING(NUMEQ, ==)
 #undef ORDERING
 
-static inline enum answer do_EQ(unsigned a, unsigned b)
+static inline struct answer do_EQ(unsigned a, unsigned b)
 {
     return answer(vm_eq(a, b));
 }
 
-static inline enum answer do_CHARP(unsigned a) { return answer(IS_CHAR(a)); }
+static inline struct answer do_CHARP(unsigned a) { return answer(IS_CHAR(a)); }
 
-static inline enum answer do_CHAREQ(unsigned a, unsigned b)
+static inline struct answer do_CHAREQ(unsigned a, unsigned b)
 {
     return IS_CHAR(a) && IS_CHAR(b) ? answer(CELL_ID(a) == CELL_ID(b))
                                     : UNDECIDED;
 }
 
-static inline enum answer do_CHARLT(unsigned a, unsigned b)
+static inline struct answer do_CHARLT(unsigned a, unsigned b)
 {
     return IS_CHAR(a) && IS_CHAR(b) ? answer(CELL_ID(a) < CELL_ID(b))
                                     : UNDECIDED;
 }
 
-static inline enum answer do_RECORDOF(unsigned obj, unsigned rtd)
+static inline struct answer do_RECORDOF(unsigned obj, unsigned rtd)
 {
     return answer(record_of_type(obj, rtd));
 }
@@ -529,23 +514,16 @@ static inline unsigned frame_cell(struct vm_ic_entry *e, unsigned symbol,
     if (e->probe || e->offset == IC_NO_OFFSET)
         return 0;
     unsigned at = env;
-    for (unsigned d = e->depth; d; d--) {
-        if (!is_pair(at))
+    for (unsigned d = e->depth; d; d--)
+        if (!do_CDR(at, &at))
             return 0;
-        at = CELL_CDR(at);
-    }
-    if (!is_pair(at) || !is_pair(CELL_CAR(at)))
+    unsigned frame, vars, vals;
+    if (!do_CAR(at, &frame) || !do_CAR(frame, &vars) || !do_CDR(frame, &vals))
         return 0;
-    unsigned frame = CELL_CAR(at);
-    unsigned vars = CELL_CAR(frame), vals = CELL_CDR(frame);
-    for (unsigned o = e->offset; o; o--) {
-        if (!is_pair(vars) || !is_pair(vals))
+    for (unsigned o = e->offset; o; o--)
+        if (!do_CDR(vars, &vars) || !do_CDR(vals, &vals))
             return 0;
-        vars = CELL_CDR(vars);
-        vals = CELL_CDR(vals);
-    }
-    if (is_pair(vars))
-        vars = CELL_CAR(vars);
+    do_CAR(vars, &vars); // unless it is a rest parameter
     if (!is_pair(vals) || CELL_TYPE(vars) != BT_ATOM || CELL_ID(vars) != symbol)
         return 0;
     // The next lookup is likely to be from this environment too.
@@ -810,19 +788,21 @@ void vm_run_fast(vm_state *vm)
 #define ANSWER(operands, size, answered)                                       \
     {                                                                          \
         operands;                                                              \
-        enum answer answer_ = (answered);                                      \
-        SLOW_UNLESS(answer_ != UNDECIDED);                                     \
-        *result = answer_ == YES ? CELL_ATOM_TRUE : CELL_ATOM_FALSE;           \
+        struct answer answer_ = (answered);                                    \
+        SLOW_UNLESS(answer_.decided);                                          \
+        *result = answer_.holds ? CELL_ATOM_TRUE : CELL_ATOM_FALSE;            \
         sp = result + 1;                                                       \
         ADVANCE(size);                                                         \
     }
 #define BRANCH(operands, size, answered)                                       \
     {                                                                          \
         operands;                                                              \
-        enum answer answer_ = (answered);                                      \
-        SLOW_UNLESS(answer_ != UNDECIDED);                                     \
+        struct answer answer_ = (answered);                                    \
+        SLOW_UNLESS(answer_.decided);                                          \
         sp = result;                                                           \
-        MOVE_BY(answer_ == YES ? pc[size] : pc[(size) + 1]);                   \
+        if (answer_.holds)                                                     \
+            MOVE_BY(pc[size]);                                                 \
+        MOVE_BY(pc[(size) + 1]);                                               \
     }
 
 #define UNARY(name)                                                            \
@@ -926,16 +906,11 @@ LOOKUP_STEADY: {
 
 SET:
 SET_VOID: {
-    unsigned value = sp[-1];
-    if (IS_FIXNUM(value)) {
-        SLOW_UNLESS(nursery_has_room(1));
-        value = store(FIXNUM_VALUE(value));
-    }
     unsigned cell = ic_set_cell(code, pc[1] + 2, pc[2], env);
     SLOW_UNLESS(cell);
     unsigned old = car(cell);
     SLOW_UNLESS(env_assignment_is_plain(pc[2], old));
-    cell_set_car(cell, value);
+    cell_set_car(cell, sp[-1]);
     if (*pc == FAST_SET)
         sp[-1] = old == CELL_UNASSIGNED ? CELL_UNSPECIFIC : old;
     else
@@ -943,14 +918,11 @@ SET_VOID: {
     ADVANCE(3);
 }
 
-DEFINE: {
-    // A cell to box the value, and what env_define_local takes.
-    SLOW_UNLESS(nursery_has_room(1 + ENV_DEFINE_LOCAL_CELLS));
-    unsigned value = ensure_boxed(sp[-1]);
-    SLOW_UNLESS(env_define_local(pc[2], value, env));
+DEFINE:
+    SLOW_UNLESS(nursery_has_room(ENV_DEFINE_LOCAL_CELLS));
+    SLOW_UNLESS(env_define_local(pc[2], sp[-1], env));
     sp--;
     ADVANCE(3);
-}
 
 PUSHENV:
     SLOW_UNLESS(nursery_has_room(2));
@@ -1087,23 +1059,23 @@ call:
     to.env = GET_CLOSURE_ENV(fn);
     if (to.code->fast_argc != to.argc) {
         // The extra arguments become a list, which takes one slot: that of
-        // the first of them, or the free one. A cell for each of these and to
-        // box it, or for each argument, to box it and to name it; and four
-        // for the rest list's name and value, the frame and its link.
+        // the first of them, or the free one. A cell for each of these, or for
+        // each argument and its name; and four for the rest list's name and
+        // value, the frame and its link.
         unsigned fixed = to.code->arity;
         SLOW_UNLESS(to.code->fast_rest && to.argc >= fixed &&
                     to.argc <= VM_FAST_ARGS &&
                     (size_t)(limit - to.base) >= to.code->max_stack &&
-                    nursery_has_room(3 * to.argc + 4));
+                    nursery_has_room(2 * to.argc + 4));
         unsigned rest = 0;
         while (to.argc > fixed)
-            rest = alloc_cons(ensure_boxed(to.args[--to.argc]), rest);
+            rest = alloc_cons(to.args[--to.argc], rest);
         to.args[to.argc++] = rest;
     } else {
         SLOW_UNLESS((size_t)(limit - to.base) >= to.code->max_stack);
         SLOW_UNLESS(to.code->use_locals ||
                     (to.argc <= VM_FAST_ARGS &&
-                     nursery_has_room(2 * to.argc + 2)));
+                     nursery_has_room(to.argc + 2)));
     }
 enter:
     // Enter to.code, which has a translation and room for it, in to.env with
@@ -1111,12 +1083,11 @@ enter:
     // with, to return to to.next. A tail call has a frame to return through
     // already; another has room to push one.
     if (!to.code->use_locals) {
-        // The parameters live in an environment frame, which holds boxed
-        // integers: one cell per argument, at most one more to box it, and
-        // two for the frame and its link.
+        // The parameters live in an environment frame: a cell per argument,
+        // and two for the frame and its link.
         unsigned list = 0;
         for (unsigned i = to.argc; i-- > 0;)
-            list = alloc_cons(ensure_boxed(to.args[i]), list);
+            list = alloc_cons(to.args[i], list);
         unsigned names = to.code->constants[to.code->params];
         if (to.code->has_rest)
             names = copy_formals(names);
@@ -1227,10 +1198,10 @@ apply_primitive: {
 VALUES: {
     unsigned count = pc[2];
     if (count != 1) {
-        SLOW_UNLESS(count <= VM_FAST_ARGS && nursery_has_room(2 * count + 1));
+        SLOW_UNLESS(count <= VM_FAST_ARGS && nursery_has_room(count + 1));
         unsigned list = 0;
         for (unsigned i = 0; i < count; i++)
-            list = alloc_cons(ensure_boxed(*--sp), list);
+            list = alloc_cons(*--sp, list);
         list = alloc_cons(list, 0);
         CELL_TYPE(list) = BT_MULTIVAL;
         *sp++ = list;
@@ -1406,13 +1377,8 @@ SETCDR:
 VECTORSET: {
     unsigned *slot = vector_slot(sp[-3], sp[-2]);
     SLOW_UNLESS(slot);
-    unsigned value = sp[-1];
-    if (IS_FIXNUM(value)) {
-        SLOW_UNLESS(nursery_has_room(1));
-        value = store(FIXNUM_VALUE(value));
-    }
-    write_barrier(sp[-3], value);
-    *slot = value;
+    write_barrier(sp[-3], sp[-1]);
+    *slot = sp[-1];
     sp -= 2;
     sp[-1] = CELL_UNSPECIFIC;
     ADVANCE(2);

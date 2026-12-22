@@ -2059,8 +2059,7 @@ static bool vm_handle_apply(vm_state *vm, unsigned argc, unsigned *argv,
 }
 
 // Validate that the top N stack slots exist, then optionally box their fixnum
-// values (for passing to primitives/closures). Primitives marked
-// PRIM_FIXNUM_ARGS pass box == false, but the underflow check still applies.
+// values, for a primitive that is not marked PRIM_FIXNUM_ARGS.
 static bool vm_prepare_stack_args(vm_state *vm, unsigned argc, bool box)
 {
     if (argc > vm->sp) {
@@ -2071,11 +2070,8 @@ static bool vm_prepare_stack_args(vm_state *vm, unsigned argc, bool box)
         return true;
     // Collection updates slots in place and does not resize the VM stack.
     unsigned *argv = vm->stack + (vm->sp - argc);
-    for (unsigned i = 0; i < argc; i++) {
-        unsigned value = argv[i];
-        if (IS_FIXNUM(value))
-            argv[i] = store((int64_t)FIXNUM_VALUE(value));
-    }
+    for (unsigned i = 0; i < argc; i++)
+        argv[i] = ensure_boxed(argv[i]);
     return true;
 }
 
@@ -2291,10 +2287,11 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
     // Closures forged through the C API are checked in full at that
     // boundary (vm_call_closure).
     code_object *code = NULL;
-    bool skip_boxing = false;
+    // Only a primitive may need its integer arguments boxed. A frame or a
+    // rest list holds them as they are.
+    bool box = true;
     if (IS_BUILTIN(fn)) {
-        // A primitive marked PRIM_FIXNUM_ARGS reads fixnums directly.
-        skip_boxing = primitive_has_flag(CELL_ID(fn), PRIM_FIXNUM_ARGS);
+        box = !primitive_has_flag(CELL_ID(fn), PRIM_FIXNUM_ARGS);
     } else if (vm_is_closure_cell(fn)) {
         code = GET_CLOSURE_CODE(fn);
         if (__builtin_expect(!code || !code->verified, 0) &&
@@ -2303,19 +2300,13 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             return;
         }
         vm_warm(code);
-        // Stack-local parameters stay in their stack slots, where tagged
-        // fixnums are at home (OP_RECURSE moves them there unboxed too). A
-        // frame or a rest list is heap structure and needs them boxed, as
-        // does the arity error, which may show the arguments.
-        skip_boxing =
-            code->use_locals && !code->has_rest && argc == code->arity;
+        box = false;
     }
-    // Box every other argument's fixnum into a cell before binding. Protect
-    // fn across boxing since store() can trigger GC.
+    // Boxing can collect.
     gc_protect(&fn);
-    bool boxed_args = vm_prepare_stack_args(vm, argc, !skip_boxing);
+    bool ready = vm_prepare_stack_args(vm, argc, box);
     gc_unprotect(1);
-    if (!boxed_args)
+    if (!ready)
         return;
     if (IS_BUILTIN(fn)) {
         int64_t prim_id = CELL_ID(fn);
@@ -2656,7 +2647,6 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned val = vm_pop(vm);
             if (vm->error)
                 break;
-            val = ensure_boxed(val);
             // Protect val before alloc() which can trigger GC
             gc_protect(&val);
             // Create atom for variable name
@@ -2735,9 +2725,6 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned val = vm_pop(vm);
             if (vm->error)
                 break;
-            // Boxing can collect, which retires the cache entry: consult
-            // it only afterwards (see ic_set).
-            val = ensure_boxed(val);
             unsigned old = ic_set(vm->code, cache_word, sym_id, vm->env, val);
             // setvar's message, as the interpreter reports it: an unbound
             // variable, or a binding in an immutable environment.
@@ -3952,9 +3939,7 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned i;
             if (!vm_expect_vector_index(vm, vec, idx, "vector-set!", NULL, &i))
                 goto vm_dispatch_error;
-            gc_protect(&vec);
-            val = ensure_boxed(val);
-            gc_unprotect(1);
+            // An integer goes in as it is, as in OP_CONS.
             vector_set_elem(vec, (unsigned)i, val);
             vm->stack[vm->sp++] = CELL_UNSPECIFIC;
             break;
