@@ -444,19 +444,21 @@ static inline enum answer do_RECORDOF(unsigned obj, unsigned rtd)
 // out, as it was in the environment e was filled from, another activation of
 // the same code - if that is where the name is found (see ic_revalidate, whose
 // other cases this leaves to it).
-static inline unsigned frame_cell(const struct vm_ic_entry *e, unsigned symbol,
+static inline unsigned frame_cell(struct vm_ic_entry *e, unsigned symbol,
                                   unsigned env)
 {
     if (e->probe || e->offset == IC_NO_OFFSET)
         return 0;
+    unsigned at = env;
     for (unsigned d = e->depth; d; d--) {
-        if (!is_pair(env))
+        if (!is_pair(at))
             return 0;
-        env = CELL_CDR(env);
+        at = CELL_CDR(at);
     }
-    if (!is_pair(env) || !is_pair(CELL_CAR(env)))
+    if (!is_pair(at) || !is_pair(CELL_CAR(at)))
         return 0;
-    unsigned vars = CELL_CAR(CELL_CAR(env)), vals = CELL_CDR(CELL_CAR(env));
+    unsigned frame = CELL_CAR(at);
+    unsigned vars = CELL_CAR(frame), vals = CELL_CDR(frame);
     for (unsigned o = e->offset; o; o--) {
         if (!is_pair(vars) || !is_pair(vals))
             return 0;
@@ -465,14 +467,18 @@ static inline unsigned frame_cell(const struct vm_ic_entry *e, unsigned symbol,
     }
     if (is_pair(vars))
         vars = CELL_CAR(vars);
-    return is_pair(vals) && CELL_TYPE(vars) == BT_ATOM && CELL_ID(vars) == symbol
-               ? vals
-               : 0;
+    if (!is_pair(vals) || CELL_TYPE(vars) != BT_ATOM || CELL_ID(vars) != symbol)
+        return 0;
+    // The next lookup is likely to be from this environment too.
+    e->env = env;
+    e->frame = frame;
+    e->cell = vals;
+    return vals;
 }
 
 // The value cell e has for a name with this stamp bucket, looked up from
 // env, if it can tell without a search; else 0.
-static inline unsigned cached_cell(const struct vm_ic_entry *e,
+static inline unsigned cached_cell(struct vm_ic_entry *e,
                                    unsigned symbol, unsigned bucket,
                                    unsigned env)
 {
@@ -502,7 +508,7 @@ static inline bool variable_value(unsigned held, unsigned *out)
 }
 
 // What the binding of a variable holds, if cached_cell can tell, else 0.
-static inline unsigned variable_holds(const struct vm_ic_entry *e,
+static inline unsigned variable_holds(struct vm_ic_entry *e,
                                       unsigned symbol, unsigned bucket,
                                       unsigned env)
 {
@@ -668,7 +674,7 @@ void vm_run_fast(vm_state *vm)
 // Set `held` to what the binding of the variable at pc[at] holds.
 #define VARIABLE(held, at)                                                     \
     do {                                                                       \
-        const struct vm_ic_entry *entry_ = &code->ic_entries[pc[(at) + 1]];    \
+        struct vm_ic_entry *entry_ = &code->ic_entries[pc[(at) + 1]];    \
         unsigned cell_ = cached_cell(entry_, pc[at], pc[(at) + 2], env);       \
         if (__builtin_expect(!cell_ || !variable_value(car(cell_), &(held)),   \
                              0))                                               \

@@ -228,6 +228,22 @@ static bool vm_code_is_well_formed(code_object *code)
            vm_registered_code_is_well_formed(code);
 }
 
+// The same for the code of a closure about to be called, which is compiled
+// now if that was postponed. May collect garbage.
+static bool vm_closure_is_ready(unsigned *closure)
+{
+    code_object *code = GET_CLOSURE_CODE(*closure);
+    if (code && code->verified)
+        return true;
+    if (code && code->postponed && code_object_is_registered(code)) {
+        GC_GUARD;
+        gc_protect(closure);
+        if (!compile_postponed(code))
+            return false;
+    }
+    return vm_code_is_well_formed(code);
+}
+
 static bool vm_get_const(code_object *code, unsigned idx, unsigned *val_out)
 {
     if (!code || idx >= code->const_len)
@@ -972,13 +988,16 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
         return TOK_ERROR;
     }
 
+    {
+        GC_GUARD;
+        gc_protect(&args);
+        if (!vm_closure_is_ready(&closure)) {
+            show_error("invalid bytecode closure");
+            return TOK_ERROR;
+        }
+    }
     code_object *code = GET_CLOSURE_CODE(closure);
     unsigned closure_env = GET_CLOSURE_ENV(closure);
-
-    if (!vm_code_is_well_formed(code)) {
-        show_error("invalid bytecode closure");
-        return TOK_ERROR;
-    }
     vm_warm(code);
 
     unsigned argc = 0;
@@ -2274,7 +2293,7 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
     } else if (vm_is_closure_cell(fn)) {
         code = GET_CLOSURE_CODE(fn);
         if (__builtin_expect(!code || !code->verified, 0) &&
-            !vm_code_is_well_formed(code)) {
+            !vm_closure_is_ready(&fn)) {
             VM_ERROR(vm, "closure has invalid code object");
             return;
         }
@@ -2960,7 +2979,8 @@ static unsigned vm_dispatch(vm_state *vm)
             code_object *child = vm->code->children[child_idx];
             // A child stays registered while its parent is (the parent's
             // marking reaches it), so a verified one needs no registry probe.
-            if (!(child && child->verified) && !vm_code_is_well_formed(child))
+            if (!(child && (child->verified || child->postponed)) &&
+                !vm_code_is_well_formed(child))
                 VM_ERROR_BREAK(vm, "closure child index out of bounds");
 
             // Create code pointer cell (stores code_object* in ptr field)

@@ -29,6 +29,7 @@
 
 #include <limits.h>
 #include "env.h"
+#include "bytecode.h"
 #include "context.h"
 #include "primitive_table.h"
 #include "macros.h"
@@ -903,6 +904,16 @@ static void update_definition_cell(unsigned cell, unsigned value)
 static unsigned define_variable(unsigned var, unsigned aval, unsigned env,
                                 bool guards_noted)
 {
+    // What the standard library has yet to compile is to mean what it did
+    // when it was loaded.
+    if (!compile_postponing && ctx.global_environment && IS_PAIR(env) &&
+        car(env) == car(ctx.global_environment) && !atom_is_uninterned(var)) {
+        GC_GUARD;
+        gc_protect(&var);
+        gc_protect(&aval);
+        gc_protect(&env);
+        compile_all_postponed();
+    }
     if (!IS_ATOM(var)) {
         show_error("define: invalid variable");
         return TOK_ERROR;

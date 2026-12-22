@@ -33,7 +33,7 @@ UBSAN_CFLAGS = $(DEBUG_CFLAGS) -fsanitize=undefined
 UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
 .PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-unicode-grapheme test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
-        lint test-fuzz test-lineedit test-translate bench
+        lint test-fuzz test-lineedit test-translate test-stdlib bench
 
 all: $(TARGET)
 
@@ -170,6 +170,15 @@ test-translate: $(TARGET)
 		*) echo "$$out" | grep -E '(FAIL|^Tests:)'; exit 1 ;; \
 		esac; \
 	done
+
+# The procedures of the standard library are compiled when first called, or
+# all of them before a definition in its environment. None may have an error.
+test-stdlib: $(TARGET)
+	@out=$$(echo "(eval '(define x 'compiled) system-global-environment)" \
+	             "(display (eval 'x system-global-environment))" | \
+	        ./$(TARGET) /dev/stdin 2>&1); \
+	if [ "$$out" = compiled ]; then echo "stdlib compiles ok"; \
+	else echo "$$out"; exit 1; fi
 
 test-interpreter: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
@@ -480,7 +489,7 @@ test-lineedit: $(TARGET)
 
 # Run all tests, including the UBSan-only smoke path that works on macOS
 # systems where ASan can hang before main.
-test-all: lint test test-translate test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
+test-all: lint test test-translate test-stdlib test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
 
 # Time the programs in bench/; see bench/run.py for comparing two builds.
 bench: $(TARGET)

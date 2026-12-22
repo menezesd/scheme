@@ -255,6 +255,23 @@ void code_unverify(code_object *code)
     drop_translation(code);
 }
 
+void code_become(code_object *code, code_object *other)
+{
+    code_object old = *code;
+    *code = *other;
+    code->source = old.source;
+    code->source_line = old.source_line;
+    old.source = other->source;
+    // Each keeps its place in the registry.
+    code->gc_next = old.gc_next;
+    code->gc_marked = old.gc_marked;
+    code->gc_updating = old.gc_updating;
+    old.gc_next = other->gc_next;
+    old.gc_marked = other->gc_marked;
+    old.gc_updating = other->gc_updating;
+    *other = old;
+}
+
 void code_drop_all_translations(void)
 {
     for (code_object *c = code_object_registry; c; c = c->gc_next)

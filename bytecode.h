@@ -327,6 +327,7 @@ typedef struct code_object {
     bool optimizing;  // True while recursively optimizing this code graph
     bool disassembling; // True while recursively printing this code graph
     bool toplevel; // a compiled top-level form or eval unit, not a lambda
+    bool postponed; // Not compiled yet: see compile_postponed
 } code_object;
 
 #define CODE_NO_FAST_CALL UINT32_MAX
@@ -334,6 +335,9 @@ typedef struct code_object {
 // The code or its metadata is about to change: verify it again before it
 // next runs.
 void code_unverify(code_object *code);
+// Give code the contents of another code object, except for what is known of
+// its source.
+void code_become(code_object *code, code_object *other);
 // Forget the translations of every code object.
 void code_drop_all_translations(void);
 
@@ -613,6 +617,15 @@ unsigned code_line_at(const code_object *code, unsigned ip);
 code_object *compile_toplevel(unsigned expr, unsigned env);
 // Same, ending in RETURN instead of HALT; see compile.c.
 code_object *compile_for_eval(unsigned expr, unsigned env);
+
+// The standard library defines far more procedures than a program calls. While
+// compile_postponing is set, those defined at top level get a code object
+// that has their formals and source but no instructions, and is marked
+// postponed. It is compiled when first called, or before the environment the
+// library was compiled in changes. Fails if there is no memory for it.
+extern bool compile_postponing;
+bool compile_postponed(code_object *code);
+void compile_all_postponed(void);
 
 // VM
 void vm_init(vm_state *vm);

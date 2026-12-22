@@ -45,6 +45,7 @@ make test-lineedit # Drive the REPL's line editor through a pseudo-terminal
 make test-fuzz # Differential fuzzing: random programs must print the same in both engines
 make lint     # GC-safety lint of the C sources (tools/lint_gc.py)
 make test-gcstress # Run a workload under forced collections in both engines
+make test-stdlib # Check that every procedure of the standard library compiles
 make test-translate # Run test.scm with all bytecode translated for the fast loop, and with none
 make test-diff # Compare semantic probes, in both engines, against MIT Scheme (skipped without mit-scheme)
 make test-sanitize # Run bounded AddressSanitizer/UBSan smoke tests
@@ -581,6 +582,8 @@ Key optimizations:
 - Specialized opcodes for common operations (car, cdr, +, -, etc.), guarded
   so that redefining the primitive's name still takes effect
 - Constant folding for pure operations
+- Procedures of the standard library compiled when first called, which makes
+  starting up more than twice as fast
 - Inline caches for variable lookup, and side indexes for large frames
 - Parameters kept on the VM stack when no closure can capture them
 - Named `let`, `do` and `letrec` loops compiled in place, as jumps within the

@@ -280,7 +280,9 @@ static bool load_stdlib_text(const char *text, size_t length, unsigned *env,
     // An unbuffered memory stream makes every character read a libc refill,
     // each of which walks all open streams; give it a real buffer.
     setvbuf(f, NULL, _IOFBF, 1 << 16);
+    compile_postponing = text == stdlib_scm;
     bool loaded = load_from_port(f, env, warn_on_error, name);
+    compile_postponing = false;
     reader_forget_port(f);
     if (fclose(f) != 0 || !loaded)
         return false;

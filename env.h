@@ -131,7 +131,8 @@ extern uint64_t env_gc_epoch;
 
 static inline unsigned env_bind_bucket(int64_t var)
 {
-    return (unsigned)(((uint64_t)var * 0x9E3779B97F4A7C15ull) >> 51);
+    // Ids count up from 0, so few programs have two names in one bucket.
+    return (unsigned)var % ENV_BIND_BUCKETS;
 }
 
 static inline uint64_t env_binding_stamp(int64_t var)

@@ -312,8 +312,11 @@ static inline compile_result dynamic_result(void)
 
 // The error is raised, and reported or caught, where the code runs, so the
 // diagnostic the syntax check just held is dropped.
+static unsigned syntax_errors; // compiled so far
+
 static compile_result emit_syntax_error(compile_ctx *cctx, const char *message)
 {
+    syntax_errors++;
     discard_error_diagnostic();
     unsigned msg = make_string_copy(message);
     gc_protect(&msg);
@@ -5329,6 +5332,36 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
 }
 
 // (define var expr) or (define (name params...) body...)
+bool compile_postponing;
+static unsigned postponed_count;
+
+// The value of a top-level define of name, if it is a lambda expression whose
+// compilation can wait. False if it cannot.
+static bool postpone_procedure(unsigned lambda, unsigned name,
+                               compile_ctx *cctx)
+{
+    unsigned arity, rest;
+    if (!compile_postponing || cctx->parent || !IS_PAIR(cdr(lambda)) ||
+        !IS_PAIR(cddr(lambda)) ||
+        !lambda_params_validate(cadr(lambda), &arity, &rest))
+        return false;
+    code_object *code = code_new();
+    if (!code)
+        return false;
+    code_add_const(code, lambda);
+    code_add_const(code, name);
+    code->postponed = true;
+    postponed_count++;
+    code->arity = arity;
+    code->has_rest = rest != 0;
+    unsigned optional_max;
+    if (rest && lowered_optional_max_arity(cadr(lambda), &optional_max))
+        code->optional_max_plus_one = optional_max + 1;
+    note_procedure_source(code, CELL_ID(name), cddr(lambda), cctx);
+    emit2(cctx, OP_CLOSURE, code_add_child(cctx->code, code));
+    return true;
+}
+
 static compile_result compile_define(unsigned expr, compile_ctx *cctx)
 {
     if (!syntax_arity_checked(expr, 2, UINT_MAX, "define"))
@@ -5360,7 +5393,8 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         gc_protect(&lambda_expr);
 
         cctx->tail_levels = 0;
-        compile_named_value(lambda_expr, name, cctx);
+        if (!postpone_procedure(lambda_expr, name, cctx))
+            compile_named_value(lambda_expr, name, cctx);
         env_note_primitive_define(CELL_ID(name));
         emit2(cctx, OP_DEFINE, CELL_ID(name));
 
@@ -6645,11 +6679,13 @@ static compile_result compile_quasiquote(unsigned expr, compile_ctx *cctx)
 // Top-Level Compilation
 // ============================================================================
 
-static code_object *compile_unit(unsigned expr, unsigned env,
+// Compile expr, a procedure to be named name if that is not 0.
+static code_object *compile_unit(unsigned expr, unsigned name, unsigned env,
                                  unsigned terminator)
 {
     GC_GUARD;
     gc_protect(&expr);
+    gc_protect(&name);
     gc_protect(&env);
 
     compile_ctx *cctx = cctx_new(NULL, env);
@@ -6664,7 +6700,10 @@ static code_object *compile_unit(unsigned expr, unsigned env,
     // eval) has its own verdict.
     bool outer_exhausted = compile_stack_exhausted;
     compile_stack_exhausted = false;
-    compile_expr_internal(expr, cctx);
+    if (name)
+        compile_named_value(expr, name, cctx);
+    else
+        compile_expr_internal(expr, cctx);
     bool exhausted = compile_stack_exhausted;
     compile_stack_exhausted = outer_exhausted;
     if (exhausted) {
@@ -6683,7 +6722,7 @@ static code_object *compile_unit(unsigned expr, unsigned env,
 
 code_object *compile_toplevel(unsigned expr, unsigned env)
 {
-    return compile_unit(expr, env, OP_HALT);
+    return compile_unit(expr, 0, env, OP_HALT);
 }
 
 // For eval inside a running VM. The VM pushes a frame and runs the unit in
@@ -6692,5 +6731,43 @@ code_object *compile_toplevel(unsigned expr, unsigned env)
 // pending.
 code_object *compile_for_eval(unsigned expr, unsigned env)
 {
-    return compile_unit(expr, env, OP_RETURN);
+    return compile_unit(expr, 0, env, OP_RETURN);
+}
+
+bool compile_postponed(code_object *code)
+{
+    // This may be called from a macro's transformer, while something else is
+    // being compiled.
+    GC_GUARD;
+    unsigned outer_name_expr = procedure_name_expr;
+    int64_t outer_name_id = procedure_name_id;
+    gc_protect(&outer_name_expr);
+    unsigned errors = syntax_errors;
+    code->postponed = false;
+    postponed_count--;
+    code_object *unit = compile_unit(code->constants[0], code->constants[1],
+                                     ctx.global_environment, OP_RETURN);
+    procedure_name_expr = outer_name_expr;
+    procedure_name_id = outer_name_id;
+    if (!unit || unit->children_len != 1)
+        return false;
+    code_become(code, unit->children[0]);
+    if (syntax_errors != errors)
+        fprintf(stderr, "Warning: syntax error in %s of the stdlib\n",
+                code_name(code));
+    return true;
+}
+
+void compile_all_postponed(void)
+{
+    // Compiling one adds others to the front of the registry.
+    code_object *code = code_object_registry;
+    while (code && postponed_count) {
+        if (code->postponed) {
+            compile_postponed(code);
+            code = code_object_registry;
+        } else {
+            code = code->gc_next;
+        }
+    }
 }
