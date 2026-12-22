@@ -294,7 +294,9 @@ static unsigned prepend_bytevector_chunks(unsigned source, unsigned tail)
     if (!bytes)
         return TOK_ERROR;
     // The source cell may move, but its rooted payload stays in place.
-    GC_PROTECT_GUARD2(&source, &tail);
+    GC_GUARD;
+    gc_protect(&source);
+    gc_protect(&tail);
     for (unsigned i = 0; i < bytes->len; i++) {
         unsigned chunk = make_bytevector_copy(bytes->data + i, 1, "bytevector");
         if (chunk == TOK_ERROR)
@@ -1114,13 +1116,13 @@ static unsigned string_ref_value(unsigned str, unsigned index,
     int64_t idx;
     if (!expect_index_fixnum(index, &idx, name))
         return TOK_ERROR;
+    uint32_t character;
+    if (scheme_utf8_char_at(s, (size_t)idx, &character))
+        return make_char((int)character);
     size_t byte_offset;
     if (!utf8_byte_offset_for_index(s, (size_t)idx, false, &byte_offset,
                                     name))
         return TOK_ERROR;
-    unsigned char lead = (unsigned char)s[byte_offset];
-    if (lead > 0 && lead < 0x80)
-        return make_char(lead);
     // One character is at most four bytes; bounding the decode there keeps
     // string-ref from measuring the whole string with strlen.
     size_t decode_offset = byte_offset;

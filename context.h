@@ -44,7 +44,6 @@ typedef struct string_view_data {
     bool immutable;
 } string_view_data;
 
-
 // ============================================================================
 // Cell Accessors
 // ============================================================================
@@ -675,18 +674,6 @@ bool cond_expand_requirement_satisfied(unsigned requirement);
 // Validate cond clause syntax.
 bool cond_clauses_valid(unsigned clauses, const char *name, unsigned env);
 
-// Find last cons cell in a proper list (returns 0 for empty list)
-static inline unsigned list_last(unsigned lst)
-{
-    if (!lst)
-        return 0;
-    while (cdr(lst))
-        lst = cdr(lst);
-    return lst;
-}
-
-// Check argument count
-
 // Append element to list being built (modifies head/tail pointers)
 unsigned list_copy(unsigned list);
 void list_append(unsigned *head, unsigned *tail, unsigned elem);
@@ -881,13 +868,6 @@ static inline bool is_in_old_gen(unsigned x)
 // then gc_unprotect when done. This ensures GC updates the variables in place.
 // (gc_protect, gc_unprotect, gc_mark and gc_release are defined above.)
 
-// Helper macro for scope-based GC protection:
-//   GC_PROTECTED { gc_protect(&a); gc_protect(&b); ... allocations ... }
-// Automatically releases all protected vars when scope exits.
-#define GC_PROTECTED                                                           \
-    for (int _gc_mark = gc_mark(), _gc_once = 1; _gc_once;                     \
-         gc_release(_gc_mark), _gc_once = 0)
-
 // ============================================================================
 // RAII-style GC Protection Macros
 // ============================================================================
@@ -913,55 +893,6 @@ static inline void gc_release_ptr(int *mark)
 //   // Automatically released when scope exits (including early returns!)
 #define GC_GUARD                                                               \
     __attribute__((cleanup(gc_release_ptr))) int GC_UNIQUE_VAR = gc_mark()
-
-// Convenience macros for protecting multiple values at once
-// Usage: GC_PROTECT2(&a, &b);  // Protects both, use GC_GUARD for auto-release
-
-static inline void gc_protect2(unsigned *a, unsigned *b)
-{
-    gc_protect(a);
-    gc_protect(b);
-}
-
-static inline void gc_protect3(unsigned *a, unsigned *b, unsigned *c)
-{
-    gc_protect(a);
-    gc_protect(b);
-    gc_protect(c);
-}
-
-static inline void gc_protect4(unsigned *a, unsigned *b, unsigned *c,
-                               unsigned *d)
-{
-    gc_protect(a);
-    gc_protect(b);
-    gc_protect(c);
-    gc_protect(d);
-}
-
-#define GC_PROTECT2(a, b) gc_protect2(a, b)
-#define GC_PROTECT3(a, b, c) gc_protect3(a, b, c)
-#define GC_PROTECT4(a, b, c, d) gc_protect4(a, b, c, d)
-
-// Combined RAII + multi-protect: protect multiple values with automatic cleanup
-// Usage:
-//   {
-//       GC_PROTECT_GUARD2(&a, &b);
-//       ... allocations that may trigger GC ...
-//   } // a and b automatically unprotected here
-#define GC_PROTECT_GUARD GC_GUARD
-
-#define GC_PROTECT_GUARD2(a, b)                                                \
-    GC_GUARD;                                                                  \
-    gc_protect2(a, b)
-
-#define GC_PROTECT_GUARD3(a, b, c)                                             \
-    GC_GUARD;                                                                  \
-    gc_protect3(a, b, c)
-
-#define GC_PROTECT_GUARD4(a, b, c, d)                                          \
-    GC_GUARD;                                                                  \
-    gc_protect4(a, b, c, d)
 
 // ============================================================================
 // Initialization

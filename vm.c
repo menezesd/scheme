@@ -1045,7 +1045,10 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
         unsigned params = code->constants[code->params];
         unsigned frame;
         {
-            GC_PROTECT_GUARD3(&closure_env, &args, &params);
+            GC_GUARD;
+            gc_protect(&closure_env);
+            gc_protect(&args);
+            gc_protect(&params);
             frame = bind_params(params, args);
         }
         if (frame == TOK_ERROR) {
@@ -1053,7 +1056,9 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
             return TOK_ERROR;
         }
         {
-            GC_PROTECT_GUARD2(&frame, &closure_env);
+            GC_GUARD;
+            gc_protect(&frame);
+            gc_protect(&closure_env);
             run_env = alloc_cons(frame, closure_env);
         }
     }

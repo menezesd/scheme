@@ -27,7 +27,6 @@
  * (e.g., expt with integer arguments).
  */
 
-#define _USE_MATH_DEFINES
 #include "prim_internal.h"
 #include <complex.h>
 #include <float.h>
@@ -190,7 +189,6 @@ static const rounding_func_entry rounding_funcs[] = {
     {PTRUNCATE, ROUND_TRUNCATE, "truncate"},
     {PROUND, ROUND_NEAREST, "round"},
     {0, 0, NULL}};
-
 
 static const rounding_func_entry *find_rounding_func(unsigned prim_id)
 {

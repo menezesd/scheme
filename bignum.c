@@ -19,9 +19,8 @@
  *
  * ## Conversion
  * - bn_from_int: Convert int64_t to bignum
- * - bn_from_str: Parse decimal string to bignum
- * - bn_to_str: Convert bignum to decimal string
- * - bn_to_int: Convert to int64_t if it fits
+ * - bn_from_string, bn_to_string: From and to digits in some base
+ * - bn_fits_int64: Is it in the range of int64_t?
  */
 
 #include "bignum.h"

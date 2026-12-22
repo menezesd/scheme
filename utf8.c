@@ -184,6 +184,24 @@ static bool cached_string_info(const char *s, size_t *chars, bool *ascii,
     return true;
 }
 
+bool scheme_utf8_char_at(const char *s, size_t char_index, uint32_t *code)
+{
+    size_t chars;
+    bool ascii;
+    if (!cached_string_info(s, &chars, &ascii, NULL) || char_index >= chars)
+        return false;
+    if (ascii) {
+        *code = (unsigned char)s[char_index];
+        return true;
+    }
+    size_t offset;
+    return scheme_utf8_byte_offset_for_index(s, char_index, false, &offset,
+                                             NULL) &&
+           scheme_utf8_decode_next(
+               s, offset + scheme_utf8_sequence_length((unsigned char)s[offset]),
+               &offset, code, NULL);
+}
+
 bool scheme_utf8_count_chars(const char *s, size_t *chars,
                              const char **error_msg)
 {

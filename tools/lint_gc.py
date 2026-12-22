@@ -16,9 +16,8 @@ the safe idioms next to them, and fails unless exactly the bugs are found.
 Checks
 ------
 protect-scope
-    gc_protect(&x) (or gc_protect2..4, GC_PROTECT2..4, GC_PROTECT_GUARD2..4,
-    or a helper that protects its pointer argument for the caller) of a
-    variable whose scope ends while its address is still on the GC shadow
+    gc_protect(&x) (or a helper that protects its pointer argument for the
+    caller) of a variable whose scope ends while its address is still on the GC shadow
     stack: the variable is declared in a block with no GC_GUARD of its own
     (before the protect) and no matching gc_unprotect on some path out of the
     block - its end, a return, break, continue or goto. From then on the
@@ -34,8 +33,8 @@ protect-scope
 
     The analysis follows each path separately through if/else, loops,
     switch and goto (up to 16 distinct shadow stacks per point), and models
-    gc_unprotect(N) with a literal N, GC_GUARD cleanup at every scope exit,
-    GC_PROTECTED blocks and gc_mark/gc_release. Where it cannot keep an exact
+    gc_unprotect(N) with a literal N, GC_GUARD cleanup at every scope exit
+    and gc_mark/gc_release. Where it cannot keep an exact
     count (a computed gc_unprotect count, too many paths, a helper whose
     effect differs between its returns) it stops judging that path until a
     GC_GUARD cleanup restores a known state, rather than guess.
@@ -372,10 +371,6 @@ class Parser:
                 and t[i + 1].text == ":":
             self.labels[x] = blk
             return Stmt("label", line, name=x), i + 2
-        if x == "GC_PROTECTED":
-            j = i + 1
-            body, j = self.sub(j, blk)
-            return Stmt("protected", line, body=body), j
         if x == "FORLIST" and t[i + 1].text == "(":
             hdr, j = self.paren(i + 1)
             args = split_commas(hdr)
@@ -692,14 +687,6 @@ def merge(*sets):
     return out
 
 
-PROTECT_N = {"gc_protect": 1, "gc_protect2": 2, "gc_protect3": 3,
-             "gc_protect4": 4, "GC_PROTECT2": 2, "GC_PROTECT3": 3,
-             "GC_PROTECT4": 4}
-GUARD_PROTECT_N = {"GC_PROTECT_GUARD2": 2, "GC_PROTECT_GUARD3": 3,
-                   "GC_PROTECT_GUARD4": 4}
-GUARD_WORDS = {"GC_GUARD", "GC_PROTECT_GUARD"}
-
-
 def events(toks):
     """GC-relevant events in a token sequence, in order."""
     out = []
@@ -709,18 +696,12 @@ def events(toks):
         t = toks[i]
         x = t.text
         if t.kind == "id":
-            if x in GUARD_WORDS and not (i + 1 < n and toks[i + 1].text == "("):
+            if x == "GC_GUARD":
                 out.append(("guard", t.line))
             elif i + 1 < n and toks[i + 1].text == "(":
                 close = match_close(toks, i + 1)
                 args = split_commas(toks[i + 2:close])
-                if x in PROTECT_N:
-                    for a in args:
-                        out.append(("protect", t.line, a))
-                    i = close + 1
-                    continue
-                if x in GUARD_PROTECT_N:
-                    out.append(("guard", t.line))
+                if x == "gc_protect":
                     for a in args:
                         out.append(("protect", t.line, a))
                     i = close + 1
@@ -919,8 +900,6 @@ class ScopeAnalyzer:
             return "declared in the body of %s()" % self.f.name
         if scope.kind == "for":
             return "declared in the loop header at line %d" % scope.line
-        if scope.kind == "protected":
-            return "declared in the GC_PROTECTED block at line %d" % scope.line
         return "declared in the block at lines %d-%d" % (scope.line, scope.end_line)
 
     def flag(self, entry, why):
@@ -1087,14 +1066,6 @@ class ScopeAnalyzer:
             return merge(a, b)
         if k == "loop":
             return self.exec_loop(st, state)
-        if k == "protected":
-            scope = Scope("protected", st.line, getattr(st.body, "end_line", st.line))
-            scope.guard = state
-            self.scopes.append(scope)
-            s = self.exec_sub(st.body, state)
-            s = self.leave(s, [scope], "the end of the GC_PROTECTED block", scope.end_line)
-            self.scopes.pop()
-            return s
         if k == "switch":
             state = self.apply_events(events(st.cond), state)
             ctx = LoopCtx("switch", len(self.scopes))
@@ -1374,8 +1345,6 @@ def check_vector_stores(sf, fn, typedefs, findings):
             collect(st.body, inner)
         elif st.kind == "switch":
             stmts.append((st.cond, loops))
-            collect(st.body, loops)
-        elif st.kind == "protected":
             collect(st.body, loops)
         elif st.kind == "return":
             stmts.append((st.expr, loops))

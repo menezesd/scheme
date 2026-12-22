@@ -404,6 +404,15 @@ unsigned numeric_compare(unsigned argc, unsigned *argv, cmp_op op)
     return ctx.atom_true;
 }
 
+// As in MIT, comparing characters compares what char->integer gives.
+static bool compared_char(unsigned value, int *out)
+{
+    if (IS_CHAR(value))
+        return expect_char_value(value, out, "char->integer");
+    error_wrong_type(value, 1, "char->integer");
+    return false;
+}
+
 unsigned char_compare(unsigned argc, unsigned *argv, cmp_op op,
                       bool case_insensitive)
 {
@@ -413,14 +422,14 @@ unsigned char_compare(unsigned argc, unsigned *argv, cmp_op op,
         return TOK_ERROR;
     }
     int prev;
-    if (!expect_char_value(argv[0], &prev, "char comparison"))
+    if (!compared_char(argv[0], &prev))
         return TOK_ERROR;
     if (case_insensitive)
         prev = (int)unicode_simple_foldcase((uint32_t)prev);
 
     for (unsigned i = 1; i < argc; i++) {
         int curr;
-        if (!expect_char_value(argv[i], &curr, "char comparison"))
+        if (!compared_char(argv[i], &curr))
             return TOK_ERROR;
         if (case_insensitive)
             curr = (int)unicode_simple_foldcase((uint32_t)curr);

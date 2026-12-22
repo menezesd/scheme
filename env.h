@@ -160,32 +160,37 @@ static inline void env_note_binding_cached(int64_t var)
         ((uint64_t)(uint32_t)env_gc_epoch << 32) | ctx.nursery_ptr;
 }
 
-// Calls that remember which procedure their variable holds (note_callee,
-// vm_fast.c) do so for as long as env_callee_epoch stays the same: it changes
-// with every collection, when a closure is replaced through an alias, and when
-// a name such a call has been noted for is assigned or gets another binding.
-// Each name (or, again, bucket) does that only once, so a variable that keeps
-// changing does not keep every other call from remembering: it is not noted a
-// second time.
-extern uint32_t env_callee_epoch;
-// Note a call of what var holds. False if it may not be remembered.
-bool env_note_callee(int64_t var);
+// An instruction whose variable is the same wherever it runs from can
+// remember the cell the variable is in, or even what the cell holds, for as
+// long as env_steady_epoch stays the same (see vm_fast.c). That changes with
+// every collection, when a name some instruction remembers the cell of gets
+// another binding, and when one remembered with its value is assigned. Each
+// name (or, again, bucket) does that only once, so that one that keeps
+// changing does not keep every other from being remembered: it is not
+// remembered a second time.
+extern uint32_t env_steady_epoch;
 
-// For each bucket, whether a call has been noted for a name in it, and
-// whether one that had was changed since.
-enum { CALLEE_NONE, CALLEE_NOTED, CALLEE_CHANGED };
-extern uint8_t env_callee_state[ENV_BIND_BUCKETS];
+// For each bucket, whether the cell or the value of a name in it is
+// remembered; and, STEADY_LOST places up, whether one was in vain.
+enum { STEADY_CELL = 1, STEADY_VALUE = 2, STEADY_LOST = 2 };
+extern uint8_t env_steady_notes[ENV_BIND_BUCKETS];
 
-static inline bool env_callee_noted(int64_t var)
+// May the cell, or the value, of var be remembered from now on?
+static inline bool env_note_steady(int64_t var, unsigned what)
 {
-    return env_callee_state[env_bind_bucket(var)] == CALLEE_NOTED;
+    uint8_t *notes = &env_steady_notes[env_bind_bucket(var)];
+    if (*notes & (what << STEADY_LOST))
+        return false;
+    *notes |= (uint8_t)what;
+    return true;
 }
 
 // Is assigning var, whose value cell holds old, only a matter of writing to
 // the cell? Otherwise it takes env_assign_binding_cell.
 static inline bool env_assignment_is_plain(int64_t var, unsigned old)
 {
-    return !IS_BINDING_REF(old) && !IS_BUILTIN(old) && !env_callee_noted(var);
+    return !IS_BINDING_REF(old) && !IS_BUILTIN(old) &&
+           !(env_steady_notes[env_bind_bucket(var)] & STEADY_VALUE);
 }
 
 // Primitive guards (OP_GUARD_PRIMITIVE), per name (atom id).

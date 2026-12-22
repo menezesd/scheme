@@ -11673,6 +11673,70 @@
 (test "a new definition of a primitive" '(min 1 2) (translated-min 1 2))
 (set! min translated-saved-min)
 
+;;; Primitives that translated code has instructions for, called in every shape:
+;;; on variables, constants and results, for a value and for a branch
+(define (translated-string-chars s)
+  (let loop ((i (- (string-length s) 1)) (acc '()))
+    (if (< i 0) acc (loop (- i 1) (cons (string-ref s i) acc)))))
+(define (translated-string-first s) (string-ref (string-append s "") 0))
+(define (translated-string-of i) (string-ref "h\xe9;\x3bb;\x1d11e;z" i))
+(define (translated-char-tests a b)
+  (list (char=? a b) (if (char=? a b) 'same 'different) (char<? a b)
+        (if (not (char<? a b)) 'not-less 'less) (char=? a #\b) (char=? a a b)
+        (char->integer a)))
+(define (translated-divide a b)
+  (list (quotient a b) (remainder a b) (quotient a 7) (remainder a 7)))
+(define (translated-condition procedure . args)
+  (guard (e (#t (condition/report-string e))) (apply procedure args)))
+(define (translated-thrice thunk)
+  (let* ((a (thunk)) (b (thunk)) (c (thunk)))
+    (if (and (equal? a b) (equal? b c)) a (list 'differ a b c))))
+(test "strings in translated code"
+      '((#\a #\b #\c) () (#\h #\xe9 #\x3bb #\x1d11e #\z) (#\c #\d #\e) #\q #\x3bb #\z)
+      (translated-thrice
+       (lambda ()
+         (list (translated-string-chars "abc") (translated-string-chars "")
+               (translated-string-chars "h\xe9;\x3bb;\x1d11e;z")
+               (translated-string-chars (substring "abcdef" 2 5))
+               (translated-string-first "q") (translated-string-of 2)
+               (translated-string-of 4)))))
+(test "a string changed between reads" '((#\a #\b) (#\x3bb #\b) (#\x3bb #\c) (#\a #\c))
+      (translated-thrice
+       (lambda ()
+         (let* ((s (string-copy "ab")) (a (translated-string-chars s))
+                (b (begin (string-set! s 0 #\x3bb) (translated-string-chars s)))
+                (c (begin (string-set! s 1 #\c) (translated-string-chars s))))
+           (string-set! s 0 #\a)
+           (list a b c (translated-string-chars s))))))
+(test "characters in translated code"
+      '((#t same #f not-less #f #t 97) (#f different #t less #f #f 97)
+        (#f different #f not-less #t #f 98) (#f different #f not-less #f #f 955))
+      (translated-thrice
+       (lambda ()
+         (map translated-char-tests '(#\a #\a #\b #\x3bb) '(#\a #\b #\a #\a)))))
+(test "integer division in translated code"
+      '((3 2 2 3) (-3 -2 -2 -3) (-3 2 2 3) (1073741824 0 -153391689 -1)
+        (9223372036854775808 0 -1317624576693539401 -1)
+        (100000000000000000000 0 14285714285714285714 2) (3. 2. 2. 3.))
+      (translated-thrice
+       (lambda ()
+         (map translated-divide
+              '(17 -17 17 -1073741824 -9223372036854775808 100000000000000000000 17.)
+              '(5 5 -5 -1 -1 1 5)))))
+(test "errors from those primitives in translated code"
+      '("The object 3, passed as an argument to string-ref, is not in the correct range."
+        "The object -1, passed as an argument to string-ref, is not the correct type."
+        "The object abc, passed as an argument to string-length, is not the correct type."
+        "The object 5, passed as the first argument to char->integer, is not the correct type."
+        "The object 0, passed as the second argument to integer-quotient, is not in the correct range.")
+      (translated-thrice
+       (lambda ()
+         (list (translated-condition (lambda (s i) (string-ref s i)) "abc" 3)
+               (translated-condition (lambda (s i) (string-ref s i)) "abc" -1)
+               (translated-condition translated-string-chars 'abc)
+               (translated-condition (lambda (a b) (char=? a b)) 5 #\a)
+               (translated-condition (lambda (a b) (quotient a b)) 5 0)))))
+
 ;;; ============================================================================
 ;;; Calls remember which procedure their variable holds, until it is assigned
 ;;; ============================================================================

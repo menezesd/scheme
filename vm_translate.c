@@ -15,7 +15,9 @@
  *      left to vm_dispatch, which checks as it goes.
  *   2. emit_all emits the instructions some path reaches. A push of a local
  *      or a constant is not emitted at once but held back, for the
- *      instruction that uses the value to read it from where it is.
+ *      instruction that uses the value to read it from where it is. A test
+ *      goes straight to where its answer finally leads, past what `not`,
+ *      `and` and `or` compile to.
  *
  * Everything the loop does not do itself becomes a SLOW instruction, and
  * vm_dispatch executes the bytecode instruction it stands for. An
@@ -88,7 +90,11 @@ struct translator {
     unsigned fixup_cap;
     struct pending pending[MAX_PENDING];
     unsigned pending_len;
-    bool failed; // out of memory
+    // Did the instruction just emitted leave no way on to the next?
+    bool ended;
+    // Is it a copy, made for a jump to it (see emit_jump)?
+    bool copying;
+    bool failed; // out of memory, or not what was expected
 };
 
 // ============================================================================
@@ -400,7 +406,8 @@ static void put(struct translator *t, unsigned word)
 static unsigned begin(struct translator *t, enum fast_op op, unsigned ip)
 {
     unsigned start = t->len;
-    t->out[ip] = start;
+    if (!t->copying)
+        t->out[ip] = start;
     put(t, op);
     put(t, ip);
     return start;
@@ -422,6 +429,7 @@ static void put_distance(struct translator *t, unsigned from, unsigned target)
         t->fixup_cap = cap;
     }
     t->fixups[t->fixup_len++] = (struct fixup){t->len, from, target};
+    t->is_target[target] = true;
     put(t, 0);
 }
 
@@ -491,26 +499,60 @@ struct branch {
     unsigned if_false;
 };
 
-// Look past the test ending at *ip for the conditional jump, negated perhaps,
-// that uses its answer, and move *ip beyond it.
-static struct branch branch_on_answer(const struct translator *t, unsigned *ip)
+// Where a value on top of the stack, true or false as truth says, leads from
+// `at`, if all that is done with it is to test it; else NOWHERE.
+#define NOWHERE UINT_MAX
+static unsigned truth_leads_to(const code_object *code, unsigned at, bool truth)
 {
-    const code_object *code = t->code;
-    bool negated = false;
-    unsigned at = *ip;
-    while (at < code->code_len && !t->is_target[at] && code->code[at] == OP_NOT) {
-        negated = !negated;
-        at++;
+    for (unsigned steps = 0; steps < 16 && at < code->code_len; steps++) {
+        const unsigned *instruction = &code->code[at];
+        unsigned next = at + instruction_size(instruction[0]);
+        switch (instruction[0]) {
+        case OP_GUARD_PRIMITIVE:
+            if (!env_primitive_guard_stable(instruction[2]))
+                return NOWHERE;
+            at = next; // it is left out
+            break;
+        case OP_NOT:
+            truth = !truth;
+            at = next;
+            break;
+        case OP_JUMP:
+            at = instruction[1];
+            break;
+        case OP_JUMPIF:
+        case OP_JUMPIFNOT:
+            return (instruction[0] == OP_JUMPIF) == truth ? instruction[1]
+                                                          : next;
+        case OP_DUP:
+            // An `or` jumps with a true value and drops a false one; an `and`
+            // the other way round.
+            if (next >= code->code_len ||
+                (code->code[next] != OP_JUMPIF &&
+                 code->code[next] != OP_JUMPIFNOT))
+                return NOWHERE;
+            if ((code->code[next] == OP_JUMPIF) == truth) {
+                at = code->code[next + 1];
+                break;
+            }
+            next += instruction_size(OP_JUMPIF);
+            return next < code->code_len && code->code[next] == OP_POP
+                       ? next + instruction_size(OP_POP)
+                       : NOWHERE;
+        default:
+            return NOWHERE;
+        }
     }
-    struct branch none = {0};
-    if (at >= code->code_len || t->is_target[at] ||
-        (code->code[at] != OP_JUMPIF && code->code[at] != OP_JUMPIFNOT))
-        return none;
-    bool jump_if = (code->code[at] == OP_JUMPIF) != negated;
-    unsigned target = code->code[at + 1];
-    *ip = at + 2;
-    return jump_if ? (struct branch){true, target, *ip}
-                   : (struct branch){true, *ip, target};
+    return NOWHERE;
+}
+
+// What becomes of a value that is on top of the stack at ip.
+static struct branch branch_on_value(const struct translator *t, unsigned ip)
+{
+    struct branch b = {.if_true = truth_leads_to(t->code, ip, true),
+                       .if_false = truth_leads_to(t->code, ip, false)};
+    b.taken = b.if_true != NOWHERE && b.if_false != NOWHERE;
+    return b;
 }
 
 static void put_branch(struct translator *t, unsigned start, struct branch b)
@@ -519,6 +561,7 @@ static void put_branch(struct translator *t, unsigned start, struct branch b)
         return;
     put_distance(t, start, jump_destination(t->code, b.if_true));
     put_distance(t, start, jump_destination(t->code, b.if_false));
+    t->ended = true;
 }
 
 // An instruction with one operand. op is its S form, followed by the L form.
@@ -565,20 +608,19 @@ static void emit_binary(struct translator *t, unsigned op, unsigned ip,
 
 static const struct branch NO_BRANCH;
 
-// A test, whose S form is op, or the comparison whose SS form is; the
-// instruction after it is at *next, which moves past a jump that uses the
-// answer.
+// A test, whose S form is op, or the comparison whose SS form is. The
+// instruction after it is at next.
 static void emit_test(struct translator *t, unsigned op, unsigned ip,
-                      unsigned *next)
+                      unsigned next)
 {
-    struct branch b = branch_on_answer(t, next);
+    struct branch b = branch_on_value(t, next);
     emit_unary(t, b.taken ? op + (FAST_NOT_BRANCH_S - FAST_NOT_S) : op, ip, b);
 }
 
 static void emit_compare(struct translator *t, unsigned op, unsigned ip,
-                         unsigned *next)
+                         unsigned next)
 {
-    struct branch b = branch_on_answer(t, next);
+    struct branch b = branch_on_value(t, next);
     emit_binary(t, b.taken ? op + (FAST_LT_BRANCH_SS - FAST_LT_SS) : op, ip,
                 b);
 }
@@ -629,6 +671,57 @@ bool vm_is_plain_primitive(unsigned prim_id)
     }
 }
 
+// A call of a primitive the loop has instructions for. False if it has none.
+static bool emit_primitive_op(struct translator *t, unsigned prim_id,
+                              unsigned argc, unsigned ip, unsigned next)
+{
+    unsigned operands;
+    switch (prim_id) {
+#define UNARY(name) case P##name:
+        FAST_PRIM_UNARY_OPS(UNARY)
+        FAST_PRIM_TEST_OPS(UNARY)
+        operands = 1;
+        break;
+        FAST_PRIM_BINARY_OPS(UNARY)
+        FAST_PRIM_COMPARE_OPS(UNARY)
+        operands = 2;
+        break;
+#undef UNARY
+    default:
+        return false;
+    }
+    if (argc != operands)
+        return false;
+
+    switch (prim_id) {
+#define UNARY(name)                                                            \
+    case P##name:                                                              \
+        emit_unary(t, FAST_##name##_S, ip, NO_BRANCH);                         \
+        break;
+#define BINARY(name)                                                           \
+    case P##name:                                                              \
+        emit_binary(t, FAST_##name##_SS, ip, NO_BRANCH);                       \
+        break;
+#define TEST(name)                                                             \
+    case P##name:                                                              \
+        emit_test(t, FAST_##name##_S, ip, next);                               \
+        break;
+#define COMPARE(name)                                                          \
+    case P##name:                                                              \
+        emit_compare(t, FAST_##name##_SS, ip, next);                           \
+        break;
+        FAST_PRIM_UNARY_OPS(UNARY)
+        FAST_PRIM_BINARY_OPS(BINARY)
+        FAST_PRIM_TEST_OPS(TEST)
+        FAST_PRIM_COMPARE_OPS(COMPARE)
+#undef UNARY
+#undef BINARY
+#undef TEST
+#undef COMPARE
+    }
+    return true;
+}
+
 static void emit_primitive(struct translator *t, unsigned ip, unsigned next)
 {
     unsigned prim_id = t->code->code[ip + 1];
@@ -640,6 +733,8 @@ static void emit_primitive(struct translator *t, unsigned ip, unsigned next)
         emit_slow(t, ip);
         return;
     }
+    if (emit_primitive_op(t, prim_id, argc, ip, next))
+        return;
     flush_but(t, 0);
     if (vm_is_plain_primitive(prim_id)) {
         emit2(t, FAST_PRIM, ip, argc, next);
@@ -673,6 +768,7 @@ static void emit_return_locals(struct translator *t, unsigned ip)
         flush_but(t, 0);
         emit0(t, FAST_RETURN_LOCALS_S, ip);
     }
+    t->ended = true;
 }
 
 static void emit_store(struct translator *t, unsigned ip, unsigned slot)
@@ -687,6 +783,35 @@ static void emit_store(struct translator *t, unsigned ip, unsigned slot)
     }
     emit2(t, value.kind == PENDING_LOCAL ? FAST_STORE_L : FAST_STORE_K,
           value.ip, slot, value.value);
+}
+
+static unsigned emit_instruction(struct translator *t, unsigned ip);
+
+// A jump, at ip. If all there is at the target is a test, as at the start of a
+// loop, or a return, make a copy of that instead.
+static void emit_jump(struct translator *t, unsigned ip, unsigned target)
+{
+    enum { COPY_WORDS = 8 };
+    target = jump_destination(t->code, target);
+    if (!t->copying) {
+        const struct translator before = *t;
+        unsigned at = target;
+        t->copying = true;
+        while (!t->ended && t->len - before.len <= COPY_WORDS &&
+               at < t->code->code_len && !t->failed)
+            at = emit_instruction(t, at);
+        t->copying = false;
+        if (t->ended && t->len - before.len <= COPY_WORDS)
+            return;
+        t->len = before.len;
+        t->fixup_len = before.fixup_len;
+        t->pending_len = before.pending_len;
+        memcpy(t->pending, before.pending, sizeof(t->pending));
+    }
+    flush_but(t, 0);
+    unsigned start = begin(t, FAST_JUMP, ip);
+    put_distance(t, start, target);
+    t->ended = true;
 }
 
 // Emit the instruction at ip, along with those after it that it can be
@@ -727,8 +852,11 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
         else
             emit0(t, FAST_POP, ip);
         break;
-    case OP_DUP:
-        if (t->pending_len) {
+    case OP_DUP: {
+        struct branch b = branch_on_value(t, ip);
+        if (b.taken) {
+            emit_jump_if(t, FAST_NOT_BRANCH_S, ip, b.if_false, b.if_true);
+        } else if (t->pending_len) {
             struct pending copy = t->pending[t->pending_len - 1];
             copy.ip = ip;
             hold_back(t, copy);
@@ -736,6 +864,7 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
             emit0(t, FAST_DUP, ip);
         }
         break;
+    }
     case OP_LOCAL_SET_VOID:
         emit_store(t, ip, instruction[1]);
         break;
@@ -758,8 +887,14 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
             for (unsigned i = 7; i < CALL_VAR_SIZE; i++)
                 put(t, UINT_MAX);
         } else {
-            emit0(t, FAST_LOOKUP, ip);
+            // Going by where it was found when this ran before.
+            bool steady = code->ic_entries[entry].outer;
+            emit0(t, steady ? FAST_LOOKUP_STEADY : FAST_LOOKUP, ip);
             put_variable(t, instruction[1], entry);
+            if (steady) {
+                put(t, 0);
+                put(t, UINT_MAX);
+            }
         }
         break;
     }
@@ -822,21 +957,14 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
     case OP_RETURN:
         flush_but(t, 0);
         emit0(t, FAST_RETURN, ip);
+        t->ended = true;
         break;
     case OP_RETURN_LOCALS:
         emit_return_locals(t, ip);
         break;
-    case OP_JUMP: {
-        unsigned target = jump_destination(code, instruction[1]);
-        if (target < code->code_len && code->code[target] == OP_RETURN_LOCALS) {
-            emit_return_locals(t, target);
-            break;
-        }
-        flush_but(t, 0);
-        unsigned start = begin(t, FAST_JUMP, ip);
-        put_distance(t, start, target);
+    case OP_JUMP:
+        emit_jump(t, ip, instruction[1]);
         break;
-    }
     // A value is true if it is not #f.
     case OP_JUMPIF:
         emit_jump_if(t, FAST_NOT_BRANCH_S, ip, next, instruction[1]);
@@ -879,11 +1007,11 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
         break;
 #define TEST(name)                                                             \
     case OP_##name:                                                            \
-        emit_test(t, FAST_##name##_S, ip, &next);                              \
+        emit_test(t, FAST_##name##_S, ip, next);                              \
         break;
 #define COMPARE(name)                                                          \
     case OP_##name:                                                            \
-        emit_compare(t, FAST_##name##_SS, ip, &next);                          \
+        emit_compare(t, FAST_##name##_SS, ip, next);                          \
         break;
     FAST_UNARY_OPS(UNARY)
     FAST_BINARY_OPS(BINARY)
@@ -960,11 +1088,18 @@ static void emit_all(struct translator *t)
         // whether or not the instruction here contributes to it.
         if (!t->pending_len)
             t->out[ip] = t->len;
+        t->ended = false;
         ip = emit_instruction(t, ip);
+        // What is here now can only be reached by a jump.
+        while (t->ended && ip < code->code_len && !t->is_target[ip])
+            ip += instruction_size(code->code[ip]);
     }
     emit_slow(t, code->code_len);
     for (unsigned i = 0; i < t->fixup_len && !t->failed; i++) {
         const struct fixup *f = &t->fixups[i];
+        LISP_ASSERT_MSG(t->out[f->target], "a jump to where nothing is");
+        if (!t->out[f->target])
+            t->failed = true;
         t->out[f->word] = t->out[f->target] - f->from;
     }
 }

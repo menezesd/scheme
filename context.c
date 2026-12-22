@@ -605,14 +605,35 @@ void string_unregister(char *string)
     ptr_registry_unregister(&string_registry, string);
 }
 
+// The registry node of a string buffer, or NULL. A program that looks at one
+// character of a string tends to look at the next.
+static ptr_registry_node *string_node(const char *string)
+{
+    static struct {
+        const char *string;
+        ptr_registry_node *node;
+        uint64_t epoch;
+    } last;
+    if (last.string != string || last.epoch != string_buffer_epoch || !string) {
+        ptr_registry_node *node =
+            (ptr_registry_node *)ptr_registry_find(&string_registry, string);
+        if (!node)
+            return NULL;
+        last.string = string;
+        last.node = node;
+        last.epoch = string_buffer_epoch;
+    }
+    return last.node;
+}
+
 bool string_is_registered(const char *string)
 {
-    return ptr_registry_contains(&string_registry, string);
+    return string_node(string) != NULL;
 }
 
 bool string_buffer_generation(const char *string, uint64_t *generation)
 {
-    const ptr_registry_node *node = ptr_registry_find(&string_registry, string);
+    const ptr_registry_node *node = string_node(string);
     if (!node)
         return false;
     *generation = node->generation;
@@ -624,8 +645,7 @@ unsigned *string_buffer_info_slot(const char *string, uint64_t *generation)
     // The registry node's len field is otherwise unused for strings. A node
     // lives exactly as long as its buffer is registered. In-place edits
     // preserve the character count and whether the buffer is ASCII.
-    ptr_registry_node *node =
-        (ptr_registry_node *)ptr_registry_find(&string_registry, string);
+    ptr_registry_node *node = string_node(string);
     if (node && generation)
         *generation = node->generation;
     return node ? &node->len : NULL;
@@ -909,10 +929,41 @@ bool bytevec_is_registered(const bytevec_data *bytevec)
     return ptr_registry_find(&bytevec_registry, bytevec) != NULL;
 }
 
+// The permanent cells (below HEAP_RESERVED) of constants that are not symbols.
+static void init_constant_cells(void)
+{
+    static const struct {
+        unsigned cell;
+        enum lisp_type type;
+        int id;
+    } unique[] = {
+        {CELL_EOF_OBJECT, BT_EOF, 0},
+        {CELL_UNASSIGNED, BT_UNASSIGNED, 0},
+        {CELL_UNSPECIFIC, BT_UNSPECIFIC, 0},
+        {CELL_DEFAULT_OBJECT, BT_DEFAULT_OBJECT, 0},
+        {CELL_OPTIONAL_MARKER, BT_LAMBDA_MARKER, 0},
+        {CELL_REST_MARKER, BT_LAMBDA_MARKER, 1},
+    };
+    for (size_t i = 0; i < sizeof unique / sizeof unique[0]; i++) {
+        CELL_TYPE(unique[i].cell) = unique[i].type;
+        CELL_ID(unique[i].cell) = unique[i].id;
+    }
+    for (int n = INT_CACHE_MIN; n <= INT_CACHE_MAX; n++) {
+        unsigned cell = INT_CACHE_START + (unsigned)(n - INT_CACHE_MIN);
+        CELL_TYPE(cell) = BT_NUM;
+        CELL_ID(cell) = n;
+    }
+    for (int c = 0; c < 128; c++) {
+        CELL_TYPE(CELL_ASCII_CHARS + (unsigned)c) = BT_CHAR;
+        CELL_ID(CELL_ASCII_CHARS + (unsigned)c) = c;
+    }
+}
+
 void init_heap(void)
 {
     setlocale(LC_CTYPE, "");
     init_gc_stress();
+    init_constant_cells();
     // Generational GC enabled
     ctx.nursery_start = SEMISPACE_SIZE - NURSERY_SIZE;
     ctx.nursery_ptr = ctx.nursery_start;
@@ -1323,7 +1374,9 @@ unsigned alloc_cons_slow(unsigned car_val, unsigned cdr_val)
 {
     unsigned p;
     {
-        GC_PROTECT_GUARD2(&car_val, &cdr_val);
+        GC_GUARD;
+        gc_protect(&car_val);
+        gc_protect(&cdr_val);
         p = alloc();
     }
     return init_cons(p, car_val, cdr_val);
@@ -2001,7 +2054,9 @@ unsigned negate_number(unsigned x)
 unsigned normalize_rational_cells(unsigned num_cell, unsigned denom_cell)
 {
     // Protect inputs from GC during allocations
-    GC_PROTECT_GUARD2(&num_cell, &denom_cell);
+    GC_GUARD;
+    gc_protect(&num_cell);
+    gc_protect(&denom_cell);
 
     // Convert to bignums for GCD calculation
     bignum *num = to_bignum(num_cell);
@@ -2081,7 +2136,9 @@ unsigned store_complex(unsigned real_part, unsigned imag_part)
     if (IS_NUM(imag_part) && CELL_ID(imag_part) == 0) {
         return real_part;
     }
-    GC_PROTECT_GUARD2(&real_part, &imag_part);
+    GC_GUARD;
+    gc_protect(&real_part);
+    gc_protect(&imag_part);
     unsigned p = alloc();
     CELL_TYPE(p) = BT_COMPLEX;
     CELL_CAR(p) = real_part;
@@ -2323,6 +2380,8 @@ bool is_exact(unsigned x)
 
 unsigned make_char(int c)
 {
+    if (c >= 0 && c < 128)
+        return CELL_ASCII_CHARS + (unsigned)c;
     unsigned p = alloc();
     CELL_TYPE(p) = BT_CHAR;
     CELL_ID(p) = c;
@@ -3535,7 +3594,7 @@ void list_append(unsigned *head, unsigned *tail, unsigned elem)
     // Protect in-progress list roots and elem; alloc() can trigger GC.
     unsigned cell;
     {
-        GC_PROTECT_GUARD;
+        GC_GUARD;
         gc_protect(head);
         gc_protect(tail);
         gc_protect(&elem);
@@ -3570,7 +3629,7 @@ static void copy_pair_spine(unsigned *head, unsigned *tail, unsigned list,
         return;
     }
 
-    GC_PROTECT_GUARD;
+    GC_GUARD;
     gc_protect(head);
     gc_protect(tail);
     gc_protect(&list);
@@ -4689,30 +4748,6 @@ void init_keywords(void)
     ctx.current_error_cell = 0;
     ctx.transcript = NULL;
     init_console_output();
-
-    // Initialize small integer cache (cells INT_CACHE_START to
-    // INT_CACHE_START+255)
-    for (int i = INT_CACHE_MIN; i <= INT_CACHE_MAX; i++) {
-        unsigned cell = INT_CACHE_START + (i - INT_CACHE_MIN);
-        CELL_TYPE(cell) = BT_NUM;
-        CELL_ID(cell) = i;
-    }
-
-    // The unique eof object lives in reserved space (never GC'd)
-    CELL_TYPE(CELL_EOF_OBJECT) = BT_EOF;
-    CELL_ID(CELL_EOF_OBJECT) = 0;
-
-    // So is the unassigned marker (see CELL_UNASSIGNED in types.h)
-    CELL_TYPE(CELL_UNASSIGNED) = BT_UNASSIGNED;
-    CELL_ID(CELL_UNASSIGNED) = 0;
-    CELL_TYPE(CELL_UNSPECIFIC) = BT_UNSPECIFIC;
-    CELL_ID(CELL_UNSPECIFIC) = 0;
-    CELL_TYPE(CELL_DEFAULT_OBJECT) = BT_DEFAULT_OBJECT;
-    CELL_ID(CELL_DEFAULT_OBJECT) = 0;
-    CELL_TYPE(CELL_OPTIONAL_MARKER) = BT_LAMBDA_MARKER;
-    CELL_ID(CELL_OPTIONAL_MARKER) = 0;
-    CELL_TYPE(CELL_REST_MARKER) = BT_LAMBDA_MARKER;
-    CELL_ID(CELL_REST_MARKER) = 1;
 
     // Initialize permanent atoms in reserved cells (never GC'd)
     init_boolean_atom(CELL_ATOM_FALSE, "#f");

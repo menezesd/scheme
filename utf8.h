@@ -19,6 +19,10 @@ bool scheme_utf8_count_chars(const char *s, size_t *chars,
                              const char **error_msg);
 // Check a NUL-terminated string, using its validated classification if cached.
 bool scheme_utf8_is_ascii(const char *s);
+
+// The character of s, a registered string buffer, at char_index. False if
+// there is none, or s is no such buffer.
+bool scheme_utf8_char_at(const char *s, size_t char_index, uint32_t *code);
 // Return the byte length for ASCII strings, or false for multibyte input.
 bool scheme_utf8_ascii_length(const char *s, size_t *length);
 // Use the cached character count as the byte length for validated ASCII.

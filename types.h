@@ -405,7 +405,9 @@ enum core_form {
 // contain them (see lower_optional_formals in reader.c).
 #define CELL_OPTIONAL_MARKER (CELL_DEFAULT_OBJECT + 1)
 #define CELL_REST_MARKER (CELL_OPTIONAL_MARKER + 1)
-#define HEAP_RESERVED (CELL_REST_MARKER + 1) // Reserved cells
+// The ASCII characters, by code.
+#define CELL_ASCII_CHARS (CELL_REST_MARKER + 1)
+#define HEAP_RESERVED (CELL_ASCII_CHARS + 128) // Reserved cells
 #define NUMBER_BUF_SIZE 128   // Buffer size for number->string conversion
 #define CHAR_NAME_BUF_SIZE 16 // Buffer size for character name parsing
 
@@ -844,7 +846,7 @@ enum primitive_id {
     // c[ad]{2,4}r compositions (prim_list.c). Keep each level contiguous and
     // in this order: the offset from the level's first entry spells the
     // accessor path in binary, a = 0 and d = 1, most significant letter first
-    // (see cxr_apply).
+    // (see prim_cxr).
     PCAAR,
     PCADR,
     PCDAR,
@@ -1032,7 +1034,6 @@ static inline int32_t FIXNUM_VALUE(unsigned v)
 // Cell Accessor Macros
 // ============================================================================
 
-#define CELL(c) (cons_cells[c])
 #define CELL_TYPE(c) (cons_cells[c].type)
 #define CELL_CAR(c) (cons_cells[c].car)
 #define CELL_CDR(c) (cons_cells[c].cdr)
@@ -1112,8 +1113,6 @@ static inline bool cell_type_has_children(int t)
 #define GET_STRING_PTR(c) string_cell_data(c)
 #define GET_VECTOR_PTR(c) ((vector_data *)CELL_PTR(c))
 #define GET_FILE_PORT_PTR(c) ((file_port *)CELL_PTR(c))
-#define GET_PORT_PTR(c)                                                        \
-    (GET_FILE_PORT_PTR(c) ? GET_FILE_PORT_PTR(c)->file : NULL)
 #define GET_STRPORT_PTR(c) ((string_port *)CELL_PTR(c))
 #define GET_HASHTABLE_PTR(c) ((hash_table_data *)CELL_PTR(c))
 #define GET_CHAR_CODE(c) ((int)CELL_ID(c))
@@ -1121,14 +1120,6 @@ static inline bool cell_type_has_children(int t)
 // ============================================================================
 // Argument Checking Macros
 // ============================================================================
-
-#define REQUIRE_TYPE(val, expected_type, name)                                 \
-    do {                                                                       \
-        if (CELL_TYPE(val) != expected_type) {                                 \
-            show_error("%s: wrong type", name);                                \
-            return TOK_ERROR;                                                  \
-        }                                                                      \
-    } while (0)
 
 // ============================================================================
 // Error Handling Macros
@@ -1138,46 +1129,6 @@ static inline bool cell_type_has_children(int t)
     do {                                                                       \
         show_error(msg);                                                       \
         return TOK_ERROR;                                                      \
-    } while (0)
-
-#define ERROR_RETURNF(fmt, ...)                                                \
-    do {                                                                       \
-        show_error(fmt, __VA_ARGS__);                                          \
-        return TOK_ERROR;                                                      \
-    } while (0)
-
-#define CHECK_CONDITION(cond, msg)                                             \
-    do {                                                                       \
-        if (!(cond))                                                           \
-            ERROR_RETURN(msg);                                                 \
-    } while (0)
-
-#define CHECK_ZERO_DIVISOR(divisor)                                            \
-    do {                                                                       \
-        if ((divisor) == 0)                                                    \
-            ERROR_RETURN("division by zero");                                  \
-    } while (0)
-
-#define CHECK_NUMERIC(val, name)                                               \
-    do {                                                                       \
-        if (!is_numeric(val)) {                                                \
-            error_wrong_type(val, 0, name);                                    \
-            return TOK_ERROR;                                                  \
-        }                                                                      \
-    } while (0)
-
-#define CHECK_STRING(val, name)                                                \
-    do {                                                                       \
-        if (!IS_STRING(val)) {                                                \
-            error_wrong_type(val, 0, name);                                    \
-            return TOK_ERROR;                                                  \
-        }                                                                      \
-    } while (0)
-
-#define CHECK_SYMBOL(val, name)                                                \
-    do {                                                                       \
-        if (!IS_ATOM(val))                                                     \
-            ERROR_RETURNF("%s: not a symbol", name);                           \
     } while (0)
 
 #define CHECK_DIV_ZERO(val, name)                                              \
@@ -1191,24 +1142,6 @@ static inline bool cell_type_has_children(int t)
 // Check if either of two values is a bignum (requiring bignum arithmetic)
 #define EITHER_BIGNUM(a, b)                                                    \
     (IS_BIGNUM(a) || IS_BIGNUM(b))
-
-#define CHECK_DIV_ZERO_DBL(val, name)                                          \
-    do {                                                                       \
-        if ((val) == 0.0)                                                      \
-        {                                                                      \
-            error_division_by_zero(name);                                      \
-            return TOK_ERROR;                                                  \
-        }                                                                      \
-    } while (0)
-
-#define CHECK_INDEX_BOUNDS(idx, limit, name)                                   \
-    do {                                                                       \
-        if ((idx) < 0 || (idx) >= (int64_t)(limit))                            \
-            ERROR_RETURNF("%s: index out of bounds", name);                    \
-    } while (0)
-
-#define CHECK_VECTOR_BOUNDS(idx, vec, name)                                    \
-    CHECK_INDEX_BOUNDS(idx, vector_len(vec), name)
 
 #define CHECK_CHAR(val, name)                                                  \
     do {                                                                       \
@@ -1233,18 +1166,6 @@ static inline bool cell_type_has_children(int t)
             error_wrong_type(val, 1, name);                                    \
             return TOK_ERROR;                                                  \
         }                                                                      \
-    } while (0)
-
-#define CHECK_INPUT_PORT(val, name)                                            \
-    do {                                                                       \
-        if (!IS_INPUT_PORT(val))                                               \
-            ERROR_RETURNF("%s: not an input port", name);                      \
-    } while (0)
-
-#define CHECK_OUTPUT_PORT(val, name)                                           \
-    do {                                                                       \
-        if (!IS_OUTPUT_PORT(val))                                              \
-            ERROR_RETURNF("%s: not an output port", name);                     \
     } while (0)
 
 // ============================================================================
@@ -1293,10 +1214,6 @@ static inline bool cell_type_has_children(int t)
         }                                                                      \
     } while (0)
 #endif
-
-// Convenience macros for common invariants
-#define LISP_ASSERT_VALID_CELL(c)                                              \
-    LISP_ASSERT_FMT((c) < SEMISPACE_SIZE * 2, "invalid cell index: %u", (c))
 
 #define LISP_ASSERT_TYPE(c, expected)                                          \
     LISP_ASSERT_FMT(CELL_TYPE(c) == (expected), "expected type %d, got %d",    \

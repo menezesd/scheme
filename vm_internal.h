@@ -50,6 +50,13 @@
 #define FAST_COMPARE_OPS(X)                                                    \
     X(LT) X(GT) X(LE) X(GE) X(NUMEQ) X(EQ) X(RECORDOF)
 
+// The same for primitives without a bytecode instruction of their own, which
+// an OP_PRIM calls: STRREF does what PSTRREF does.
+#define FAST_PRIM_UNARY_OPS(X) X(STRLEN) X(CHARCODE)
+#define FAST_PRIM_BINARY_OPS(X) X(STRREF) X(QUOTIENT) X(REMAINDER)
+#define FAST_PRIM_TEST_OPS(X) X(CHARP)
+#define FAST_PRIM_COMPARE_OPS(X) X(CHAREQ) X(CHARLT)
+
 // The rest, with the operands that follow the instruction pointer. A
 // variable is three words: its symbol, the index of its inline cache entry,
 // and its stamp bucket (see ic_lookup). `next` is the instruction pointer to
@@ -65,6 +72,8 @@
     X(STORE_L)          /* slot, slot to copy to it */                         \
     X(STORE_K)          /* slot, value */                                      \
     X(LOOKUP)           /* variable */                                         \
+    X(LOOKUP_STEADY)    /* variable that is the same wherever this runs from,  \
+                           its cell, env_steady_epoch when that was noted */   \
     X(SET)              /* symbol: pop, assign, push the old value */          \
     X(SET_VOID)         /* symbol: pop, assign */                              \
     X(DEFINE)           /* symbol: pop, bind in the innermost frame */         \
@@ -113,7 +122,7 @@ struct callee {
     unsigned closure;
     unsigned env;
     uint32_t gc_epoch; // the low half of env_gc_epoch then
-    // env_callee_epoch then, if the variable is the same wherever the call is
+    // env_steady_epoch then, if the variable is the same wherever the call is
     // made from: while that lasts there is no need to look at it.
     uint32_t epoch;
 } __attribute__((packed, aligned(sizeof(unsigned))));
@@ -128,8 +137,11 @@ struct callee {
 // FAST_X(name) for every instruction, in order.
 #define FAST_EVERY_OP                                                          \
     FAST_OTHER_OPS(FAST_X)                                                     \
-    FAST_UNARY_OPS(FAST_UNARY_EACH) FAST_BINARY_OPS(FAST_BINARY_EACH)          \
-    FAST_TEST_OPS(FAST_TEST_EACH) FAST_COMPARE_OPS(FAST_COMPARE_EACH)
+    FAST_UNARY_OPS(FAST_UNARY_EACH) FAST_PRIM_UNARY_OPS(FAST_UNARY_EACH)       \
+    FAST_BINARY_OPS(FAST_BINARY_EACH) FAST_PRIM_BINARY_OPS(FAST_BINARY_EACH)   \
+    FAST_TEST_OPS(FAST_TEST_EACH) FAST_PRIM_TEST_OPS(FAST_TEST_EACH)           \
+    FAST_COMPARE_OPS(FAST_COMPARE_EACH)                                        \
+    FAST_PRIM_COMPARE_OPS(FAST_COMPARE_EACH)
 
 enum fast_op {
 #define FAST_X(name) FAST_##name,

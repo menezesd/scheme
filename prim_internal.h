@@ -294,33 +294,6 @@ static inline unsigned make_polar_number(unsigned magnitude, unsigned angle)
     return store_complex(real_part, imag_part);
 }
 
-// Helper to get rational components (num, denom) from any exact number
-// NOTE: Only works correctly if num/denom fit in int64_t
-static inline void get_rational_parts(unsigned x, int64_t *num, int64_t *denom)
-{
-    if (IS_FIXNUM(x)) {
-        *num = FIXNUM_VALUE(x);
-        *denom = 1;
-        return;
-    }
-    if (!IS_CELL(x)) {
-        *num = 0;
-        *denom = 1;
-        return;
-    }
-    enum lisp_type t = CELL_TYPE(x);
-    if (t == BT_NUM) {
-        *num = CELL_ID(x);
-        *denom = 1;
-    } else if (t == BT_RATIONAL) {
-        *num = CELL_ID(CELL_CAR(x));
-        *denom = CELL_ID(CELL_CDR(x));
-    } else {
-        *num = 0;
-        *denom = 1;
-    }
-}
-
 // Helper to get rational components as cell references (supports bignums)
 static inline void get_rational_cells(unsigned x, unsigned *num,
                                       unsigned *denom)
@@ -574,18 +547,6 @@ static inline bool expect_exit_code(unsigned val, int *out, const char *name)
     return true;
 }
 
-static inline bool check_numeric_args(unsigned args, const char *name)
-{
-    FORLIST(a, args)
-    {
-        if (!is_numeric(car(a))) {
-            show_error("%s: not a number", name);
-            return false;
-        }
-    }
-    return true;
-}
-
 // Report argv[i], not a number, as MIT does: by the binary operator the
 // generic arithmetic reduces to (integer-add for +, integer-less? for <, ...)
 // and the operand's position there. > and <= swap their operands.
@@ -631,22 +592,6 @@ static inline bool check_numeric_argv(unsigned argc, unsigned *argv,
         }
     }
     return true;
-}
-
-static inline bool index_in_bounds(int64_t idx, size_t len, const char *name)
-{
-    if ((uint64_t)idx >= len) {
-        error_bad_range_int(idx, 0, name);
-        return false;
-    }
-    return true;
-}
-
-static inline bool expect_index(unsigned val, size_t len, int64_t *out,
-                                const char *name)
-{
-    return expect_nonneg_int64(val, out, name) &&
-           index_in_bounds(*out, len, name);
 }
 
 static inline bool require_number(unsigned x, const char *name)
@@ -860,16 +805,6 @@ static inline unsigned apply_binary_primitive(unsigned a, unsigned b,
     return result;
 }
 
-static inline unsigned apply_binary_compare(unsigned a, unsigned b, cmp_op op)
-{
-    unsigned argv[2] = {a, b};
-    gc_protect(&argv[0]);
-    gc_protect(&argv[1]);
-    unsigned result = numeric_compare(2, argv, op);
-    gc_unprotect(2);
-    return result;
-}
-
 // Binary addition: a + b without list building
 // Returns TOK_ERROR on non-numeric operands
 static inline unsigned binary_add(unsigned a, unsigned b)
@@ -1010,62 +945,6 @@ static inline unsigned binary_mod(unsigned a, unsigned b)
     return prim_divlike_inexact(prim_modulo, 2, args, "modulo");
 }
 
-// Binary less-than comparison: a < b
-// Returns ctx.atom_true or ctx.atom_false
-static inline unsigned binary_lt(unsigned a, unsigned b)
-{
-    // Fast path: both are small integers
-    if (IS_NUM(a) && IS_NUM(b)) {
-        return CELL_ID(a) < CELL_ID(b) ? ctx.atom_true : ctx.atom_false;
-    }
-    // Fall back to full comparison
-    return apply_binary_compare(a, b, CMP_LT);
-}
-
-// Binary numeric equality: a = b
-static inline unsigned binary_numeq(unsigned a, unsigned b)
-{
-    // Fast path: both are small integers
-    if (IS_NUM(a) && IS_NUM(b)) {
-        return CELL_ID(a) == CELL_ID(b) ? ctx.atom_true : ctx.atom_false;
-    }
-    // Fall back to full comparison
-    return apply_binary_compare(a, b, CMP_EQ);
-}
-
-// Binary greater-than comparison: a > b
-static inline unsigned binary_gt(unsigned a, unsigned b)
-{
-    // Fast path: both are small integers
-    if (IS_NUM(a) && IS_NUM(b)) {
-        return CELL_ID(a) > CELL_ID(b) ? ctx.atom_true : ctx.atom_false;
-    }
-    // Fall back to full comparison
-    return apply_binary_compare(a, b, CMP_GT);
-}
-
-// Binary less-than-or-equal comparison: a <= b
-static inline unsigned binary_le(unsigned a, unsigned b)
-{
-    // Fast path: both are small integers
-    if (IS_NUM(a) && IS_NUM(b)) {
-        return CELL_ID(a) <= CELL_ID(b) ? ctx.atom_true : ctx.atom_false;
-    }
-    // Fall back to full comparison
-    return apply_binary_compare(a, b, CMP_LE);
-}
-
-// Binary greater-than-or-equal comparison: a >= b
-static inline unsigned binary_ge(unsigned a, unsigned b)
-{
-    // Fast path: both are small integers
-    if (IS_NUM(a) && IS_NUM(b)) {
-        return CELL_ID(a) >= CELL_ID(b) ? ctx.atom_true : ctx.atom_false;
-    }
-    // Fall back to full comparison
-    return apply_binary_compare(a, b, CMP_GE);
-}
-
 // ============================================================================
 // Comparison Helpers
 // ============================================================================
@@ -1134,16 +1013,6 @@ static inline string_port *strport_new(void)
         return NULL;
     data[0] = '\0';
     return strport_alloc_with_data(data, 0, INITIAL_STRING_CAP);
-}
-
-// Create a string input port from a string (copies the string)
-static inline string_port *strport_from_string(const char *s)
-{
-    size_t len = strlen(s);
-    char *data = checked_string_copy_len(s, len);
-    if (!data)
-        return NULL;
-    return strport_alloc_with_data(data, len, len + 1);
 }
 
 static inline string_port *strport_from_string_cell(unsigned source,
@@ -1300,7 +1169,7 @@ static inline void strport_free(string_port *sp)
 // Port Extraction Helpers
 // ============================================================================
 
-// Port direction for extract_port
+// Which way a port goes.
 typedef enum { PORT_INPUT, PORT_OUTPUT } port_dir;
 
 static inline bool string_port_buffer_valid(string_port *sp)

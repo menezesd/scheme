@@ -109,7 +109,7 @@ vm.o: vm.c bytecode.h compiled_pattern.h context.h env.h primitives.h macros.h \
 vm_translate.o: vm_translate.c bytecode.h compile_internal.h context.h env.h \
       eval_internal.h macros.h prim_internal.h primitives.h vm_internal.h types.h
 vm_fast.o: vm_fast.c bytecode.h context.h env.h eval_internal.h \
-      prim_internal.h primitives.h vm_internal.h types.h
+      prim_internal.h primitives.h utf8.h vm_internal.h types.h
 compiled_pattern.o: compiled_pattern.c compiled_pattern.h context.h types.h
 
 # The instrumented builds use separate objects and must also rebuild when

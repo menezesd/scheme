@@ -29,6 +29,7 @@
 #include "eval_internal.h"
 #include "prim_internal.h"
 #include "primitives.h"
+#include "utf8.h"
 #include "vm_internal.h"
 #include <math.h>
 #include <stdint.h>
@@ -186,6 +187,22 @@ __attribute__((noinline)) static bool int64_mod(unsigned a, unsigned b,
     return make_int64(r, out);
 }
 
+__attribute__((noinline)) static bool int64_quotient(unsigned a, unsigned b,
+                                                     unsigned *out)
+{
+    int64_t x, y;
+    return int64_operand(a, &x) && int64_operand(b, &y) && y != 0 &&
+           (y != -1 || x != INT64_MIN) && make_int64(x / y, out);
+}
+
+__attribute__((noinline)) static bool int64_remainder(unsigned a, unsigned b,
+                                                      unsigned *out)
+{
+    int64_t x, y;
+    return int64_operand(a, &x) && int64_operand(b, &y) && y != 0 &&
+           make_int64(y == -1 ? 0 : x % y, out);
+}
+
 // -1, 0 or 1 as a is less than, equal to or greater than b; 2 if they are not
 // both such integers.
 __attribute__((noinline)) static int int64_order(unsigned a, unsigned b)
@@ -260,6 +277,22 @@ static inline bool do_MOD(unsigned a, unsigned b, unsigned *out)
     return true;
 }
 
+static inline bool do_QUOTIENT(unsigned a, unsigned b, unsigned *out)
+{
+    if (__builtin_expect(!FIX_BOTH(a, b) || FIXNUM_VALUE(b) <= 0, 0))
+        return int64_quotient(a, b, out);
+    *out = MAKE_FIXNUM(FIXNUM_VALUE(a) / FIXNUM_VALUE(b));
+    return true;
+}
+
+static inline bool do_REMAINDER(unsigned a, unsigned b, unsigned *out)
+{
+    if (__builtin_expect(!FIX_BOTH(a, b) || b == MAKE_FIXNUM(0), 0))
+        return int64_remainder(a, b, out);
+    *out = MAKE_FIXNUM(FIXNUM_VALUE(a) % FIXNUM_VALUE(b));
+    return true;
+}
+
 static inline bool do_CONS(unsigned a, unsigned b, unsigned *out)
 {
     if (!nursery_has_room(1))
@@ -298,6 +331,38 @@ static inline bool do_VECTORLEN(unsigned vec, unsigned *out)
     if (!vector_data_well_formed(vd) || vd->len > FIXNUM_MAX)
         return false;
     *out = MAKE_FIXNUM(vd->len);
+    return true;
+}
+
+__attribute__((noinline)) static bool do_STRREF(unsigned str, unsigned idx,
+                                                unsigned *out)
+{
+    const char *s = string_cell_data(str);
+    uint32_t code;
+    if (!s || !IS_FIXNUM(idx) || FIXNUM_VALUE(idx) < 0 ||
+        !scheme_utf8_char_at(s, (size_t)FIXNUM_VALUE(idx), &code) ||
+        !nursery_has_room(1))
+        return false;
+    *out = make_char((int)code);
+    return true;
+}
+
+__attribute__((noinline)) static bool do_STRLEN(unsigned str, unsigned *out)
+{
+    const char *s = string_cell_data(str);
+    size_t length;
+    if (!s || !string_is_registered(s) ||
+        !scheme_utf8_count_chars(s, &length, NULL) || length > FIXNUM_MAX)
+        return false;
+    *out = MAKE_FIXNUM((int32_t)length);
+    return true;
+}
+
+static inline bool do_CHARCODE(unsigned c, unsigned *out)
+{
+    if (!IS_CHAR(c))
+        return false;
+    *out = MAKE_FIXNUM((int32_t)CELL_ID(c));
     return true;
 }
 
@@ -434,6 +499,20 @@ static inline enum answer do_EQ(unsigned a, unsigned b)
     return answer(vm_eq(a, b));
 }
 
+static inline enum answer do_CHARP(unsigned a) { return answer(IS_CHAR(a)); }
+
+static inline enum answer do_CHAREQ(unsigned a, unsigned b)
+{
+    return IS_CHAR(a) && IS_CHAR(b) ? answer(CELL_ID(a) == CELL_ID(b))
+                                    : UNDECIDED;
+}
+
+static inline enum answer do_CHARLT(unsigned a, unsigned b)
+{
+    return IS_CHAR(a) && IS_CHAR(b) ? answer(CELL_ID(a) < CELL_ID(b))
+                                    : UNDECIDED;
+}
+
 static inline enum answer do_RECORDOF(unsigned obj, unsigned rtd)
 {
     return answer(record_of_type(obj, rtd));
@@ -526,6 +605,18 @@ static inline unsigned find_callee(const code_object *code, const unsigned *pc,
     return cell ? car(cell) : 0;
 }
 
+// Note, for the next times, the cell of the variable that the lookup at pc
+// has just found the value of, if there is no more to finding it.
+static void note_cell(const code_object *code, unsigned *pc)
+{
+    const struct vm_ic_entry *e = &code->ic_entries[pc[3]];
+    if (e->outer && e->stamp == env_binding_stamp(pc[2]) &&
+        !IS_BINDING_REF(car(e->cell)) && env_note_steady(pc[2], STEADY_CELL)) {
+        pc[5] = e->cell;
+        pc[6] = env_steady_epoch;
+    }
+}
+
 static inline bool is_noted_callee(const struct callee *callee, unsigned fn)
 {
     return callee->closure == fn && callee->gc_epoch == (uint32_t)env_gc_epoch;
@@ -538,13 +629,14 @@ static bool note_callee(const code_object *code, unsigned *pc, unsigned fn)
     if (!is_simple_closure(fn, pc[2]))
         return false;
     bool steady =
-        code->ic_entries[pc[5]].outer && env_note_callee((int64_t)pc[4]);
+        code->ic_entries[pc[5]].outer &&
+        env_note_steady((int64_t)pc[4], STEADY_CELL | STEADY_VALUE);
     *(struct callee *)&pc[7] = (struct callee){
         .code = GET_CLOSURE_CODE(fn),
         .closure = fn,
         .env = GET_CLOSURE_ENV(fn),
         .gc_epoch = (uint32_t)env_gc_epoch,
-        .epoch = steady ? env_callee_epoch : UINT32_MAX,
+        .epoch = steady ? env_steady_epoch : UINT32_MAX,
     };
     return true;
 }
@@ -759,9 +851,13 @@ void vm_run_fast(vm_state *vm)
     name##_BRANCH_LL : BRANCH(OPERANDS_LL, 4, do_##name(a, b))                 \
     name##_BRANCH_LK : BRANCH(OPERANDS_LK, 4, do_##name(a, b))
     FAST_UNARY_OPS(UNARY)
+    FAST_PRIM_UNARY_OPS(UNARY)
     FAST_BINARY_OPS(BINARY)
+    FAST_PRIM_BINARY_OPS(BINARY)
     FAST_TEST_OPS(TEST)
+    FAST_PRIM_TEST_OPS(TEST)
     FAST_COMPARE_OPS(COMPARE)
+    FAST_PRIM_COMPARE_OPS(COMPARE)
 #undef UNARY
 #undef BINARY
 #undef TEST
@@ -814,6 +910,18 @@ LOOKUP: {
     VARIABLE(value, 2);
     *sp++ = value;
     ADVANCE(5);
+}
+
+LOOKUP_STEADY: {
+    unsigned value;
+    if (__builtin_expect(pc[6] != env_steady_epoch ||
+                             !variable_value(car(pc[5]), &value),
+                         0)) {
+        VARIABLE(value, 2);
+        note_cell(code, pc);
+    }
+    *sp++ = value;
+    ADVANCE(7);
 }
 
 SET:
@@ -897,7 +1005,7 @@ TAILGUARD:
 CALL_VAR: {
     // Most call the same procedure every time.
     const struct callee *callee = (const struct callee *)&pc[7];
-    if (__builtin_expect(callee->epoch != env_callee_epoch, 0)) {
+    if (__builtin_expect(callee->epoch != env_steady_epoch, 0)) {
         fn = find_callee(code, pc, env);
         if (!is_noted_callee(callee, fn) && !note_callee(code, pc, fn))
             goto call_other;
@@ -913,7 +1021,7 @@ call_other:
 
 TAILCALL_VAR: {
     const struct callee *callee = (const struct callee *)&pc[7];
-    if (__builtin_expect(callee->epoch != env_callee_epoch, 0)) {
+    if (__builtin_expect(callee->epoch != env_steady_epoch, 0)) {
         fn = find_callee(code, pc, env);
         if (!is_noted_callee(callee, fn) && !note_callee(code, pc, fn))
             goto tailcall_other;
