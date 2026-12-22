@@ -158,69 +158,6 @@ static bool vm_instruction_starts_at(const code_object *code, unsigned target)
            instruction_boundary(code->instruction_boundaries, target);
 }
 
-// Are code's formals identifiers, as many as it has parameters, with one for
-// the rest list? The binders are noted as bind_params would.
-static bool vm_rest_formals_are_plain(const code_object *code)
-{
-    if (code->params >= code->const_len)
-        return false;
-    unsigned formals = code->constants[code->params];
-    if (!IS_ATOM(formals) && !lambda_params_valid(formals))
-        return false;
-    unsigned fixed = 0;
-    for (; IS_PAIR(formals); formals = cdr(formals), fixed++)
-        note_binder(car(formals));
-    if (!IS_ATOM(formals))
-        return false;
-    note_binder(formals);
-    return fixed == code->arity && fixed <= 16;
-}
-
-// Prepare verified code for vm_run_fast: end it in an opcode that is none, so
-// that running off the end needs no check at every instruction; put constants
-// that fit a fixnum in the instructions; and note the argument count a call
-// may use fast_argc for.
-static bool vm_finish_verification(code_object *code)
-{
-    if (code->code_len == code->code_cap) {
-        if (code->code_cap == UINT_MAX)
-            return false;
-        unsigned *grown = checked_realloc_array(
-            code->code, code->code_cap + 1, sizeof(unsigned));
-        if (!grown)
-            return false;
-        code->code = grown;
-        code->code_cap++;
-    }
-    code->code[code->code_len] = OP_COUNT;
-
-    for (unsigned i = 0; i < code->code_len;
-         i += instruction_size(code->code[i])) {
-        unsigned *instruction = &code->code[i];
-        if (instruction[0] == OP_CONST &&
-            instruction[1] < code->const_len) {
-            unsigned value =
-                vm_unbox_fixnum_if_possible(code->constants[instruction[1]]);
-            if (IS_FIXNUM(value)) {
-                instruction[0] = OP_FIXNUM;
-                instruction[1] = value;
-            }
-        } else if (instruction[0] == OP_FIXNUM) {
-            instruction[1] |= FIXNUM_TAG;
-        } else if (instruction[0] == OP_LOOKUP_CACHED) {
-            // Only ic_lookup_miss may say that the cache words are good.
-            instruction[0] = OP_LOOKUP;
-        }
-    }
-
-    if (!code->has_rest && !code->optional_max_plus_one &&
-        (code->use_locals || code->params < code->const_len))
-        code->fast_argc = code->arity;
-    code->fast_rest = code->has_rest && !code->optional_max_plus_one &&
-                      (code->use_locals || vm_rest_formals_are_plain(code));
-    return true;
-}
-
 // vm_code_is_well_formed for a code object already known to be registered.
 static bool vm_registered_code_is_well_formed(code_object *code)
 {
@@ -272,8 +209,6 @@ static bool vm_registered_code_is_well_formed(code_object *code)
         }
         i += instruction_size(op);
     }
-    if (!vm_finish_verification(code))
-        goto invalid;
     code->instruction_boundaries = boundaries;
     code->verified = true;
     return true;
@@ -436,9 +371,8 @@ static unsigned vm_numeq_zero(unsigned *n)
 // records where the last full lookup found the binding - its value cell,
 // the frame holding it, and that frame's depth and offset - with the
 // environment it was found from and the name's binding stamp at the time
-// (env.h). The second word of an OP_LOOKUP_CACHED, which an OP_LOOKUP becomes
-// when its entry is filled, is the bucket of that stamp (env_bind_bucket); in
-// the other instructions it is unused.
+// (env.h). The second word is unused. The fast loop's instructions carry the
+// entry's index themselves (vm_translate.c).
 //
 // While the stamp is unchanged, none of the frames the entry was validated
 // against has gained a binding for the name, and no collection has moved a
@@ -645,7 +579,7 @@ static unsigned ic_resolve(int64_t symbol, unsigned env,
 
 // The entry for the cache word at code->code[word], allocated on first use.
 // NULL if none can be had; the lookup then simply goes uncached.
-static struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word)
+struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word)
 {
     unsigned idx = code->code[word];
     if (idx < code->ic_len && code->ic_entries[idx].word == word)
@@ -669,6 +603,7 @@ static struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word)
     code->code[word] = idx;
     struct vm_ic_entry *e = &code->ic_entries[idx];
     e->word = word;
+    e->stamp = UINT64_MAX; // not filled: no name's stamp gets that far
     return e;
 }
 
@@ -702,14 +637,7 @@ ic_lookup_miss(code_object *code, unsigned word, int64_t symbol, unsigned env)
     unsigned value = ic_resolve(symbol, env, &site, &cacheable);
     if (value == TOK_ERROR || !cacheable)
         return value;
-    // The cache words of OP_GUARD_PRIMITIVE follow other operands, one of
-    // which may look like the opcode.
-    if (ic_fill(code, word, symbol, stamp, &site) && code->verified &&
-        code->code[word - 2] == OP_LOOKUP &&
-        instruction_boundary(code->instruction_boundaries, word - 2)) {
-        code->code[word - 2] = OP_LOOKUP_CACHED;
-        code->code[word + 1] = env_bind_bucket(symbol);
-    }
+    ic_fill(code, word, symbol, stamp, &site);
     return value;
 }
 
@@ -957,7 +885,7 @@ static bool vm_resize_stack(vm_state *vm, unsigned new_cap,
     return true;
 }
 
-static bool vm_reserve_stack(vm_state *vm, unsigned count)
+bool vm_reserve_stack(vm_state *vm, unsigned count)
 {
     if (count > MAX_STACK_SIZE - vm->sp) {
         VM_ERROR(vm, "stack overflow");
@@ -1051,6 +979,7 @@ unsigned vm_call_closure(unsigned closure, unsigned args)
         show_error("invalid bytecode closure");
         return TOK_ERROR;
     }
+    vm_warm(code);
 
     unsigned argc = 0;
     if (!list_length_checked(args, &argc, "closure arguments"))
@@ -2215,6 +2144,7 @@ static void vm_handle_call_with_values(vm_state *vm, unsigned argc,
     vm_push(vm, consumer);
     if (vm->error)
         return;
+    vm_warm(finish);
     vm->code = finish;
     vm->ip = 0;
     vm_apply(vm, producer, 0, false);
@@ -2348,6 +2278,7 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             VM_ERROR(vm, "closure has invalid code object");
             return;
         }
+        vm_warm(code);
         // Stack-local parameters stay in their stack slots, where tagged
         // fixnums are at home (OP_RECURSE moves them there unboxed too). A
         // frame or a rest list is heap structure and needs them boxed, as
@@ -2615,7 +2546,7 @@ static unsigned vm_dispatch(vm_state *vm)
     active_vm = vm;
 
     while (vm->running) {
-        if (vm->code && vm->code->verified && vm->ip <= vm->code->code_len) {
+        if (vm->code && vm->code->fast && vm->ip <= vm->code->code_len) {
             vm_run_fast(vm);
             if (vm->error)
                 goto vm_dispatch_error;
@@ -2653,12 +2584,7 @@ static unsigned vm_dispatch(vm_state *vm)
             continue;
         }
 
-        if (op == OP_FIXNUM) {
-            vm_push(vm, vm->code->code[vm->ip++]);
-            goto vm_dispatch_error;
-        }
-
-        if (op == OP_LOOKUP || op == OP_LOOKUP_CACHED) {
+        if (op == OP_LOOKUP) {
             int64_t sym_id = vm->code->code[vm->ip];
             unsigned cache_word = vm->ip + 1;
             vm->ip += 3;
@@ -3146,6 +3072,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 vm->sp = vm->bp + argc + extra;
                 vm->env = entry_env;
                 vm->ip = target;
+                vm_warm(vm->code);
             } else {
                 vm_apply_tailcall(vm, fn, argc);
             }
@@ -3263,6 +3190,8 @@ static unsigned vm_dispatch(vm_state *vm)
 
         case OP_JUMP: {
             unsigned target = vm->code->code[vm->ip++];
+            if (target < vm->ip)
+                vm_warm(vm->code); // once round a loop
             vm->ip = target;
             break;
         }

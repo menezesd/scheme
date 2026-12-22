@@ -133,8 +133,36 @@ static bool try_deref_binding_value(unsigned val, unsigned *out)
 // ============================================================================
 unsigned char *env_prim_guard_state;
 size_t env_prim_guard_cap;
+uint64_t env_prim_guard_epoch;
 // Whether any name may be PRIM_GUARD_STABLE, so demoting them all has work.
 static bool prim_guard_any_stable;
+
+// The stable names that are aliases, each with the name whose binding it
+// refers to. An alias is only as stable as that.
+static struct {
+    int64_t alias;
+    int64_t owner;
+} *prim_guard_aliases;
+static size_t prim_guard_alias_len;
+static size_t prim_guard_alias_cap;
+
+// Guards of the name with this slot have to look from now on, and so do
+// those of its aliases.
+static void demote_primitive_guard(unsigned char *slot)
+{
+    unsigned char was = *slot;
+    *slot = PRIM_GUARD_REBOUND;
+    if (was == PRIM_GUARD_NONE || was == PRIM_GUARD_REBOUND)
+        return;
+    env_prim_guard_epoch++;
+    if (was != PRIM_GUARD_STABLE_OWNER)
+        return;
+    int64_t owner = slot - env_prim_guard_state;
+    for (size_t i = 0; i < prim_guard_alias_len; i++)
+        if (prim_guard_aliases[i].owner == owner)
+            env_prim_guard_state[prim_guard_aliases[i].alias] =
+                PRIM_GUARD_REBOUND;
+}
 
 // The state slot for var, the table allocated on first use; NULL if var is
 // not an atom id or there is no table (every guard then does the full check).
@@ -153,19 +181,54 @@ static unsigned char *prim_guard_slot(int64_t var)
                                               : NULL;
 }
 
+// Note that var is guarded and names, through the reference ref, another
+// name's binding, so that redefining that name demotes var too. False if the
+// name is not one whose redefinition would be noticed: it no longer leads to
+// that binding from env, or has been demoted.
+static bool note_primitive_guard_alias(int64_t var, unsigned ref, unsigned env)
+{
+    unsigned target = CELL_CDR(ref);
+    if (!IS_ATOM(target))
+        return false;
+    int64_t owner = CELL_ID(target);
+    unsigned char *owner_slot = prim_guard_slot(owner);
+    unsigned cell = env_find_binding_cell(owner, env);
+    if (!owner_slot || *owner_slot == PRIM_GUARD_REBOUND ||
+        cell != CELL_CAR(ref) || !IS_PAIR(cell) || !IS_BUILTIN(car(cell)))
+        return false;
+    if (env_prim_guard_state[var] == PRIM_GUARD_NONE) {
+        if (prim_guard_alias_len == prim_guard_alias_cap) {
+            size_t cap = prim_guard_alias_cap ? prim_guard_alias_cap * 2 : 64;
+            void *grown =
+                realloc(prim_guard_aliases, cap * sizeof(*prim_guard_aliases));
+            if (!grown)
+                return false;
+            prim_guard_aliases = grown;
+            prim_guard_alias_cap = cap;
+        }
+        prim_guard_aliases[prim_guard_alias_len].alias = var;
+        prim_guard_aliases[prim_guard_alias_len].owner = owner;
+        prim_guard_alias_len++;
+    }
+    *owner_slot = PRIM_GUARD_STABLE_OWNER;
+    return true;
+}
+
 void env_note_primitive_guard(int64_t var, unsigned env)
 {
-    // A stable name stays so only if this guard's binding is not an alias
-    // either: the state covers every guard compiled for the name.
+    // The state covers every guard compiled for the name, so it has to be
+    // right for the binding of each.
     unsigned char *slot = prim_guard_slot(var);
     if (!slot || *slot == PRIM_GUARD_REBOUND)
         return;
     unsigned cell = env_find_binding_cell(var, env);
-    if (IS_PAIR(cell) && !IS_BINDING_REF(car(cell))) {
-        *slot = PRIM_GUARD_STABLE;
+    if (IS_PAIR(cell) && (!IS_BINDING_REF(car(cell)) ||
+                          note_primitive_guard_alias(var, car(cell), env))) {
+        if (*slot == PRIM_GUARD_NONE)
+            *slot = PRIM_GUARD_STABLE;
         prim_guard_any_stable = true;
     } else {
-        *slot = PRIM_GUARD_REBOUND;
+        demote_primitive_guard(slot);
     }
 }
 
@@ -173,7 +236,7 @@ void env_note_primitive_define(int64_t var)
 {
     unsigned char *slot = prim_guard_slot(var);
     if (slot)
-        *slot = PRIM_GUARD_REBOUND;
+        demote_primitive_guard(slot);
 }
 
 // var's binding, or which binding var names, is changing. A name no guard
@@ -182,7 +245,7 @@ void env_note_primitive_define(int64_t var)
 static inline void note_primitive_rebinding(int64_t var)
 {
     if (env_primitive_guard_stable(var))
-        env_prim_guard_state[var] = PRIM_GUARD_REBOUND;
+        demote_primitive_guard(&env_prim_guard_state[var]);
 }
 
 // Which atom ids env_note_user_toplevel_alias has marked, one byte each,
@@ -249,8 +312,8 @@ static void note_primitive_alias_assignment(void)
     if (!prim_guard_any_stable)
         return;
     for (size_t i = 0; i < env_prim_guard_cap; i++)
-        if (env_prim_guard_state[i] == PRIM_GUARD_STABLE)
-            env_prim_guard_state[i] = PRIM_GUARD_REBOUND;
+        if (env_primitive_guard_stable((int64_t)i))
+            demote_primitive_guard(&env_prim_guard_state[i]);
     prim_guard_any_stable = false;
 }
 
@@ -385,6 +448,14 @@ unsigned env_toplevel(unsigned env)
 
 bool env_chain_acyclic(unsigned env)
 {
+    // Every lookup asks. A chain that comes to an end has no cycle, and
+    // nearly all of them do soon.
+    unsigned rest = env;
+    for (unsigned hops = 0; IS_PAIR(rest) && hops < 4096; hops++)
+        rest = CELL_CDR(rest);
+    if (!IS_PAIR(rest))
+        return true;
+
     unsigned slow = env;
     unsigned fast = env;
     while (fast) {

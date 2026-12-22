@@ -9,7 +9,7 @@ UNICODE_VERSION = 15.1.0
 SRCS = main.c lineedit.c context.c reader.c writer.c env.c primitive_table.c feature_table.c utf8.c primitives.c macros.c eval.c bignum.c \
        prim_numeric.c prim_compare.c prim_list.c prim_string.c prim_type.c \
        prim_char.c prim_vector.c prim_record.c prim_math.c prim_io.c prim_port.c prim_numtower.c \
-       eval_forms.c eval_cont.c compile.c code_object.c optimize.c vm.c vm_fast.c compiled_pattern.c
+       eval_forms.c eval_cont.c compile.c code_object.c optimize.c vm.c vm_translate.c vm_fast.c compiled_pattern.c
 OBJS = $(SRCS:.c=.o)
 DEBUG_OBJS = $(SRCS:.c=.debug.o)
 SAN_OBJS = $(SRCS:.c=.san.o)
@@ -33,7 +33,7 @@ UBSAN_CFLAGS = $(DEBUG_CFLAGS) -fsanitize=undefined
 UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
 .PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-unicode-grapheme test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
-        lint test-fuzz test-lineedit bench
+        lint test-fuzz test-lineedit test-translate bench
 
 all: $(TARGET)
 
@@ -105,6 +105,8 @@ code_object.o: code_object.c bytecode.h compile_internal.h context.h types.h
 optimize.o: optimize.c bytecode.h compile_internal.h context.h writer.h types.h
 vm.o: vm.c bytecode.h compiled_pattern.h context.h env.h primitives.h macros.h \
       prim_internal.h utf8.h vm_internal.h writer.h types.h
+vm_translate.o: vm_translate.c bytecode.h compile_internal.h context.h env.h \
+      eval_internal.h macros.h prim_internal.h primitives.h vm_internal.h types.h
 vm_fast.o: vm_fast.c bytecode.h context.h env.h eval_internal.h \
       prim_internal.h primitives.h vm_internal.h types.h
 compiled_pattern.o: compiled_pattern.c compiled_pattern.h context.h types.h
@@ -157,6 +159,17 @@ test: $(TARGET)
 	grep -E '(^===|PASS|FAIL|^Tests:|passed|FAILED)' "$$tmp"; \
 	grep -q '^All tests passed!' "$$tmp" || rc=1; \
 	rm -f "$$tmp"; exit $$rc
+
+# The same tests with all bytecode translated for the fast loop from its first
+# run (vm_translate.c), and with none.
+test-translate: $(TARGET)
+	@for at in 1 0; do \
+		out=$$(VESPER_TRANSLATE_AT=$$at ./$(TARGET) < test.scm 2>&1); \
+		case "$$out" in \
+		*"All tests passed!"*) echo "VESPER_TRANSLATE_AT=$$at ok" ;; \
+		*) echo "$$out" | grep -E '(FAIL|^Tests:)'; exit 1 ;; \
+		esac; \
+	done
 
 test-interpreter: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
@@ -467,7 +480,7 @@ test-lineedit: $(TARGET)
 
 # Run all tests, including the UBSan-only smoke path that works on macOS
 # systems where ASan can hang before main.
-test-all: lint test test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
+test-all: lint test test-translate test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
 
 # Time the programs in bench/; see bench/run.py for comparing two builds.
 bench: $(TARGET)

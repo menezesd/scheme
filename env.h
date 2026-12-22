@@ -175,21 +175,28 @@ static inline void env_note_binding_cached(int64_t var)
 // not demote again.) While a name is stable the VM skips the
 // guard's lookup altogether; once rebound it does the full check, as it does
 // for a name it has no entry for (forged bytecode, say). A name whose
-// binding is itself an alias is rebound from the start: its cell can be
-// assigned through the name it aliases. An assignment through an alias that
+// binding is itself an alias depends on the name that owns the cell as well,
+// whose demotion takes it along. An assignment through an alias that
 // replaces a primitive demotes every name, since the aliased cell's own name
 // is not at hand.
 //
 // Not tracked, as in the lookup caches: changing an environment's list
 // structure with set-car!/set-cdr! instead of define and set!.
-enum { PRIM_GUARD_NONE, PRIM_GUARD_STABLE, PRIM_GUARD_REBOUND };
+enum {
+    PRIM_GUARD_NONE,
+    PRIM_GUARD_REBOUND,
+    PRIM_GUARD_STABLE,
+    PRIM_GUARD_STABLE_OWNER, // and other names that are stable alias it
+};
 extern unsigned char *env_prim_guard_state; // indexed by atom id
 extern size_t env_prim_guard_cap;
+// Counts the times a stable name has stopped being one.
+extern uint64_t env_prim_guard_epoch;
 
 static inline bool env_primitive_guard_stable(int64_t var)
 {
     return (uint64_t)var < env_prim_guard_cap &&
-           env_prim_guard_state[var] == PRIM_GUARD_STABLE;
+           env_prim_guard_state[var] >= PRIM_GUARD_STABLE;
 }
 
 // Called by the compiler for each guard it emits for var, resolved in env.

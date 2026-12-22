@@ -12,6 +12,7 @@
 #include "reader.h"
 #include "test_framework.h"
 #include "types.h"
+#include "vm_internal.h"
 #include "writer.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -5955,9 +5956,6 @@ static code_object *make_test_set_code(int64_t sym_id)
 static int64_t test_set_int(code_object *code, unsigned env, int64_t value)
 {
     code->constants[0] = MAKE_FIXNUM(value);
-    // The last run put the old constant in the instruction.
-    code->code[0] = OP_CONST;
-    code->code[1] = 0;
     code_unverify(code);
     return test_lookup_int(code, env);
 }
@@ -5968,6 +5966,45 @@ static int64_t test_binding_int(unsigned var, unsigned env)
     if (IS_FIXNUM(value))
         return FIXNUM_VALUE(value);
     return IS_CELL(value) && CELL_TYPE(value) == BT_NUM ? CELL_ID(value) : -2;
+}
+
+// Does vm_translate accept this code, of a procedure of one stack local?
+static bool test_translates(const unsigned *words, unsigned n)
+{
+    code_object *code = code_new();
+    if (!code)
+        return false;
+    code->arity = 1;
+    code->use_locals = true;
+    code_add_const(code, MAKE_FIXNUM(7));
+    for (unsigned i = 0; i < n; i++)
+        code_emit(code, words[i]);
+    bool translated = vm_translate(code);
+    bool consistent = translated == (code->fast != NULL);
+    code_free(code);
+    return translated && consistent;
+}
+#define TRANSLATES(...)                                                        \
+    test_translates((const unsigned[]){__VA_ARGS__},                           \
+                    sizeof((const unsigned[]){__VA_ARGS__}) / sizeof(unsigned))
+
+TEST(vm_translate_proves_stack_bounds)
+{
+    ASSERT(TRANSLATES(OP_LOCAL_GET, 0, OP_RETURN_LOCALS));
+    ASSERT(TRANSLATES(OP_LOCAL_GET, 0, OP_CONST, 0, OP_ADD, OP_RETURN_LOCALS));
+    // A slot that is not there, and more values taken than there are.
+    ASSERT(!TRANSLATES(OP_LOCAL_GET, 1, OP_RETURN_LOCALS));
+    ASSERT(!TRANSLATES(OP_CONST, 0, OP_LOCAL_SET, 1, OP_RETURN_LOCALS));
+    ASSERT(!TRANSLATES(OP_POP, OP_POP, OP_CONST, 0, OP_RETURN_LOCALS));
+    PASS();
+}
+
+TEST(vm_translate_rejects_paths_that_disagree)
+{
+    // Around a loop with the same depth, and with one more each time.
+    ASSERT(TRANSLATES(OP_CONST, 0, OP_POP, OP_JUMP, 0));
+    ASSERT(!TRANSLATES(OP_CONST, 0, OP_JUMP, 0));
+    PASS();
 }
 
 TEST(vm_set_cache_sees_define_in_frame_it_passed)
@@ -9135,6 +9172,8 @@ int main(void)
     RUN_TEST(vm_lookup_cache_is_dropped_by_collections);
     RUN_TEST(vm_lookup_cache_follows_binding_references);
     RUN_TEST(vm_lookup_cache_entry_belongs_to_one_instruction);
+    RUN_TEST(vm_translate_proves_stack_bounds);
+    RUN_TEST(vm_translate_rejects_paths_that_disagree);
     RUN_TEST(vm_set_cache_sees_define_in_frame_it_passed);
     RUN_TEST(vm_set_cache_writes_through_binding_references);
     RUN_TEST(vm_set_cache_refuses_an_immutable_environment);

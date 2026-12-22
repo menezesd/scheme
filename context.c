@@ -65,10 +65,12 @@
 // Global State
 // ============================================================================
 
+// The heap, nursery space at the end of the first semispace included.
+cons_cell cons_cells[2 * SEMISPACE_SIZE] = {{0}};
+
 lisp_context ctx = {.hptr = HEAP_RESERVED,
                     .mmin = HEAP_RESERVED,
                     .nmin = SEMISPACE_SIZE,
-                    .cons_cells = NULL,     // Allocated in init_heap
                     .current_input = NULL,  // Set to stdin in init_keywords
                     .current_output = NULL, // Set to stdout in init_keywords
                     .current_error = NULL,  // Set to stderr in init_keywords
@@ -910,17 +912,6 @@ void init_heap(void)
 {
     setlocale(LC_CTYPE, "");
     init_gc_stress();
-    // Allocate cons cells heap (includes nursery space at end of first
-    // semispace)
-    size_t heap_size = 2 * SEMISPACE_SIZE * sizeof(cons_cell);
-    ctx.cons_cells = malloc(heap_size);
-    if (!ctx.cons_cells) {
-        fprintf(stderr, "Fatal: failed to allocate %zu bytes for heap\n",
-                heap_size);
-        exit(EXIT_FAILURE);
-    }
-    memset(ctx.cons_cells, 0, heap_size);
-
     // Allocate atom table
     ctx.atom_table_cap = TABLE_SIZE;
     size_t table_size = ctx.atom_table_cap * sizeof(const char *);
@@ -4154,7 +4145,7 @@ bool deep_equal(unsigned a, unsigned b)
 // cell was never forwarded.
 static inline unsigned forward_cell(unsigned x, unsigned dest)
 {
-    ctx.cons_cells[dest] = ctx.cons_cells[x];
+    cons_cells[dest] = cons_cells[x];
     CELL_TYPE(x) = BT_BROKENHEART;
     CELL_CAR(x) = dest;
     return dest;

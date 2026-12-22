@@ -162,7 +162,7 @@ enum tramp_mode {
  * - type: 4-byte enum identifying the cell type
  * - Either a car/cdr pair (two 4-byte cell indices) or an 8-byte id value
  *
- * The car/cdr fields are cell indices into ctx.cons_cells[], not pointers.
+ * The car/cdr fields are cell indices into cons_cells[], not pointers.
  * The id field shares storage with car/cdr and is used for:
  * - Atoms: index into the atom table
  * - Numbers: the actual int64_t value
@@ -410,12 +410,16 @@ enum core_form {
 #define NUMBER_BUF_SIZE 128   // Buffer size for number->string conversion
 #define CHAR_NAME_BUF_SIZE 16 // Buffer size for character name parsing
 
+// Every cell there can be. The system provides the pages as they are touched,
+// so its size costs nothing by itself; and being an array rather than memory
+// from malloc makes its address a constant in all the code that uses it.
+extern cons_cell cons_cells[2 * SEMISPACE_SIZE];
+
 // Global context structure
 typedef struct {
     unsigned hptr;
     unsigned mmin;
     unsigned nmin;
-    cons_cell *cons_cells;   // Dynamically allocated heap
     const char **atom_table; // Dynamically allocated atom table
     bool *atom_uninterned;   // Slots excluded from name-based interning
     unsigned atom_count;     // Number of atoms in table (for load factor)
@@ -1030,11 +1034,11 @@ static inline int32_t FIXNUM_VALUE(unsigned v)
 // Cell Accessor Macros
 // ============================================================================
 
-#define CELL(c) (ctx.cons_cells[c])
-#define CELL_TYPE(c) (ctx.cons_cells[c].type)
-#define CELL_CAR(c) (ctx.cons_cells[c].car)
-#define CELL_CDR(c) (ctx.cons_cells[c].cdr)
-#define CELL_ID(c) (ctx.cons_cells[c].id)
+#define CELL(c) (cons_cells[c])
+#define CELL_TYPE(c) (cons_cells[c].type)
+#define CELL_CAR(c) (cons_cells[c].car)
+#define CELL_CDR(c) (cons_cells[c].cdr)
+#define CELL_ID(c) (cons_cells[c].id)
 
 // Type checking macros
 // Values are either tagged fixnums or indexes into the two semispaces.  Keep
@@ -1106,7 +1110,7 @@ static inline bool cell_type_has_children(int t)
 // Pointer Accessor Macros (for type-safe access to pointer-based cells)
 // ============================================================================
 
-#define CELL_PTR(c) (ctx.cons_cells[(c)].ptr)
+#define CELL_PTR(c) (cons_cells[(c)].ptr)
 #define GET_STRING_PTR(c) string_cell_data(c)
 #define GET_VECTOR_PTR(c) ((vector_data *)CELL_PTR(c))
 #define GET_FILE_PORT_PTR(c) ((file_port *)CELL_PTR(c))

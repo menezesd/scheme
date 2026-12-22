@@ -11615,6 +11615,65 @@
 (test "a loop in place runs in constant space" 875 (inplace-huge-count 1000000))
 
 ;;; ============================================================================
+;;; Translated code (vm_translate.c) leaves out the guards of primitives until
+;;; one is redefined, which may happen while it runs
+;;; ============================================================================
+
+(define translated-saved-abs abs)
+(define-syntax translated-abs (syntax-rules () ((_ x) (abs x))))
+(define (translated-direct x) (abs x))
+(define (translated-alias x) (translated-abs x))
+(define (translated-both) (list (translated-direct -2) (translated-alias -2)))
+(define (translated-redefine value)
+  (set! abs (lambda (x) value)))
+(define (translated-loop n change)
+  (let loop ((i 0) (acc '()))
+    (if (= i n)
+        (reverse acc)
+        (begin
+          (if (= i 3) (change))
+          (loop (+ i 1) (cons (abs -1) acc))))))
+(test "a primitive's calls before it is redefined" '((2 2) (2 2) (2 2))
+      (let* ((a (translated-both)) (b (translated-both)))
+        (list a b (translated-both))))
+(test "assigning a primitive's name in a running loop" '(1 1 1 new new)
+      (begin (translated-loop 5 (lambda () #f))
+             (translated-loop 5 (lambda () #f))
+             (translated-loop 5 (lambda () (translated-redefine 'new)))))
+(test "redefinition reaches code already translated" '(new new)
+      (translated-both))
+(set! abs translated-saved-abs)
+(test "and so does putting the primitive back" '((2 2) (1 1 1 1 1))
+      (list (translated-both) (translated-loop 5 (lambda () #f))))
+
+;; From a procedure that a primitive calls, and by a new definition.
+(define (translated-table-loop table n)
+  (let loop ((i 0) (acc '()))
+    (if (= i n)
+        (reverse acc)
+        (begin
+          (hash-table-update! table 'k
+                              (lambda (x)
+                                (if (= x 3) (translated-redefine 'new))
+                                (+ x 1))
+                              (lambda () 0))
+          (loop (+ i 1) (cons (abs -2) acc))))))
+(define translated-table (make-equal-hash-table))
+(test "a primitive's name assigned from inside another primitive"
+      '((2 2) (2 new new))
+      (let ((a (translated-table-loop translated-table 2)))
+        (list a (translated-table-loop translated-table 3))))
+(set! abs translated-saved-abs)
+(define translated-saved-min min)
+(define (translated-min a b) (min a b))
+(test "a primitive before a new definition of it" '(1 1 1)
+      (let* ((a (translated-min 1 2)) (b (translated-min 1 2)))
+        (list a b (translated-min 1 2))))
+(define (min a b) (list 'min a b))
+(test "a new definition of a primitive" '(min 1 2) (translated-min 1 2))
+(set! min translated-saved-min)
+
+;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================
 

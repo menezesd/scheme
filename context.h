@@ -73,13 +73,13 @@ void gc_report_free_cell_access(unsigned id, const char *accessor);
 static inline unsigned car(unsigned id)
 {
     VESPER_CHECK_FREE_CELL(id, "car");
-    return ctx.cons_cells[id].car;
+    return cons_cells[id].car;
 }
 
 static inline unsigned cdr(unsigned id)
 {
     VESPER_CHECK_FREE_CELL(id, "cdr");
-    return ctx.cons_cells[id].cdr;
+    return cons_cells[id].cdr;
 }
 
 static inline unsigned caar(unsigned id)
@@ -136,7 +136,7 @@ static inline bool nursery_has_room(unsigned count)
 
 static inline unsigned init_cons(unsigned p, unsigned car_val, unsigned cdr_val)
 {
-    cons_cell *cell = &ctx.cons_cells[p];
+    cons_cell *cell = &cons_cells[p];
     cell->type = BT_CONS;
     cell->car = car_val;
     cell->cdr = cdr_val;
@@ -150,7 +150,7 @@ static inline unsigned init_inexact(unsigned p, double val)
         double d;
         int64_t i;
     } u = {.d = val};
-    cons_cell *cell = &ctx.cons_cells[p];
+    cons_cell *cell = &cons_cells[p];
     cell->type = BT_INEXACT;
     cell->id = u.i;
     return p;
@@ -249,9 +249,9 @@ static inline unsigned make_typed_cell(enum lisp_type type, unsigned car_val,
     gc_protect(&cdr_val);
     unsigned p = alloc();
     gc_unprotect(2);
-    ctx.cons_cells[p].type = type;
-    ctx.cons_cells[p].car = car_val;
-    ctx.cons_cells[p].cdr = cdr_val;
+    cons_cells[p].type = type;
+    cons_cells[p].car = car_val;
+    cons_cells[p].cdr = cdr_val;
     return p;
 }
 
@@ -265,8 +265,8 @@ static inline unsigned store(int64_t val)
     if (__builtin_expect(ctx.nursery_ptr >= ctx.nursery_limit, 0))
         return store_slow(val);
     unsigned p = ctx.nursery_ptr++;
-    ctx.cons_cells[p].type = BT_NUM;
-    ctx.cons_cells[p].id = val;
+    cons_cells[p].type = BT_NUM;
+    cons_cells[p].id = val;
     return p;
 }
 

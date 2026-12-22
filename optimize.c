@@ -63,7 +63,6 @@ unsigned instruction_size(unsigned op)
         return 8;
     case OP_RECURSE:
     case OP_LOOKUP:
-    case OP_LOOKUP_CACHED:
     case OP_SET:
     case OP_SET_VOID:
         return 4; // opcode + sym_id + two inline cache words (vm.c)
@@ -80,7 +79,6 @@ unsigned instruction_size(unsigned op)
     case OP_LISTN:
     case OP_RESERVE_LOCALS:
     case OP_CONST:
-    case OP_FIXNUM:
     case OP_DEFINE:
     case OP_CLOSURE:
     case OP_CALL:
@@ -646,8 +644,6 @@ void peephole_optimize(code_object *code)
 
 static const char *opcode_names[] = {
     [OP_CONST] = "CONST",
-    [OP_FIXNUM] = "FIXNUM",
-    [OP_LOOKUP_CACHED] = "LOOKUP_CACHED",
     [OP_POP] = "POP",
     [OP_DUP] = "DUP",
     [OP_SWAP] = "SWAP",
@@ -839,11 +835,7 @@ void disassemble(code_object *code, const char *name)
         case OP_CLOSURE:
             printf(" %u", code->code[start + 1]);
             break;
-        case OP_FIXNUM:
-            printf(" %d", (int)FIXNUM_VALUE(code->code[start + 1]));
-            break;
         case OP_LOOKUP:
-        case OP_LOOKUP_CACHED:
         case OP_SET:
         case OP_SET_VOID:
             printf(" %s", disassemble_atom_name(code->code[start + 1]));

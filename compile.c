@@ -901,10 +901,41 @@ static var_mask stack_unsafe_bits(unsigned body, const int64_t *ids,
 // This too is predicted from the source, for the walks above, and checked
 // against the code emitted.
 
-// Loops nested deeper than this inside one another stay closures: each level
-// is walked once for every level around it.
-#define LOOP_NEST_LIMIT 6
-static unsigned loop_nesting;
+// The verdicts on the loops of the unit being compiled, by the cell of the
+// form. Every walk of an enclosing form asks again, so without this the work
+// would multiply with each level of nesting. A collection moves the cells,
+// and so ends the validity of all of them. The environment a verdict was
+// reached in is not recorded: that of an enclosing form can differ in what a
+// macro's name means, but a wrong verdict here only costs a recompilation.
+#define LOOP_VERDICTS 1024
+static struct {
+    unsigned form;
+    bool in_place;
+    uint64_t unit;
+    uint64_t gc_epoch;
+} loop_verdicts[LOOP_VERDICTS];
+static uint64_t loop_verdict_unit;
+
+static bool known_loop_verdict(unsigned form, bool *in_place)
+{
+    unsigned slot = form % LOOP_VERDICTS;
+    if (loop_verdicts[slot].form != form ||
+        loop_verdicts[slot].unit != loop_verdict_unit ||
+        loop_verdicts[slot].gc_epoch != env_gc_epoch)
+        return false;
+    *in_place = loop_verdicts[slot].in_place;
+    return true;
+}
+
+static bool note_loop_verdict(unsigned form, bool in_place)
+{
+    unsigned slot = form % LOOP_VERDICTS;
+    loop_verdicts[slot].form = form;
+    loop_verdicts[slot].in_place = in_place;
+    loop_verdicts[slot].unit = loop_verdict_unit;
+    loop_verdicts[slot].gc_epoch = env_gc_epoch;
+    return in_place;
+}
 
 // Does expr, itself in tail position of the loop's body or not, use the
 // loop's name in any way but calling it from tail position? Unknown macros
@@ -1040,15 +1071,10 @@ static bool loop_body_stays_in_place(unsigned body, unsigned env)
 static bool loop_stays_in_place(int64_t name, const int64_t *ids, unsigned n,
                                 unsigned body, unsigned env)
 {
-    if (loop_nesting >= LOOP_NEST_LIMIT ||
-        !loop_body_stays_in_place(body, env))
-        return false;
-    loop_nesting++;
-    bool in_place = (id_bits(name, ids, var_mask_all(n)) != 0 ||
-                     !loop_name_escapes_body(body, name, true, env)) &&
-                    !stack_unsafe_bits(body, ids, n, true, env);
-    loop_nesting--;
-    return in_place;
+    return loop_body_stays_in_place(body, env) &&
+           (id_bits(name, ids, var_mask_all(n)) != 0 ||
+            !loop_name_escapes_body(body, name, true, env)) &&
+           !stack_unsafe_bits(body, ids, n, true, env);
 }
 
 // The variables of a let-style binding list into ids[VAR_MASK_BITS]; false
@@ -1068,31 +1094,39 @@ static bool loop_binding_ids(unsigned bindings, int64_t *ids, unsigned *n)
 // expr is (let name . rest) with name an identifier.
 static bool named_let_stays_in_place(unsigned expr, unsigned env)
 {
+    COMPILE_STACK_GUARD(false);
+    bool known;
+    if (known_loop_verdict(expr, &known))
+        return known;
     int64_t ids[VAR_MASK_BITS];
     unsigned n;
-    return IS_PAIR(cddr(expr)) && loop_binding_ids(caddr(expr), ids, &n) &&
-           loop_stays_in_place(CELL_ID(cadr(expr)), ids, n, cdddr(expr), env);
+    return note_loop_verdict(
+        expr, IS_PAIR(cddr(expr)) && loop_binding_ids(caddr(expr), ids, &n) &&
+                  loop_stays_in_place(CELL_ID(cadr(expr)), ids, n, cdddr(expr),
+                                      env));
 }
 
 // expr is (do . rest). Its name is out of the program's reach.
 static bool do_stays_in_place(unsigned expr, unsigned env)
 {
+    COMPILE_STACK_GUARD(false);
+    bool known;
+    if (known_loop_verdict(expr, &known))
+        return known;
     int64_t ids[VAR_MASK_BITS];
     unsigned n;
-    if (loop_nesting >= LOOP_NEST_LIMIT || !IS_PAIR(cdr(expr)) ||
+    if (!IS_PAIR(cdr(expr)) ||
         !loop_binding_ids(cadr(expr), ids, &n) || !IS_PAIR(cddr(expr)) ||
         !IS_PAIR(caddr(expr)) ||
         !loop_body_stays_in_place(cddr(expr), env))
         return false;
-    loop_nesting++;
     var_mask all = var_mask_all(n);
     var_mask hit = do_loop_captures(expr, ids, all, env);
     for (unsigned b = cadr(expr); b && !hit; b = cdr(b))
         hit = assigned_in_body(cddr(car(b)), ids, all, env);
     if (!hit)
         hit = assigned_in_body(cddr(expr), ids, all, env);
-    loop_nesting--;
-    return !hit;
+    return note_loop_verdict(expr, !hit);
 }
 
 // Check if expr contains a reference to var_id (for detecting self-reference)
@@ -6630,7 +6664,7 @@ static code_object *compile_unit(unsigned expr, unsigned env,
         return NULL;
     cctx->tail_levels = 0;
     procedure_name_expr = 0; // a panic may have left them set
-    loop_nesting = 0;
+    loop_verdict_unit++;
     cctx->code->toplevel = true;
 
     // A unit compiled from inside another (a procedural transformer calling

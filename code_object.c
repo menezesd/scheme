@@ -233,10 +233,32 @@ static void code_destroy_shallow(code_object *code)
     free(code->children);
     free(code->instruction_boundaries);
     free(code->ic_entries);
+    free(code->fast);
     if (code->source)
         free(code->source->line_table);
     free(code->source);
     free(code);
+}
+
+static void drop_translation(code_object *code)
+{
+    free(code->fast);
+    code->fast = NULL;
+    code->fast_argc = CODE_NO_FAST_CALL;
+    code->fast_rest = false;
+    code->heat = 0;
+}
+
+void code_unverify(code_object *code)
+{
+    code->verified = false;
+    drop_translation(code);
+}
+
+void code_drop_all_translations(void)
+{
+    for (code_object *c = code_object_registry; c; c = c->gc_next)
+        drop_translation(c);
 }
 
 code_object *code_new(void)

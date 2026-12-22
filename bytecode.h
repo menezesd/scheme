@@ -36,8 +36,6 @@
 enum opcode {
     // Stack manipulation
     OP_CONST, // Push constant: CONST idx -> push constants[idx]
-    OP_FIXNUM, // Push a fixnum: FIXNUM value. Verification rewrites a CONST
-               // whose constant fits one to this (vm.c)
     OP_POP,   // Discard top of stack
     OP_DUP,   // Duplicate top of stack
     OP_SWAP,  // Swap top two stack elements
@@ -45,7 +43,6 @@ enum opcode {
     // Variables
     OP_LOOKUP, // Variable lookup: LOOKUP sym_id cache cache -> push
                // lookup(sym_id, env); the cache words are vm.c's (ic_lookup)
-    OP_LOOKUP_CACHED, // A LOOKUP whose cache words have been filled
     OP_DEFINE, // Define variable: DEFINE sym_id -> pop val, defvar(sym_id, val)
     OP_SET,    // Set variable: SET sym_id cache cache -> pop val,
                // setvar(sym_id, val), push the old value (vm.c, ic_set)
@@ -283,12 +280,14 @@ typedef struct code_object {
 
     unsigned params;   // Parameter list (cell index to list of symbols)
     unsigned arity;    // Number of required parameters
-    // The one argument count a call can take the short way with (vm_run_fast):
-    // arity, once the code is verified, if there are no optional or rest
-    // parameters; otherwise CODE_NO_FAST_CALL.
-    unsigned fast_argc;
-    // Likewise, that it can be called the short way with arity arguments or
+    // The translation the fast loop runs (vm_internal.h), or NULL if there is
+    // none, and the stack slots it needs. While there is one: the argument
+    // count to call it with, if it is always the same, otherwise
+    // CODE_NO_FAST_CALL; and whether it can be called with arity arguments or
     // more, the rest of them becoming a list.
+    unsigned *fast;
+    unsigned max_stack;
+    unsigned fast_argc;
     bool fast_rest;
     bool has_rest;     // True if has rest parameter
     unsigned optional_max_plus_one; // 0 if unbounded or no optional formals
@@ -319,6 +318,7 @@ typedef struct code_object {
     struct vm_ic_entry *ic_entries;
     unsigned ic_len;
     unsigned ic_cap;
+    unsigned heat; // Runs so far without a translation (vm_warm)
     bool verified;
     bool gc_marked; // True if reachable during current GC
     bool gc_pinned; // Never swept (internal singletons like the
@@ -333,12 +333,9 @@ typedef struct code_object {
 
 // The code or its metadata is about to change: verify it again before it
 // next runs.
-static inline void code_unverify(code_object *code)
-{
-    code->verified = false;
-    code->fast_argc = CODE_NO_FAST_CALL;
-    code->fast_rest = false;
-}
+void code_unverify(code_object *code);
+// Forget the translations of every code object.
+void code_drop_all_translations(void);
 
 // Where a code object came from. The strings are permanent and not owned:
 // name is an atom-table entry, file the reader's interned copy.

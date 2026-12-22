@@ -45,6 +45,7 @@ make test-lineedit # Drive the REPL's line editor through a pseudo-terminal
 make test-fuzz # Differential fuzzing: random programs must print the same in both engines
 make lint     # GC-safety lint of the C sources (tools/lint_gc.py)
 make test-gcstress # Run a workload under forced collections in both engines
+make test-translate # Run test.scm with all bytecode translated for the fast loop, and with none
 make test-diff # Compare semantic probes, in both engines, against MIT Scheme (skipped without mit-scheme)
 make test-sanitize # Run bounded AddressSanitizer/UBSan smoke tests
 make test-ubsan # Run bounded UBSan-only smoke tests
@@ -79,6 +80,10 @@ visiting every dead cell, so each constructor of such a cell must call
 `gc_note_external`. `VESPER_GC_VERIFY=1` checks those lists against a walk of
 the heap at every collection and aborts on a cell that was never noted; it
 combines with the stress settings above.
+
+`VESPER_TRANSLATE_AT=N` translates bytecode for the fast loop on its Nth run
+instead of its second. With 1 everything goes through the fast loop, and with
+0 nothing does, which tells a bug there from one in the compiler.
 
 Building with `-DVESPER_GC_TRAP_FREE_CELLS` additionally aborts the moment a
 reclaimed cell is dereferenced, which points at the stale read rather than the
@@ -527,7 +532,8 @@ counter     ; => 1 (evaluated once at definition)
 | `optimize.c` | Peephole optimizer and bytecode disassembler |
 | `code_object.c` | Code objects and their garbage collection |
 | `vm.c`, `vm_internal.h` | Stack-based virtual machine |
-| `vm_fast.c` | The virtual machine's fast dispatch loop |
+| `vm_translate.c` | Translation of hot bytecode for the fast loop |
+| `vm_fast.c` | The virtual machine's fast loop, which runs translated code |
 | `bytecode.h` | Opcode definitions and VM structures |
 | `types.h` | Core type definitions, cell structure |
 | `context.c/h` | Memory management, GC, cell allocation |
@@ -579,8 +585,11 @@ Key optimizations:
 - Parameters kept on the VM stack when no closure can capture them
 - Named `let`, `do` and `letrec` loops compiled in place, as jumps within the
   procedure around them, when the loop's name is only called in tail position
-- A threaded inner loop for the common case of the common instructions, with
-  its registers in C locals; everything else falls back to one general switch
+- Code that runs more than once is translated for a threaded inner loop: the
+  translation proves stack depths, takes operands from where they are, and
+  leaves out the guards of primitives nobody has redefined. The loop handles
+  the common case of the common instructions; everything else falls back to
+  one general switch over the bytecode
 - Tail call optimization via dedicated TAILCALL opcode, and loops for
   recursion in tail position modulo `cons`/`append`
 

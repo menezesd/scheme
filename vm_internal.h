@@ -3,20 +3,179 @@
 
 /**
  * @file vm_internal.h
- * @brief What the two halves of the virtual machine share
+ * @brief What the parts of the virtual machine share
  *
- * vm.c defines what every instruction does; vm_fast.c runs the frequent case
- * of the frequent ones.
+ * vm.c defines what every instruction does; vm_translate.c turns code that is
+ * run often into a denser form, and vm_fast.c runs that.
  */
 
 #include "bytecode.h"
 #include "context.h"
 #include "env.h"
+#include <limits.h>
 
-// Run verified code from the state in vm for as long as its instructions are
+// ============================================================================
+// Translated code
+// ============================================================================
+//
+// Code that has run a few times is translated (vm_translate.c) for the fast
+// loop (vm_fast.c), which runs nothing else. A translation is an array of
+// words, code->fast. The first code_len + 1 map each instruction pointer to
+// the offset in the array of the instruction to resume at there, or 0 if
+// there is none: the loop cannot be entered at that point. The instructions
+// follow. Each is an opcode of the enumeration below, the bytecode
+// instruction pointer it stands for, and its operands.
+//
+// Most compute something from one or two values, and come in one form for
+// each place those can be: S, on the stack; L, in a local slot; K, in the
+// instruction. (LK takes its first operand from a slot, its second from the
+// instruction.) The words after the instruction pointer are
+//
+//   value forms    the slots or constants, in a field of one or two words
+//   _BRANCH forms  the same, then how far to move pc if the condition holds,
+//                  and how far if it does not
+
+#define FAST_UNARY_FORMS(X, name) X(name##_S) X(name##_L)
+#define FAST_BINARY_FORMS(X, name)                                             \
+    X(name##_SS) X(name##_SL) X(name##_SK) X(name##_LL) X(name##_LK)
+
+#define FAST_UNARY_OPS(X)                                                      \
+    X(CAR) X(CDR) X(CAAR) X(CADR) X(CDAR) X(CDDR) X(ABS) X(LENGTH) X(REVERSE)  \
+    X(VECTORLEN)
+#define FAST_BINARY_OPS(X)                                                     \
+    X(ADD) X(SUB) X(MUL) X(DIV) X(MOD) X(CONS) X(VECTORREF)
+// These answer yes or no, and have _BRANCH forms.
+#define FAST_TEST_OPS(X)                                                       \
+    X(NULLP) X(PAIRP) X(NOT) X(ZEROP) X(SYMBOLP) X(VECTORP) X(STRINGP) X(LISTP)
+#define FAST_COMPARE_OPS(X)                                                    \
+    X(LT) X(GT) X(LE) X(GE) X(NUMEQ) X(EQ) X(RECORDOF)
+
+// The rest, with the operands that follow the instruction pointer. A
+// variable is three words: its symbol, the index of its inline cache entry,
+// and its stamp bucket (see ic_lookup). `next` is the instruction pointer to
+// return to.
+#define FAST_OTHER_OPS(X)                                                      \
+    X(SLOW)             /* leave the loop, for vm_dispatch to do this one */   \
+    X(PUSH_L)           /* slot */                                             \
+    X(PUSH_K)           /* value */                                            \
+    X(PUSH_CONST)       /* constant index */                                   \
+    X(POP)                                                                     \
+    X(DUP)                                                                     \
+    X(STORE_S)          /* slot: pop into it */                                \
+    X(STORE_L)          /* slot, slot to copy to it */                         \
+    X(STORE_K)          /* slot, value */                                      \
+    X(LOOKUP)           /* variable */                                         \
+    X(SET)              /* symbol: pop, assign, push the old value */          \
+    X(SET_VOID)         /* symbol: pop, assign */                              \
+    X(DEFINE)           /* symbol: pop, bind in the innermost frame */         \
+    X(CLOSURE)          /* child index */                                      \
+    X(CALL)             /* argc, next: the procedure is on top */              \
+    X(TAILCALL)         /* argc, next */                                       \
+    X(TAILCALL_TRMC)    /* argc, next */                                       \
+    X(CALL_VAR)         /* argc, next, variable, struct callee */              \
+    X(TAILCALL_VAR)     /* argc, next, variable, struct callee */              \
+    X(GUARD)            /* argc, next, variable, primitive: call what the      \
+                           variable holds if it is not that primitive */       \
+    X(TAILGUARD)        /* argc, next, variable, primitive */                  \
+    X(RECURSE)          /* argc, depth, how far to move pc */                  \
+    X(PRIM)             /* argc, next, primitive */                            \
+    X(APPLY)            /* argc, next */                                       \
+    X(TAILAPPLY)        /* argc, next */                                       \
+    X(VALUES)           /* argc */                                             \
+    X(CALL_WITH_VALUES) /* next */                                             \
+    X(TAILCALL_WITH_VALUES) /* next */                                         \
+    X(CWV_FINISH)                                                              \
+    X(RETURN)                                                                  \
+    X(RETURN_LOCALS_S)                                                         \
+    X(RETURN_LOCALS_L)  /* slot */                                             \
+    X(RETURN_LOCALS_K)  /* value */                                            \
+    X(RETURN_TRMC)                                                             \
+    X(JUMP)             /* how far to move pc */                               \
+    X(PUSHENV)                                                                 \
+    X(POPENV)                                                                  \
+    X(LETREC_MARK)      /* number of bindings */                               \
+    X(LETREC_DONE)                                                             \
+    X(RESERVE_LOCALS)   /* number of slots */                                  \
+    X(TRMC_INIT)                                                               \
+    X(TRMC_APPEND)                                                             \
+    X(LIST)             /* number of elements */                               \
+    X(SETCAR)                                                                  \
+    X(SETCDR)                                                                  \
+    X(VECTORSET)                                                               \
+    X(RECORDREF)
+
+// What a call of a variable remembers of the procedure it called last, if
+// that is a closure with a translation, stack-local parameters, and as many
+// of them as the call has arguments. The cells are those numbers only until
+// the next collection.
+struct callee {
+    code_object *code;
+    unsigned closure;
+    unsigned env;
+    uint32_t epoch; // the low half of env_gc_epoch then
+} __attribute__((packed, aligned(sizeof(unsigned))));
+#define CALL_VAR_SIZE (7 + sizeof(struct callee) / sizeof(unsigned))
+
+#define FAST_UNARY_EACH(name) FAST_UNARY_FORMS(FAST_X, name)
+#define FAST_BINARY_EACH(name) FAST_BINARY_FORMS(FAST_X, name)
+#define FAST_TEST_EACH(name)                                                   \
+    FAST_UNARY_FORMS(FAST_X, name) FAST_UNARY_FORMS(FAST_X, name##_BRANCH)
+#define FAST_COMPARE_EACH(name)                                                \
+    FAST_BINARY_FORMS(FAST_X, name) FAST_BINARY_FORMS(FAST_X, name##_BRANCH)
+// FAST_X(name) for every instruction, in order.
+#define FAST_EVERY_OP                                                          \
+    FAST_OTHER_OPS(FAST_X)                                                     \
+    FAST_UNARY_OPS(FAST_UNARY_EACH) FAST_BINARY_OPS(FAST_BINARY_EACH)          \
+    FAST_TEST_OPS(FAST_TEST_EACH) FAST_COMPARE_OPS(FAST_COMPARE_EACH)
+
+enum fast_op {
+#define FAST_X(name) FAST_##name,
+    FAST_EVERY_OP
+#undef FAST_X
+    FAST_OP_COUNT
+};
+
+// Translate verified code. Fails, leaving code->fast NULL, if a stack bound
+// or a slot index in it is not right for every path through it.
+bool vm_translate(code_object *code);
+
+// A translation leaves out the guards of primitives whose names have not been
+// redefined. Has one been since the translations there are were made? Then
+// they have to be dropped, before any of them runs on.
+bool vm_translations_are_stale(void);
+void vm_drop_translations(void);
+
+// An ordinary primitive: vm_apply_special_primitive has nothing to say
+// about it.
+bool vm_is_plain_primitive(unsigned prim_id);
+
+// The most values a call or list of them takes the short way when it has to
+// allocate for each.
+#define VM_FAST_ARGS 64
+
+// How many times code runs in vm_dispatch, or a loop in it goes round, before
+// it is translated: once is too few to pay for it. VESPER_TRANSLATE_AT in the
+// environment sets another number, 0 for never.
+unsigned vm_translation_threshold(void);
+
+// Count another run of code, about to begin.
+static inline void vm_warm(code_object *code)
+{
+    if (!code->fast && code->heat != UINT_MAX &&
+        ++code->heat == vm_translation_threshold()) {
+        code->heat = UINT_MAX;
+        vm_translate(code);
+    }
+}
+
+// Run vm, whose code has a translation, for as long as its instructions are
 // ones the fast loop handles. Returns with vm at the first that is not, or
 // with vm->error set or a handler called if a primitive reported an error.
 void vm_run_fast(vm_state *vm);
+
+// Make room for count more values. False, with vm->error set, if there is
+// none.
+bool vm_reserve_stack(vm_state *vm, unsigned count);
 
 // Signal an error in the running program: call the current handler, or make
 // it the VM's result.
@@ -83,6 +242,10 @@ struct vm_ic_entry {
     unsigned offset;     // position of the binding in frame, or IC_NO_OFFSET
 };
 _Static_assert(sizeof(struct vm_ic_entry) == 32, "two entries per cache line");
+
+// The entry of the instruction whose first cache word is code->code[word],
+// made if it has none; NULL if out of memory.
+struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word);
 
 // Every lookup but the commonest hit: a different environment, a binding
 // reached through a reference, or a miss.
