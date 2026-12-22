@@ -122,6 +122,13 @@ typedef struct compiled_pattern {
     unsigned var_count;
     unsigned var_cap;
 
+    // What macros.c remembers about the rule's template (template_free_ids):
+    // its free identifiers, updated by GC, and the core forms (bits by CF_
+    // number) that must be unbound at the definition for them to be so.
+    bool free_ids_known;
+    unsigned free_ids;
+    uint32_t free_ids_forms;
+
     // GC registry (linked list of all patterns)
     struct compiled_pattern *gc_next;
     bool gc_marked;

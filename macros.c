@@ -1953,12 +1953,25 @@ static bool binding_shadows_special(int64_t sym_id, unsigned bindings)
     return is_special_form(sym_id) && is_pattern_var(sym_id, bindings);
 }
 
+// The core forms, as bits, that keyword_bound_at_definition has found unbound
+// since this was last cleared; the bit of CF_NONE, which is no form's, if it
+// gave an answer that cannot be put that way.
+static uint32_t forms_found_unbound;
+#define FORMS_NOT_REMEMBERED (UINT32_C(1) << CF_NONE)
+_Static_assert(CF_COUNT <= 32, "a core form has a bit of its own");
+
 static bool keyword_bound_at_definition(int64_t sym_id, unsigned closure_env)
 {
     if (!is_special_form(sym_id))
         return false;
     unsigned value = lookup_silent(sym_id, closure_env);
-    return value != TOK_ERROR && !IS_SYNTAX(value);
+    bool bound = value != TOK_ERROR && !IS_SYNTAX(value);
+    int form = atom_core_form(sym_id);
+    if (!bound && sym_id == core_form_keywords[form])
+        forms_found_unbound |= UINT32_C(1) << form;
+    else if (!atom_is_core_alias(sym_id))
+        forms_found_unbound |= FORMS_NOT_REMEMBERED;
+    return bound;
 }
 
 static bool set_form_like(unsigned expr)
@@ -4172,6 +4185,104 @@ static unsigned apply_procedural_syntax(unsigned transformer, unsigned input,
                                         unsigned use_env,
                                         unsigned *bindings_out);
 
+// collect_free_ids for the template of the rule whose pattern is cpat, matched
+// with bindings. The answer rests on the names the pattern binds, which are
+// always the same ones, and on whether the core forms that head forms of the
+// template were bound where the macro was defined, so it is remembered with
+// the pattern together with those forms.
+static unsigned template_free_ids(compiled_pattern *cpat, unsigned tmpl,
+                                  unsigned bindings, int64_t ellipsis_id,
+                                  unsigned closure_env)
+{
+    if (cpat->free_ids_known) {
+        uint32_t forms = cpat->free_ids_forms;
+        while (forms && !keyword_bound_at_definition(
+                            core_form_keywords[__builtin_ctz(forms)],
+                            closure_env))
+            forms &= forms - 1;
+        if (!forms)
+            return cpat->free_ids;
+    }
+    forms_found_unbound = 0;
+    unsigned ids =
+        collect_free_ids(tmpl, bindings, 0, ellipsis_id, closure_env);
+    cpat->free_ids_known = !(forms_found_unbound & FORMS_NOT_REMEMBERED);
+    cpat->free_ids_forms = forms_found_unbound;
+    cpat->free_ids = cpat->free_ids_known ? ids : 0;
+    return ids;
+}
+
+static void add_alist_entry(unsigned *alist, unsigned key, unsigned value)
+{
+    unsigned entry = alloc_cons(key, value);
+    *alist = alloc_cons(entry, *alist);
+}
+
+// Make a template's free identifier mean, where the macro is used, what it
+// means where it was defined. If it needs another name for that, the name is
+// added to *rename_map as (identifier . name), and what a new name has to be
+// bound to, to *produced_bindings as (name . value).
+static void rename_for_use_site(unsigned free_atom, unsigned closure_env,
+                                unsigned use_env, unsigned *rename_map,
+                                unsigned *produced_bindings)
+{
+    // If the identifier already denotes the very same binding at the use site
+    // as it does at the definition site, renaming it would be a no-op: the
+    // alias we would install in use_env resolves to exactly the cell the
+    // original name already reaches. Skipping it keeps referential
+    // transparency intact and, critically, mints no gensym - so a macro
+    // expanded in a loop (the CPS interpreter re-expands on every evaluation)
+    // does not consume one permanent atom-table slot per call. Only the cells
+    // are compared, never retained: no lookup allocates, so no GC can
+    // intervene before the comparison.
+    int64_t free_id = CELL_ID(free_atom);
+    unsigned def_cell = env_find_binding_cell(free_id, closure_env);
+    if (def_cell && def_cell == env_find_binding_cell(free_id, use_env))
+        return;
+    unsigned closure_val = lookup_silent(free_id, closure_env);
+    if (def_cell && closure_val != TOK_ERROR &&
+        hygiene_binding_cell(free_id, closure_env) ==
+            hygiene_binding_cell(free_id, use_env))
+        return;
+
+    GC_GUARD;
+    gc_protect(&free_atom);
+    gc_protect(&closure_env);
+    gc_protect(&closure_val);
+    int core = closure_val == TOK_ERROR && !atom_is_core_alias(free_id)
+                   ? atom_core_form(free_id)
+                   : CF_NONE;
+    if (core != CF_NONE) {
+        // A core keyword where the macro was defined, rebound where it is
+        // used: the template means the core form, so it gets the keyword's
+        // core alias - a permanent atom that needs no binding and mints no
+        // gensym, so a macro expanded in a loop costs no atom-table slots.
+        if (bound_for_hygiene(free_id, use_env))
+            add_alist_entry(rename_map, free_atom, core_alias_cell(core));
+        return;
+    }
+    // Definition-time gensyms already have private bindings in the use
+    // environment (including imported ones).
+    if (generated_gensym_atom(free_atom))
+        return;
+    bool bound = closure_val != TOK_ERROR;
+    // An identifier that is unbound at the definition and bound only at the
+    // expansion site gets the name of nothing, so use-site locals cannot
+    // capture it.
+    if (!bound && !bound_for_hygiene(free_id, use_env))
+        return;
+    unsigned gensym = do_gensym();
+    gc_protect(&gensym);
+    if (bound) {
+        macros_note_alias(CELL_ID(gensym), free_id, IS_SYNTAX(closure_val));
+        def_cell = env_find_binding_cell(free_id, closure_env);
+        if (def_cell)
+            closure_val = make_binding_ref_cell(free_atom, def_cell);
+        add_alist_entry(produced_bindings, gensym, closure_val);
+    }
+    add_alist_entry(rename_map, free_atom, gensym);
+}
+
 unsigned apply_syntax(unsigned transformer, unsigned input, unsigned use_env,
                       unsigned *bindings_out)
 {
@@ -4251,116 +4362,16 @@ unsigned apply_syntax(unsigned transformer, unsigned input, unsigned use_env,
 
             // Referential transparency: find free identifiers in template
             // and bind them to their definition-time values
-            unsigned free_ids =
-                collect_free_ids(tmpl, bindings, 0, ellipsis_id, closure_env);
+            unsigned free_ids = template_free_ids(cpat, tmpl, bindings,
+                                                  ellipsis_id, closure_env);
             gc_protect(&free_ids);
 
             unsigned rename_map = 0;
             gc_protect(&rename_map);
 
-            // For each free identifier, check if it's bound in closure_env
-            unsigned f = free_ids;
-            gc_protect(&f);
-            while (f) {
-                unsigned free_atom = car(f);
-                gc_protect(&free_atom);
-                int64_t free_id = CELL_ID(free_atom);
-
-                // Look up in closure environment (macro definition site)
-                unsigned closure_val = lookup_silent(free_id, closure_env);
-
-                // If the identifier already denotes the very same binding at
-                // the use site as it does at the definition site, renaming it
-                // would be a no-op: the alias we would install in use_env
-                // resolves to exactly the cell the original name already
-                // reaches. Skipping it keeps referential transparency intact
-                // and, critically, mints no gensym - so a macro expanded in a
-                // loop (the CPS interpreter re-expands on every evaluation)
-                // does not consume one permanent atom-table slot per call.
-                // Only the cells are compared, never retained: neither lookup
-                // allocates, so no GC can intervene before the comparison.
-                bool same_binding_at_use_site = false;
-                if (closure_val != TOK_ERROR) {
-                    unsigned def_cell =
-                        env_find_binding_cell(free_id, closure_env);
-                    same_binding_at_use_site =
-                        def_cell != 0 &&
-                        hygiene_binding_cell(free_id, closure_env) ==
-                            hygiene_binding_cell(free_id, use_env);
-                }
-
-                int core = closure_val == TOK_ERROR &&
-                                   !atom_is_core_alias(free_id)
-                               ? atom_core_form(free_id)
-                               : CF_NONE;
-                if (same_binding_at_use_site) {
-                    // No rename needed - fall through to the next free id.
-                } else if (core != CF_NONE) {
-                    // A core keyword where the macro was defined, rebound
-                    // where it is used: the template means the core form, so
-                    // it gets the keyword's core alias - a permanent atom
-                    // that needs no binding and mints no gensym, so a macro
-                    // expanded in a loop costs no atom-table slots.
-                    if (bound_for_hygiene(free_id, use_env)) {
-                        unsigned entry =
-                            alloc_cons(free_atom, core_alias_cell(core));
-                        gc_protect(&entry);
-                        rename_map = alloc_cons(entry, rename_map);
-                        gc_unprotect(1);
-                    }
-                } else if (closure_val != TOK_ERROR &&
-                           !generated_gensym_atom(free_atom)) {
-                    // Found in closure env - create gensym and record the
-                    // binding needed to materialize it at the call site.
-                    // Definition-time gensyms already have private bindings
-                    // in the use environment (including imported ones).
-                    unsigned gensym = do_gensym();
-                    gc_protect(&gensym);
-                    gc_protect(&closure_val);
-                    macros_note_alias(CELL_ID(gensym), free_id,
-                                      IS_SYNTAX(closure_val));
-
-                    unsigned target_val_cell =
-                        env_find_binding_cell(free_id, closure_env);
-                    if (target_val_cell) {
-                        unsigned binding_ref = make_binding_ref_cell(
-                            free_atom, target_val_cell);
-                        gc_protect(&binding_ref);
-                        unsigned entry = alloc_cons(gensym, binding_ref);
-                        gc_protect(&entry);
-                        produced_bindings = alloc_cons(entry, produced_bindings);
-                        gc_unprotect(2);
-                    } else {
-                        unsigned entry = alloc_cons(gensym, closure_val);
-                        gc_protect(&entry);
-                        produced_bindings = alloc_cons(entry,
-                                                      produced_bindings);
-                        gc_unprotect(1);
-                    }
-
-                    // Add to rename map: (free_atom . gensym)
-                    unsigned entry = alloc_cons(free_atom, gensym);
-                    gc_protect(&entry);
-                    rename_map = alloc_cons(entry, rename_map);
-                    gc_unprotect(1);
-
-                    gc_unprotect(2); // gensym, closure_val
-                } else if (!generated_gensym_atom(free_atom) &&
-                           bound_for_hygiene(free_id, use_env)) {
-                    // The identifier was introduced by the transformer, but
-                    // is only bound at the expansion site. Rename it to an
-                    // unbound gensym so use-site locals cannot capture it.
-                    unsigned gensym = do_gensym();
-                    gc_protect(&gensym);
-                    unsigned entry = alloc_cons(free_atom, gensym);
-                    gc_protect(&entry);
-                    rename_map = alloc_cons(entry, rename_map);
-                    gc_unprotect(2);
-                }
-                gc_unprotect(1);
-                f = cdr(f);
-            }
-            gc_unprotect(1);
+            for (; free_ids; free_ids = cdr(free_ids))
+                rename_for_use_site(car(free_ids), closure_env, use_env,
+                                    &rename_map, &produced_bindings);
 
             // Apply free variable renames to template
             unsigned renamed_tmpl = rename_free_ids(tmpl, rename_map);

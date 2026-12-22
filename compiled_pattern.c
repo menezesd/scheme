@@ -430,6 +430,7 @@ static void update_all_patterns(unsigned (*update)(unsigned))
         for (unsigned i = 0; i < pat->var_count; i++) {
             pat->var_slots[i].atom = update(pat->var_slots[i].atom);
         }
+        pat->free_ids = update(pat->free_ids);
     }
 }
 
