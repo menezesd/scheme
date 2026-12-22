@@ -2236,8 +2236,7 @@ bool exact_integer_top_double(unsigned value, double *top,
         size_t start = bn->len - taken;
         double leading = 0.0;
         for (size_t i = bn->len; i > start; i--)
-            leading = leading * (double)((uint64_t)1 << LIMB_BITS) +
-                      bn->limbs[i - 1];
+            leading = scalbn(leading, LIMB_BITS) + (double)bn->limbs[i - 1];
         *top = leading;
         *omitted_limbs = start;
         *negative = bn->sign != 0;
@@ -2286,19 +2285,18 @@ static double approximate_rational_double(unsigned numerator,
 }
 
 static const bignum *exact_integer_view(unsigned value, bignum *view,
-                                       limb_t limbs[2])
+                                        limb_t *limb)
 {
     if (IS_BIGNUM(value))
         return get_bignum(value);
 
     int64_t small = IS_FIXNUM(value) ? FIXNUM_VALUE(value) : CELL_ID(value);
     uint64_t magnitude = small < 0 ? -(uint64_t)small : (uint64_t)small;
-    limbs[0] = (limb_t)magnitude;
-    limbs[1] = (limb_t)(magnitude >> LIMB_BITS);
+    *limb = magnitude;
     *view = (bignum){
-        .limbs = limbs,
-        .len = limbs[1] ? 2 : (limbs[0] != 0),
-        .cap = 2,
+        .limbs = limb,
+        .len = magnitude != 0,
+        .cap = 1,
         .sign = small < 0,
     };
     return view;
@@ -2307,10 +2305,10 @@ static const bignum *exact_integer_view(unsigned value, bignum *view,
 static double exact_rational_to_double(unsigned numerator, unsigned denominator)
 {
     bignum numerator_view, denominator_view;
-    limb_t numerator_limbs[2], denominator_limbs[2];
-    const bignum *a = exact_integer_view(numerator, &numerator_view, numerator_limbs);
+    limb_t numerator_limb, denominator_limb;
+    const bignum *a = exact_integer_view(numerator, &numerator_view, &numerator_limb);
     const bignum *b = exact_integer_view(denominator, &denominator_view,
-                                        denominator_limbs);
+                                        &denominator_limb);
     double result;
     if (a && b && bn_ratio_to_double(a, b, &result))
         return result;

@@ -640,128 +640,76 @@ static const unary_number_math_entry *find_unary_number_math(unsigned prim_id)
     return NULL;
 }
 
-/**
- * Compute integer nth root of a bignum using Newton's method.
- * Returns the root if base is a perfect nth power, NULL otherwise.
- * Caller must free the returned bignum.
- */
+// ((n - 1) * x + base / x^(n - 1)) / n: a step of Newton's method towards the
+// nth root of base.
+static bignum *bn_nth_root_step(const bignum *base, const bignum *x, int64_t n)
+{
+    limb_t degree = (limb_t)n;
+    const bignum divisor = {.limbs = &degree, .len = 1, .cap = 1};
+    bignum *power = bn_pow(x, (uint64_t)(n - 1));
+    bignum *sum = power ? bn_div(base, power, NULL) : NULL;
+    bignum *weighted = sum ? bn_copy(x) : NULL;
+    bool ok = weighted && bn_mul_limb_ip_checked(weighted, degree - 1) &&
+              bn_add_ip_checked(sum, weighted);
+    bignum *next = ok ? bn_div(sum, &divisor, NULL) : NULL;
+    bn_free(power);
+    bn_free(sum);
+    bn_free(weighted);
+    return next;
+}
+
+// The floor of the nth root of a positive base, or NULL if there is none or
+// no memory for it. The caller must free it.
+//
 // Starting above the root, integer Newton steps decrease until the floor
 // root is reached. Stop when the next step no longer decreases: non-perfect
-// powers can cycle between adjacent integers instead of reaching a fixed point.
-static bignum *bn_approx_nth_root(const bignum *base, int64_t n)
+// powers can cycle between adjacent integers instead of reaching a fixed
+// point.
+static bignum *bn_floor_nth_root(const bignum *base, int64_t n)
 {
-    if (n <= 0 || bn_is_zero(base))
+    if (n <= 0 || bn_sign(base) <= 0)
         return NULL;
     if (n == 1)
         return bn_copy(base);
-    if (base->sign)
-        return NULL; // No real nth root of negative for even n
 
-    /*
-     * Start Newton's method from a bignum estimate instead of converting the
-     * entire operand to double.  Large operands turn that conversion into
-     * infinity, and converting infinity to int64_t is undefined behavior.
-     *
-     * If base has L significant bits, 2^ceil(L/n) is an upper bound on its
-     * nth root.  It is also close enough for Newton's method to converge
-     * quickly, without imposing a floating-point size limit on exact roots.
-     */
-    if ((uint64_t)n > SIZE_MAX || base->len > SIZE_MAX / LIMB_BITS)
-        return NULL;
     size_t bit_length = bn_bit_length(base);
-    size_t root_degree = (size_t)n;
-    if (bit_length > SIZE_MAX - (root_degree - 1))
+    size_t degree = (size_t)n;
+    if (bit_length > SIZE_MAX - (degree - 1))
         return NULL;
-    size_t root_bits = (bit_length + root_degree - 1) / root_degree;
+    size_t root_bits = (bit_length + degree - 1) / degree;
 
-    bignum *one = bn_from_int(1);
-    if (!one)
-        return NULL;
-    bignum *guess = bn_lshift(one, root_bits);
-    bn_free(one);
-    if (!guess)
-        return NULL;
-
-    // Newton iteration: x_new = ((n-1)*x + base/x^(n-1)) / n
-    bignum *n_bn = bn_from_int(n);
-    bignum *n_minus_1 = bn_from_int(n - 1);
-    if (!n_bn || !n_minus_1) {
-        bn_free(guess);
-        bn_free(n_bn);
-        bn_free(n_minus_1);
-        return NULL;
+    bignum *guess;
+    if (root_bits < 8) {
+        guess = bn_from_uint(UINT64_C(1) << root_bits);
+    } else {
+        // Find the upper half of the root first, from the bits of base that
+        // decide it. Rounded up it is above the root, and so close that a
+        // step or two get there.
+        size_t low_bits = root_bits / 2;
+        bignum *high = bn_rshift(base, low_bits * degree);
+        bignum *root = high ? bn_floor_nth_root(high, n) : NULL;
+        bool ok = root && bn_add_limb_ip_checked(root, 1);
+        guess = ok ? bn_lshift(root, low_bits) : NULL;
+        bn_free(high);
+        bn_free(root);
     }
 
-    for (;;) {
-        bignum *power = bn_pow(guess, (uint64_t)(n - 1));
-        if (!power) {
-            bn_free(guess);
-            bn_free(n_bn);
-            bn_free(n_minus_1);
-            return NULL;
-        }
-
-        // Compute base / guess^(n-1)
-        bignum *quotient = bn_div(base, power, NULL);
-        bn_free(power);
-        if (!quotient) {
-            bn_free(guess);
-            bn_free(n_bn);
-            bn_free(n_minus_1);
-            return NULL;
-        }
-
-        // Compute (n-1) * guess
-        bignum *term1 = bn_mul(n_minus_1, guess);
-        if (!term1) {
-            bn_free(quotient);
-            bn_free(guess);
-            bn_free(n_bn);
-            bn_free(n_minus_1);
-            return NULL;
-        }
-
-        // Sum: (n-1)*guess + base/guess^(n-1)
-        bignum *sum = bn_add(term1, quotient);
-        bn_free(term1);
-        bn_free(quotient);
-        if (!sum) {
-            bn_free(guess);
-            bn_free(n_bn);
-            bn_free(n_minus_1);
-            return NULL;
-        }
-
-        // New guess: sum / n
-        bignum *new_guess = bn_div(sum, n_bn, NULL);
-        bn_free(sum);
-        if (!new_guess) {
-            bn_free(guess);
-            bn_free(n_bn);
-            bn_free(n_minus_1);
-            return NULL;
-        }
-
-        // A fixed iteration limit can discard an exact root before the
-        // descending sequence converges, especially for high degrees.
-        int cmp = bn_cmp(new_guess, guess);
-        if (cmp >= 0) {
-            bn_free(new_guess);
+    while (guess) {
+        bignum *next = bn_nth_root_step(base, guess, n);
+        if (next && bn_cmp(next, guess) >= 0) {
+            bn_free(next);
             break;
         }
-
         bn_free(guess);
-        guess = new_guess;
+        guess = next;
     }
-
-    bn_free(n_bn);
-    bn_free(n_minus_1);
     return guess;
 }
 
+// The nth root of base if it is an integer, else NULL.
 static bignum *bn_exact_nth_root(const bignum *base, int64_t n)
 {
-    bignum *guess = bn_approx_nth_root(base, n);
+    bignum *guess = bn_floor_nth_root(base, n);
     if (!guess)
         return NULL;
 
@@ -816,7 +764,7 @@ static bool scaled_rational_sqrt(const bignum *num, const bignum *den,
         *result = 0.0;
         return true;
     }
-    bignum *root = bn_approx_nth_root(quotient, 2);
+    bignum *root = bn_floor_nth_root(quotient, 2);
     bignum *square = root ? bn_mul(root, root) : NULL;
     if (!root || !square) {
         bn_free(quotient);
@@ -975,7 +923,7 @@ static unsigned sqrt_value(unsigned arg, const char *name)
         bignum *bn = get_bignum(arg);
         // The integer square root answers both questions below, so compute
         // it once: the root is exact if it squares back to the operand.
-        bignum *root = bn && !bn->sign ? bn_approx_nth_root(bn, 2) : NULL;
+        bignum *root = bn && !bn->sign ? bn_floor_nth_root(bn, 2) : NULL;
         if (root) {
             bignum *square = bn_mul(root, root);
             bool perfect = square && bn_cmp(square, bn) == 0;

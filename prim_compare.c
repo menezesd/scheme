@@ -17,7 +17,7 @@ static bool is_exact_real_number(unsigned x)
 typedef struct {
     const limb_t *limbs;
     size_t len;
-    limb_t local[2];
+    limb_t local;
     int sign;
 } integer_view;
 
@@ -26,10 +26,9 @@ static bool integer_view_init(integer_view *view, unsigned value)
     int64_t n;
     if (exact_int64_value(value, &n)) {
         uint64_t magnitude = n < 0 ? (uint64_t)(-(n + 1)) + 1 : (uint64_t)n;
-        view->local[0] = (limb_t)magnitude;
-        view->local[1] = (limb_t)(magnitude >> LIMB_BITS);
-        view->limbs = view->local;
-        view->len = view->local[1] ? 2 : (view->local[0] ? 1 : 0);
+        view->local = magnitude;
+        view->limbs = &view->local;
+        view->len = magnitude != 0;
         view->sign = (n > 0) - (n < 0);
         return true;
     }
@@ -59,37 +58,35 @@ static int integer_view_compare_magnitude(const integer_view *a,
 // avoids allocating a temporary bignum even for arbitrarily large rationals.
 typedef struct {
     const integer_view *value;
-    uint32_t low, high;
-    uint64_t carry;
+    limb_t factor, carry;
     size_t index, zero_limbs, count;
     unsigned shift;
-    uint32_t previous;
+    limb_t previous;
 } scaled_limbs;
 
 static void scaled_limbs_init(scaled_limbs *s, const integer_view *value,
                               uint64_t factor, unsigned shift)
 {
-    *s = (scaled_limbs){.value = value, .low = (uint32_t)factor,
-                        .high = (uint32_t)(factor >> LIMB_BITS),
+    *s = (scaled_limbs){.value = value,
+                        .factor = factor,
                         .zero_limbs = shift / LIMB_BITS,
                         .shift = shift % LIMB_BITS};
-    s->count = s->zero_limbs + value->len + 3;
+    s->count = s->zero_limbs + value->len + 2;
 }
 
-static uint32_t scaled_limbs_next(scaled_limbs *s)
+static limb_t scaled_limbs_next(scaled_limbs *s)
 {
     size_t index = s->index++;
     if (index < s->zero_limbs)
         return 0;
     index -= s->zero_limbs;
-    uint64_t digit = index < s->value->len ? s->value->limbs[index] : 0;
-    uint64_t product = digit * s->low + (uint32_t)s->carry;
-    s->carry = (product >> LIMB_BITS) + digit * s->high +
-               (s->carry >> LIMB_BITS);
-    uint32_t word = (uint32_t)product;
+    limb_t digit = index < s->value->len ? s->value->limbs[index] : 0;
+    dlimb_t product = (dlimb_t)digit * s->factor + s->carry;
+    s->carry = (limb_t)(product >> LIMB_BITS);
+    limb_t word = (limb_t)product;
     if (s->shift) {
-        uint32_t shifted = (word << s->shift) |
-                           (s->previous >> (LIMB_BITS - s->shift));
+        limb_t shifted = (word << s->shift) |
+                         (s->previous >> (LIMB_BITS - s->shift));
         s->previous = word;
         return shifted;
     }
@@ -102,24 +99,23 @@ static uint32_t scaled_limbs_next(scaled_limbs *s)
 typedef struct {
     const integer_view *a, *b;
     size_t index;
-    uint64_t carry_low, carry_high;
+    dlimb_t carry;
 } product_limbs;
 
-static uint32_t product_limbs_next(product_limbs *s)
+static limb_t product_limbs_next(product_limbs *s)
 {
     size_t k = s->index++;
-    uint64_t low = s->carry_low, high = s->carry_high;
+    dlimb_t low = s->carry;
+    limb_t high = 0;
     size_t first = k >= s->b->len ? k - s->b->len + 1 : 0;
     size_t end = k < s->a->len ? k + 1 : s->a->len;
     for (size_t i = first; i < end; i++) {
-        uint64_t product = (uint64_t)s->a->limbs[i] * s->b->limbs[k - i];
-        uint64_t before = low;
+        dlimb_t product = (dlimb_t)s->a->limbs[i] * s->b->limbs[k - i];
         low += product;
-        high += low < before;
+        high += low < product;
     }
-    s->carry_low = (low >> LIMB_BITS) | (high << LIMB_BITS);
-    s->carry_high = high >> LIMB_BITS;
-    return (uint32_t)low;
+    s->carry = (low >> LIMB_BITS) | ((dlimb_t)high << LIMB_BITS);
+    return (limb_t)low;
 }
 
 // Compare a rational against an integer without boxing the cross product.
@@ -150,8 +146,8 @@ static bool compare_rational_integer(unsigned rational, unsigned integer,
         count = numerator.len;
     int cmp = 0;
     for (size_t i = 0; i < count; i++) {
-        uint32_t left = i < numerator.len ? numerator.limbs[i] : 0;
-        uint32_t right = product_limbs_next(&product);
+        limb_t left = i < numerator.len ? numerator.limbs[i] : 0;
+        limb_t right = product_limbs_next(&product);
         if (left != right)
             cmp = left < right ? -1 : 1;
     }
@@ -188,7 +184,7 @@ static bool compare_exact_double(unsigned exact, double inexact, int *order)
     size_t count = left.count > right.count ? left.count : right.count;
     int cmp = 0;
     for (size_t i = 0; i < count; i++) {
-        uint32_t a = scaled_limbs_next(&left), b = scaled_limbs_next(&right);
+        limb_t a = scaled_limbs_next(&left), b = scaled_limbs_next(&right);
         if (a != b)
             cmp = a < b ? -1 : 1;
     }
@@ -249,8 +245,8 @@ static bool compare_exact_reals(unsigned a, unsigned b, int *cmp_out)
     size_t count = left_len > right_len ? left_len : right_len;
     int cmp = 0;
     for (size_t i = 0; i < count; i++) {
-        uint32_t x = product_limbs_next(&left);
-        uint32_t y = product_limbs_next(&right);
+        limb_t x = product_limbs_next(&left);
+        limb_t y = product_limbs_next(&right);
         if (x != y)
             cmp = x < y ? -1 : 1;
     }

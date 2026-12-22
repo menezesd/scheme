@@ -6758,18 +6758,25 @@
       (error "exact-integer-sqrt: expected exact nonnegative integer" n)
       (if (< n 2)
           (values n 0)
-          ; Integer Newton iteration from 2^ceil(bits/2), which is >= sqrt(n).
-          ; From an overestimate the iterates decrease monotonically to
-          ; floor(sqrt(n)); stop at the first one that does not decrease.
-          ; (Bisection over [0, n] needed O(bits) bignum squarings and took
-          ; over a minute for (expt 10 20000).)
-          (let loop ((x (arithmetic-shift
-                         1
-                         (quotient (+ (%integer-length n) 1) 2))))
-            (let ((y (quotient (+ x (quotient n x)) 2)))
-              (if (>= y x)
-                  (values x (- n (* x x)))
-                  (loop y)))))))
+          (let ((root (%integer-sqrt n)))
+            (values root (- n (* root root)))))))
+
+; The floor of the square root of n >= 1, by integer Newton iteration. From an
+; overestimate the iterates decrease monotonically to the floor; stop at the
+; first one that does not decrease. The root of the upper half of the bits,
+; rounded up, is an overestimate that is a step or two away.
+(define (%integer-sqrt n)
+  (let* ((bits (%integer-length n))
+         (low (quotient bits 4)))
+    (let loop ((x (if (< bits 16)
+                      256
+                      (arithmetic-shift
+                       (+ 1 (%integer-sqrt (arithmetic-shift n (* -2 low))))
+                       low))))
+      (let ((y (quotient (+ x (quotient n x)) 2)))
+        (if (>= y x)
+            x
+            (loop y))))))
 
 (define (exact-nonnegative-integer? x)
   (and (exact-integer? x) (>= x 0)))

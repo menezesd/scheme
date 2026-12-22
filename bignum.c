@@ -8,7 +8,7 @@
  * ## Representation
  * Bignums are stored as:
  * - sign: 0 = positive/zero, 1 = negative
- * - limbs[]: Array of 32-bit unsigned words (little-endian, least significant
+ * - limbs[]: Array of 64-bit unsigned words (little-endian, least significant
  * first)
  * - len: Number of significant limbs
  * - cap: Allocated capacity
@@ -35,17 +35,18 @@
 // Internal Helpers
 // ============================================================================
 
+// A zero with room for cap limbs, whose contents are undefined.
 static bignum *bn_alloc(size_t cap)
 {
-    size_t limbs_size;
     if (cap > SIZE_MAX / sizeof(limb_t))
         return NULL;
     bignum *b = malloc(sizeof(bignum));
     if (!b)
         return NULL;
-    limbs_size = cap * sizeof(limb_t);
-    b->limbs = calloc(limbs_size, 1);
-    if (!b->limbs) {
+    b->limbs = b->own;
+    if (cap <= BN_OWN_LIMBS) {
+        cap = BN_OWN_LIMBS;
+    } else if (!(b->limbs = malloc(cap * sizeof(limb_t)))) {
         free(b);
         return NULL;
     }
@@ -62,13 +63,6 @@ static char *bn_alloc_string(size_t len)
     return malloc(len + 1);
 }
 
-static limb_t *bn_realloc_limbs(limb_t *limbs, size_t cap)
-{
-    if (cap > SIZE_MAX / sizeof(limb_t))
-        return NULL;
-    return realloc(limbs, cap * sizeof(limb_t));
-}
-
 static bool bn_ensure_cap(bignum *b, size_t cap)
 {
     if (b->cap >= cap)
@@ -80,11 +74,13 @@ static bool bn_ensure_cap(bignum *b, size_t cap)
         new_cap = cap;
     if (new_cap > SIZE_MAX / sizeof(limb_t))
         return false;
-    limb_t *new_limbs = bn_realloc_limbs(b->limbs, new_cap);
+    bool own = b->limbs == b->own;
+    limb_t *new_limbs = realloc(own ? NULL : b->limbs, new_cap * sizeof(limb_t));
     if (!new_limbs)
         return false;
+    if (own)
+        memcpy(new_limbs, b->own, b->len * sizeof(limb_t));
     b->limbs = new_limbs;
-    memset(b->limbs + b->cap, 0, (new_cap - b->cap) * sizeof(limb_t));
     b->cap = new_cap;
     return true;
 }
@@ -98,6 +94,103 @@ static void bn_normalize(bignum *b)
     if (b->len == 0) {
         b->sign = 0; // Zero is positive
     }
+}
+
+// Arithmetic on arrays of limbs, least significant limb first. The result may
+// replace an operand: it then starts at the same place.
+
+// dst = a + b, with an >= bn limbs. Returns the carry out of the last limb.
+static limb_t limbs_add(limb_t *dst, const limb_t *a, size_t an,
+                        const limb_t *b, size_t bn)
+{
+    limb_t carry = 0;
+    size_t i = 0;
+    for (; i < bn; i++) {
+        dlimb_t sum = (dlimb_t)a[i] + b[i] + carry;
+        dst[i] = (limb_t)sum;
+        carry = (limb_t)(sum >> LIMB_BITS);
+    }
+    for (; i < an && carry; i++) {
+        dst[i] = a[i] + 1;
+        carry = dst[i] == 0;
+    }
+    if (dst != a)
+        memcpy(dst + i, a + i, (an - i) * sizeof(limb_t));
+    return carry;
+}
+
+// dst = a - b, with an >= bn limbs. Returns the borrow out of the last limb.
+static limb_t limbs_sub(limb_t *dst, const limb_t *a, size_t an,
+                        const limb_t *b, size_t bn)
+{
+    limb_t borrow = 0;
+    size_t i = 0;
+    for (; i < bn; i++) {
+        dlimb_t difference = (dlimb_t)a[i] - b[i] - borrow;
+        dst[i] = (limb_t)difference;
+        borrow = (limb_t)(difference >> LIMB_BITS) & 1;
+    }
+    for (; i < an && borrow; i++) {
+        borrow = a[i] == 0;
+        dst[i] = a[i] - 1;
+    }
+    if (dst != a)
+        memcpy(dst + i, a + i, (an - i) * sizeof(limb_t));
+    return borrow;
+}
+
+// dst += a * m, over n limbs. Returns the limb carried out of the last.
+static limb_t limbs_mul_add(limb_t *dst, const limb_t *a, size_t n, limb_t m)
+{
+    limb_t carry = 0;
+    for (size_t i = 0; i < n; i++) {
+        dlimb_t product = (dlimb_t)a[i] * m + dst[i] + carry;
+        dst[i] = (limb_t)product;
+        carry = (limb_t)(product >> LIMB_BITS);
+    }
+    return carry;
+}
+
+// dst -= a * m, over n limbs. Returns the limb borrowed by the last.
+static limb_t limbs_mul_sub(limb_t *dst, const limb_t *a, size_t n, limb_t m)
+{
+    limb_t borrow = 0;
+    for (size_t i = 0; i < n; i++) {
+        dlimb_t product = (dlimb_t)a[i] * m + borrow;
+        limb_t low = (limb_t)product;
+        borrow = (limb_t)(product >> LIMB_BITS) + (dst[i] < low);
+        dst[i] -= low;
+    }
+    return borrow;
+}
+
+// Division of two limbs by one takes a divisor with its top bit set and its
+// reciprocal, floor((B^2 - 1) / divisor) - B where B is one more than
+// LIMB_MAX. See Moeller and Granlund, "Improved division by invariant
+// integers".
+static limb_t limb_reciprocal(limb_t divisor)
+{
+    return (limb_t)((((dlimb_t)~divisor << LIMB_BITS) | LIMB_MAX) / divisor);
+}
+
+// The quotient of high:low, where high < divisor, and its remainder.
+static inline limb_t limb_divide(limb_t high, limb_t low, limb_t divisor,
+                                 limb_t reciprocal, limb_t *remainder)
+{
+    dlimb_t product = (dlimb_t)reciprocal * high +
+                      (((dlimb_t)(high + 1) << LIMB_BITS) | low);
+    limb_t quotient = (limb_t)(product >> LIMB_BITS);
+    limb_t rest = low - quotient * divisor;
+    if (rest > (limb_t)product) {
+        quotient--;
+        rest += divisor;
+    }
+    if (__builtin_expect(rest >= divisor, 0)) {
+        quotient++;
+        rest -= divisor;
+    }
+    *remainder = rest;
+    return quotient;
 }
 
 // The largest power of base that fits in a limb, and its exponent: the most
@@ -119,53 +212,24 @@ static limb_t bn_digit_chunk(int base, int *digits)
 
 bignum *bn_new(void)
 {
-    return bn_alloc(4);
+    return bn_alloc(BN_OWN_LIMBS);
 }
 
 bignum *bn_from_int(int64_t val)
 {
-    bignum *b = bn_alloc(2);
-    if (!b)
-        return NULL;
-
-    uint64_t uval;
-    if (val < 0) {
-        b->sign = 1;
-        uval = -(uint64_t)val;
-    } else {
-        uval = (uint64_t)val;
-    }
-
-    if (uval == 0) {
-        b->len = 0;
-    } else if (uval <= LIMB_MAX) {
-        b->limbs[0] = (limb_t)uval;
-        b->len = 1;
-    } else {
-        b->limbs[0] = (limb_t)(uval & LIMB_MAX);
-        b->limbs[1] = (limb_t)(uval >> LIMB_BITS);
-        b->len = 2;
-    }
-    bn_normalize(b);
+    bignum *b = bn_from_uint(val < 0 ? -(uint64_t)val : (uint64_t)val);
+    if (b)
+        b->sign = val < 0;
     return b;
 }
 
 bignum *bn_from_uint(uint64_t val)
 {
-    bignum *b = bn_alloc(2);
+    bignum *b = bn_alloc(1);
     if (!b)
         return NULL;
-
-    if (val == 0) {
-        b->len = 0;
-    } else if (val <= LIMB_MAX) {
-        b->limbs[0] = (limb_t)val;
-        b->len = 1;
-    } else {
-        b->limbs[0] = (limb_t)(val & LIMB_MAX);
-        b->limbs[1] = (limb_t)(val >> LIMB_BITS);
-        b->len = 2;
-    }
+    b->limbs[0] = val;
+    b->len = val != 0;
     return b;
 }
 
@@ -260,7 +324,8 @@ bignum *bn_copy(const bignum *a)
 void bn_free(bignum *a)
 {
     if (a) {
-        free(a->limbs);
+        if (a->limbs != a->own)
+            free(a->limbs);
         free(a);
     }
 }
@@ -271,59 +336,29 @@ void bn_free(bignum *a)
 
 bool bn_fits_int64(const bignum *a)
 {
-    if (a->len == 0)
-        return true;
-    if (a->len > 2)
-        return false;
-    if (a->len == 1)
-        return true;
-
-    // len == 2
-    uint64_t val = ((uint64_t)a->limbs[1] << LIMB_BITS) | a->limbs[0];
-    if (a->sign) {
-        return val <= (uint64_t)INT64_MAX + 1;
-    } else {
-        return val <= (uint64_t)INT64_MAX;
-    }
+    return a->len == 0 ||
+           (a->len == 1 && a->limbs[0] <= (uint64_t)INT64_MAX + (a->sign != 0));
 }
 
 int bn_to_int64(const bignum *a, int64_t *out)
 {
     if (!bn_fits_int64(a))
         return -1;
-
-    uint64_t val = 0;
-    if (a->len >= 1)
-        val = a->limbs[0];
-    if (a->len >= 2)
-        val |= (uint64_t)a->limbs[1] << LIMB_BITS;
-
-    if (a->sign) {
-        if (val == (uint64_t)INT64_MAX + 1) {
-            *out = INT64_MIN;
-        } else {
-            *out = -(int64_t)val;
-        }
-    } else {
+    uint64_t val = a->len ? a->limbs[0] : 0;
+    if (!a->sign)
         *out = (int64_t)val;
-    }
+    else if (val == (uint64_t)INT64_MAX + 1)
+        *out = INT64_MIN;
+    else
+        *out = -(int64_t)val;
     return 0;
 }
 
 int bn_to_uint64(const bignum *a, uint64_t *out)
 {
-    if (a->sign && a->len > 0)
-        return -1; // Negative
-    if (a->len > 2)
+    if (a->len > 1 || (a->sign && a->len > 0))
         return -1;
-
-    uint64_t val = 0;
-    if (a->len >= 1)
-        val = a->limbs[0];
-    if (a->len >= 2)
-        val |= (uint64_t)a->limbs[1] << LIMB_BITS;
-
-    *out = val;
+    *out = a->len ? a->limbs[0] : 0;
     return 0;
 }
 
@@ -389,7 +424,7 @@ static char *bn_to_string_simple(const bignum *a, int base)
 static char *bn_to_string_dc(const bignum *a, size_t num_digits)
 {
     // Base case: use simple method for small numbers
-    if (a->len <= 16 || num_digits <= 150) {
+    if (a->len <= 8 || num_digits <= 150) {
         return bn_to_string_simple(a, 10);
     }
 
@@ -487,7 +522,7 @@ char *bn_to_string(const bignum *a, int base)
     }
 
     // For base 10 and large numbers, use divide-and-conquer
-    if (base == 10 && a->len > 16) {
+    if (base == 10 && a->len > 8) {
         // Estimate decimal digits from the total number of significant bits.
         if (a->len > (SIZE_MAX - 1) / LIMB_BITS)
             return NULL;
@@ -575,90 +610,61 @@ int bn_sign(const bignum *a)
 // Low-level Arithmetic (unsigned)
 // ============================================================================
 
-// Add absolute values: result = |a| + |b|
-static bignum *bn_add_abs(const bignum *a, const bignum *b)
+// result = |a| + |b|. It has room for one limb more than the longer of them,
+// and may be one of them.
+static void bn_add_abs(bignum *result, const bignum *a, const bignum *b)
 {
-    size_t max_input_len = a->len > b->len ? a->len : b->len;
-    if (max_input_len == SIZE_MAX)
-        return NULL;
-    size_t max_len = max_input_len + 1;
-    bignum *result = bn_alloc(max_len);
-    if (!result)
-        return NULL;
-
-    dlimb_t carry = 0;
-    size_t i;
-    for (i = 0; i < max_len; i++) {
-        dlimb_t sum = carry;
-        if (i < a->len)
-            sum += a->limbs[i];
-        if (i < b->len)
-            sum += b->limbs[i];
-        result->limbs[i] = (limb_t)(sum & LIMB_MAX);
-        carry = sum >> LIMB_BITS;
+    if (a->len < b->len) {
+        const bignum *shorter = a;
+        a = b;
+        b = shorter;
     }
-    result->len = max_len;
-    bn_normalize(result);
-    return result;
+    size_t len = a->len;
+    limb_t carry = limbs_add(result->limbs, a->limbs, len, b->limbs, b->len);
+    if (carry)
+        result->limbs[len++] = carry;
+    result->len = len;
 }
 
-// Subtract absolute values: result = |a| - |b|, assumes |a| >= |b|
-static bignum *bn_sub_abs(const bignum *a, const bignum *b)
+// result = |a| - |b|, where |a| >= |b|. It has room for as many limbs as a,
+// and may be one of them.
+static void bn_sub_abs(bignum *result, const bignum *a, const bignum *b)
 {
-    bignum *result = bn_alloc(a->len);
-    if (!result)
-        return NULL;
-
-    int64_t borrow = 0;
-    for (size_t i = 0; i < a->len; i++) {
-        int64_t diff = (int64_t)a->limbs[i] - borrow;
-        if (i < b->len)
-            diff -= b->limbs[i];
-        if (diff < 0) {
-            diff += (int64_t)1 << LIMB_BITS;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        result->limbs[i] = (limb_t)diff;
-    }
-    result->len = a->len;
+    size_t len = a->len;
+    limbs_sub(result->limbs, a->limbs, len, b->limbs, b->len);
+    result->len = len;
     bn_normalize(result);
-    return result;
 }
 
 // ============================================================================
 // Signed Arithmetic
 // ============================================================================
 
+// result = a + b. It has room for one limb more than the longer of them, and
+// may be one of them.
+static void bn_add_into(bignum *result, const bignum *a, const bignum *b)
+{
+    int sign = a->sign;
+    if (sign == b->sign) {
+        bn_add_abs(result, a, b);
+    } else if (bn_cmp_abs(a, b) >= 0) {
+        bn_sub_abs(result, a, b);
+    } else {
+        sign = b->sign;
+        bn_sub_abs(result, b, a);
+    }
+    result->sign = result->len ? sign : 0;
+}
+
 bignum *bn_add(const bignum *a, const bignum *b)
 {
-    if (a->sign == b->sign) {
-        // Same sign: add absolute values
-        bignum *result = bn_add_abs(a, b);
-        if (!result)
-            return NULL;
-        result->sign = a->sign;
-        return result;
-    } else {
-        // Different signs: subtract absolute values
-        int cmp = bn_cmp_abs(a, b);
-        if (cmp == 0) {
-            return bn_new(); // Zero
-        } else if (cmp > 0) {
-            bignum *result = bn_sub_abs(a, b);
-            if (!result)
-                return NULL;
-            result->sign = a->sign;
-            return result;
-        } else {
-            bignum *result = bn_sub_abs(b, a);
-            if (!result)
-                return NULL;
-            result->sign = b->sign;
-            return result;
-        }
-    }
+    size_t len = a->len > b->len ? a->len : b->len;
+    if (len == SIZE_MAX)
+        return NULL;
+    bignum *result = bn_alloc(len + 1);
+    if (result)
+        bn_add_into(result, a, b);
+    return result;
 }
 
 bignum *bn_sub(const bignum *a, const bignum *b)
@@ -667,11 +673,7 @@ bignum *bn_sub(const bignum *a, const bignum *b)
     // of b sharing its limbs does instead of a copy.
     bignum neg_b = *b;
     neg_b.sign = !b->sign;
-    bignum *result = bn_add(a, &neg_b);
-    if (!result)
-        return NULL;
-    bn_normalize(result);
-    return result;
+    return bn_add(a, &neg_b);
 }
 
 bignum *bn_neg(const bignum *a)
@@ -712,17 +714,10 @@ static bignum *bn_mul_schoolbook(const bignum *a, const bignum *b)
     if (!result)
         return NULL;
     result->len = result_len;
-
-    for (size_t i = 0; i < a->len; i++) {
-        dlimb_t carry = 0;
-        for (size_t j = 0; j < b->len; j++) {
-            dlimb_t prod = (dlimb_t)a->limbs[i] * b->limbs[j];
-            prod += result->limbs[i + j] + carry;
-            result->limbs[i + j] = (limb_t)(prod & LIMB_MAX);
-            carry = prod >> LIMB_BITS;
-        }
-        result->limbs[i + b->len] += (limb_t)carry;
-    }
+    memset(result->limbs, 0, b->len * sizeof(limb_t));
+    for (size_t i = 0; i < a->len; i++)
+        result->limbs[i + b->len] =
+            limbs_mul_add(result->limbs + i, b->limbs, b->len, a->limbs[i]);
 
     bn_normalize(result);
     return result;
@@ -738,22 +733,11 @@ static bignum bn_limb_view(const bignum *a, size_t start, size_t len)
     return view;
 }
 
-// dst[offset...] += |src|. The caller guarantees the sum fits in dst_len limbs.
-static void bn_add_at(limb_t *dst, size_t dst_len, const bignum *src,
-                      size_t offset)
+// result += |src| * B^offset. The caller guarantees that the sum fits.
+static void bn_add_at(bignum *result, const bignum *src, size_t offset)
 {
-    dlimb_t carry = 0;
-    size_t i = offset;
-    for (size_t j = 0; j < src->len; j++, i++) {
-        dlimb_t sum = (dlimb_t)dst[i] + src->limbs[j] + carry;
-        dst[i] = (limb_t)sum;
-        carry = sum >> LIMB_BITS;
-    }
-    for (; carry && i < dst_len; i++) {
-        dlimb_t sum = (dlimb_t)dst[i] + carry;
-        dst[i] = (limb_t)sum;
-        carry = sum >> LIMB_BITS;
-    }
+    limb_t *dst = result->limbs + offset;
+    limbs_add(dst, dst, result->len - offset, src->limbs, src->len);
 }
 
 static bignum *bn_mul_karatsuba(const bignum *a, const bignum *b);
@@ -768,6 +752,7 @@ static bignum *bn_mul_unbalanced(const bignum *a, const bignum *b)
     if (!result)
         return NULL;
     result->len = a->len + b->len;
+    memset(result->limbs, 0, result->len * sizeof(limb_t));
     for (size_t offset = 0; offset < a->len; offset += b->len) {
         size_t remaining = a->len - offset;
         bignum slice =
@@ -777,7 +762,7 @@ static bignum *bn_mul_unbalanced(const bignum *a, const bignum *b)
             bn_free(result);
             return NULL;
         }
-        bn_add_at(result->limbs, result->len, part, offset);
+        bn_add_at(result, part, offset);
         bn_free(part);
     }
     bn_normalize(result);
@@ -832,9 +817,10 @@ static bignum *bn_mul_karatsuba(const bignum *a, const bignum *b)
         // result = z0 + z1 * B^k + z2 * B^(2k). z0 has at most 2k limbs, so
         // z0 and z2 can be copied side by side before z1 is added across.
         result->len = a->len + b->len;
+        memset(result->limbs, 0, result->len * sizeof(limb_t));
         memcpy(result->limbs, z0->limbs, z0->len * sizeof(limb_t));
         memcpy(result->limbs + 2 * k, z2->limbs, z2->len * sizeof(limb_t));
-        bn_add_at(result->limbs, result->len, z1, k);
+        bn_add_at(result, z1, k);
         bn_normalize(result);
     }
     bn_free(z0);
@@ -856,36 +842,41 @@ bignum *bn_mul(const bignum *a, const bignum *b)
 // Division
 // ============================================================================
 
-// Single-limb division helper
-static limb_t bn_div_limb(bignum *a, limb_t d)
+// Leading zeros of a limb that is not zero
+static unsigned clz_limb(limb_t x)
 {
-    dlimb_t rem = 0;
-    for (size_t i = a->len; i > 0; i--) {
-        dlimb_t cur = (rem << LIMB_BITS) | a->limbs[i - 1];
-        a->limbs[i - 1] = (limb_t)(cur / d);
-        rem = cur % d;
-    }
-    bn_normalize(a);
-    return (limb_t)rem;
+    return (unsigned)__builtin_clzll(x);
 }
 
-// Count leading zeros in a limb
-static int clz_limb(limb_t x)
+// a = |a| / d. Returns the remainder.
+static limb_t bn_div_limb(bignum *a, limb_t d)
 {
-    if (x == 0)
-        return LIMB_BITS;
-#if LIMB_BITS == 32
-    return __builtin_clz(x);
-#else
-    return __builtin_clzll(x);
-#endif
+    if (a->len == 0)
+        return 0;
+    // Divide both, shifted so that the top bit of d is set.
+    unsigned shift = clz_limb(d);
+    d <<= shift;
+    limb_t reciprocal = limb_reciprocal(d);
+    limb_t rest = 0, above = a->limbs[a->len - 1];
+    if (shift)
+        rest = above >> (LIMB_BITS - shift);
+    for (size_t i = a->len; i > 0; i--) {
+        limb_t below = i > 1 ? a->limbs[i - 2] : 0;
+        limb_t low = above << shift;
+        if (shift)
+            low |= below >> (LIMB_BITS - shift);
+        a->limbs[i - 1] = limb_divide(rest, low, d, reciprocal, &rest);
+        above = below;
+    }
+    bn_normalize(a);
+    return rest >> shift;
 }
 
 size_t bn_bit_length(const bignum *a)
 {
     if (bn_is_zero(a))
         return 0;
-    return a->len * LIMB_BITS - (size_t)clz_limb(a->limbs[a->len - 1]);
+    return a->len * LIMB_BITS - clz_limb(a->limbs[a->len - 1]);
 }
 
 size_t bn_integer_length(const bignum *a)
@@ -904,6 +895,17 @@ size_t bn_integer_length(const bignum *a)
             return bits;
     }
     return bits - 1;
+}
+
+// The LIMB_BITS bits of |a| from bit `shift` up.
+static limb_t bn_window(const bignum *a, size_t shift)
+{
+    size_t limb = shift / LIMB_BITS;
+    unsigned offset = (unsigned)(shift % LIMB_BITS);
+    limb_t bits = limb < a->len ? a->limbs[limb] >> offset : 0;
+    if (offset && limb + 1 < a->len)
+        bits |= a->limbs[limb + 1] << (LIMB_BITS - offset);
+    return bits;
 }
 
 static double round_significand(uint64_t bits, unsigned discarded,
@@ -931,10 +933,7 @@ double bn_to_double_with_sticky(const bignum *a, bool fractional_sticky)
     size_t drop = length > DBL_MANT_DIG + 1 ? length - DBL_MANT_DIG - 1 : 0;
     size_t first = drop / LIMB_BITS;
     unsigned offset = (unsigned)(drop % LIMB_BITS);
-    uint64_t bits = 0;
-    for (size_t i = a->len - 1; i > first; i--)
-        bits = (bits << LIMB_BITS) | a->limbs[i];
-    bits = (bits << (LIMB_BITS - offset)) | (a->limbs[first] >> offset);
+    uint64_t bits = bn_window(a, drop);
 
     bool sticky = fractional_sticky ||
                   (a->limbs[first] & ((UINT64_C(1) << offset) - 1)) != 0;
@@ -1048,7 +1047,7 @@ bignum *bn_div(const bignum *a, const bignum *b, bignum **remainder)
         limb_t rem = bn_div_limb(quot, b->limbs[0]);
         quot->sign = result_sign && !bn_is_zero(quot);
         if (remainder) {
-            *remainder = bn_from_int(rem);
+            *remainder = bn_from_uint(rem);
             if (!*remainder) {
                 bn_free(quot);
                 return NULL;
@@ -1063,7 +1062,7 @@ bignum *bn_div(const bignum *a, const bignum *b, bignum **remainder)
     size_t m = a->len - n;
 
     // D1: Normalize - shift so divisor's top bit is set
-    int shift = clz_limb(b->limbs[n - 1]);
+    unsigned shift = clz_limb(b->limbs[n - 1]);
 
     // Shift both dividend and divisor left by 'shift' bits
     bignum *u = bn_lshift(a, shift);
@@ -1087,57 +1086,43 @@ bignum *bn_div(const bignum *a, const bignum *b, bignum **remainder)
     }
     q->len = m + 1;
 
-    limb_t v_n1 = v->limbs[n - 1]; // Most significant limb of divisor
-    limb_t v_n2 = n >= 2 ? v->limbs[n - 2] : 0; // Second most significant
+    // The two most significant limbs of the divisor
+    limb_t v_n1 = v->limbs[n - 1], v_n2 = v->limbs[n - 2];
+    limb_t reciprocal = limb_reciprocal(v_n1);
 
     // D2-D7: Main loop - compute each quotient digit
     for (size_t j = m + 1; j > 0; j--) {
-        size_t jj = j - 1; // 0-based index
+        limb_t *digits = u->limbs + (j - 1);
 
-        // D3: Calculate quotient estimate qhat
-        // qhat = floor((u[j+n]*B + u[j+n-1]) / v[n-1])
-        dlimb_t u_hi =
-            ((dlimb_t)u->limbs[jj + n] << LIMB_BITS) | u->limbs[jj + n - 1];
-        dlimb_t qhat = u_hi / v_n1;
-        dlimb_t rhat = u_hi % v_n1;
-
-        // Refine qhat estimate (Knuth's correction)
-        // While qhat >= B or qhat * v[n-2] > B * rhat + u[j+n-2]
-        while (qhat > LIMB_MAX ||
-               (qhat * v_n2 > ((rhat << LIMB_BITS) |
-                               (jj + n >= 2 ? u->limbs[jj + n - 2] : 0)))) {
+        // D3: Estimate the quotient digit from the top two limbs of each,
+        // which makes it at most one too large
+        limb_t top = digits[n], qhat, rest;
+        dlimb_t rhat;
+        if (top >= v_n1) {
+            qhat = LIMB_MAX;
+            rhat = (dlimb_t)digits[n - 1] + v_n1;
+        } else {
+            qhat = limb_divide(top, digits[n - 1], v_n1, reciprocal, &rest);
+            rhat = rest;
+        }
+        while (rhat <= LIMB_MAX &&
+               (dlimb_t)qhat * v_n2 >
+                   ((rhat << LIMB_BITS) | digits[n - 2])) {
             qhat--;
             rhat += v_n1;
-            if (rhat > LIMB_MAX)
-                break;
         }
 
-        // D4: Multiply and subtract: u[j..j+n] -= qhat * v[0..n-1]
-        int64_t borrow = 0;
-        for (size_t i = 0; i < n; i++) {
-            dlimb_t prod = qhat * v->limbs[i];
-            int64_t diff = (int64_t)u->limbs[jj + i] - (limb_t)prod - borrow;
-            u->limbs[jj + i] = (limb_t)diff;
-            borrow = (prod >> LIMB_BITS) - (diff >> LIMB_BITS);
+        // D4: Multiply and subtract
+        limb_t borrow = limbs_mul_sub(digits, v->limbs, n, qhat);
+        digits[n] = top - borrow;
+        if (top < borrow) {
+            // D6: It was too large: add back
+            qhat--;
+            digits[n] += limbs_add(digits, digits, n, v->limbs, n);
         }
-        int64_t diff = (int64_t)u->limbs[jj + n] - borrow;
-        u->limbs[jj + n] = (limb_t)diff;
 
         // D5: Store quotient digit
-        q->limbs[jj] = (limb_t)qhat;
-
-        // D6: Add back if we subtracted too much
-        if (diff < 0) {
-            // qhat was 1 too large
-            q->limbs[jj]--;
-            dlimb_t carry = 0;
-            for (size_t i = 0; i < n; i++) {
-                dlimb_t sum = (dlimb_t)u->limbs[jj + i] + v->limbs[i] + carry;
-                u->limbs[jj + i] = (limb_t)sum;
-                carry = sum >> LIMB_BITS;
-            }
-            u->limbs[jj + n] += (limb_t)carry;
-        }
+        q->limbs[j - 1] = qhat;
     }
 
     // D8: Unnormalize remainder
@@ -1199,12 +1184,10 @@ bignum *bn_lshift(const bignum *a, size_t bits)
     limb_t carry = 0;
     for (size_t i = 0; i < a->len; i++) {
         dlimb_t val = ((dlimb_t)a->limbs[i] << bit_shift) | carry;
-        result->limbs[i + limb_shift] = (limb_t)(val & LIMB_MAX);
+        result->limbs[i + limb_shift] = (limb_t)val;
         carry = (limb_t)(val >> LIMB_BITS);
     }
-    if (carry) {
-        result->limbs[a->len + limb_shift] = carry;
-    }
+    result->limbs[a->len + limb_shift] = carry;
 
     result->len = new_len;
     bn_normalize(result);
@@ -1406,20 +1389,6 @@ bignum *bn_bitwise_not(const bignum *a)
 // Other Operations
 // ============================================================================
 
-// Bits [shift, shift + 62) of |b| as an integer.
-static uint64_t bn_window62(const bignum *b, size_t shift)
-{
-    size_t limb = shift / 32;
-    unsigned off = (unsigned)(shift % 32);
-    unsigned __int128 acc = 0;
-    for (unsigned i = 0; i < 4; i++) {
-        size_t idx = limb + i;
-        if (idx < b->len)
-            acc |= (unsigned __int128)b->limbs[idx] << (32 * i);
-    }
-    return (uint64_t)((acc >> off) & ((UINT64_C(1) << 62) - 1));
-}
-
 // One Euclid step on (x, y), x >= y > 0, replacing them with (y, x mod y).
 static bool bn_gcd_mod_step(bignum **xp, bignum **yp)
 {
@@ -1432,8 +1401,8 @@ static bool bn_gcd_mod_step(bignum **xp, bignum **yp)
     return true;
 }
 
-// One step of Lehmer's algorithm on x >= y > 0 with x longer than two
-// limbs: the leading 62 bits of both numbers decide a run of Euclid
+// One step of Lehmer's algorithm on x >= y > 0 with x longer than one
+// limb: the leading 62 bits of both numbers decide a run of Euclid
 // quotients (Collins' condition: the quotient must agree at both extremes
 // of the uncertainty), which is then applied to the full numbers as a single
 // linear combination. Falls back to an ordinary division step when no
@@ -1442,8 +1411,9 @@ static bool bn_gcd_step(bignum **xp, bignum **yp)
 {
     bignum *x = *xp, *y = *yp;
     size_t shift = bn_bit_length(x) - 62;
-    int64_t xh = (int64_t)bn_window62(x, shift);
-    int64_t yh = (int64_t)bn_window62(y, shift);
+    // The bits of x end there, so those of y, which is no larger, do too.
+    int64_t xh = (int64_t)bn_window(x, shift);
+    int64_t yh = (int64_t)bn_window(y, shift);
     int64_t A = 1, B = 0, C = 0, D = 1;
     while (yh + C != 0 && yh + D != 0) {
         int64_t q = (xh + A) / (yh + C);
@@ -1475,8 +1445,8 @@ static bool bn_gcd_step(bignum **xp, bignum **yp)
         c2 += C * xi + D * yi;
         nx[i] = (limb_t)(unsigned __int128)c1;
         ny[i] = (limb_t)(unsigned __int128)c2;
-        c1 >>= 32;
-        c2 >>= 32;
+        c1 >>= LIMB_BITS;
+        c2 >>= LIMB_BITS;
     }
     bool consistent = c1 == 0 && c2 == 0;
     bignum *newx = consistent ? bn_from_limbs(nx, n, 0) : NULL;
@@ -1510,11 +1480,8 @@ bignum *bn_gcd(const bignum *a, const bignum *b)
     }
 
     while (!bn_is_zero(y)) {
-        if (x->len <= 2) {
-            uint64_t u = x->len > 1 ? ((uint64_t)x->limbs[1] << 32) | x->limbs[0]
-                                    : (x->len ? x->limbs[0] : 0);
-            uint64_t v = y->len > 1 ? ((uint64_t)y->limbs[1] << 32) | y->limbs[0]
-                                    : (y->len ? y->limbs[0] : 0);
+        if (x->len == 1) {
+            uint64_t u = x->limbs[0], v = y->limbs[0];
             while (v) {
                 uint64_t r = u % v;
                 u = v;
@@ -1578,88 +1545,13 @@ bignum *bn_pow(const bignum *base, uint64_t exp)
 // In-place Operations
 // ============================================================================
 
-// In-place add absolute values: a = |a| + |b|
-static bool bn_add_abs_ip_checked(bignum *a, const bignum *b)
-{
-    size_t max_input_len = a->len > b->len ? a->len : b->len;
-    if (max_input_len == SIZE_MAX)
-        return false;
-    size_t max_len = max_input_len + 1;
-    if (!bn_ensure_cap(a, max_len))
-        return false;
-
-    // Zero-extend a if needed
-    for (size_t i = a->len; i < max_len; i++) {
-        a->limbs[i] = 0;
-    }
-
-    dlimb_t carry = 0;
-    for (size_t i = 0; i < max_len; i++) {
-        dlimb_t sum = carry + a->limbs[i];
-        if (i < b->len)
-            sum += b->limbs[i];
-        a->limbs[i] = (limb_t)(sum & LIMB_MAX);
-        carry = sum >> LIMB_BITS;
-    }
-    a->len = max_len;
-    bn_normalize(a);
-    return true;
-}
-
-// In-place subtract absolute values: a = |a| - |b|, assumes |a| >= |b|
-static void bn_sub_abs_ip(bignum *a, const bignum *b)
-{
-    int64_t borrow = 0;
-    for (size_t i = 0; i < a->len; i++) {
-        int64_t diff = (int64_t)a->limbs[i] - borrow;
-        if (i < b->len)
-            diff -= b->limbs[i];
-        if (diff < 0) {
-            diff += (int64_t)1 << LIMB_BITS;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        a->limbs[i] = (limb_t)diff;
-    }
-    bn_normalize(a);
-}
-
 bool bn_add_ip_checked(bignum *a, const bignum *b)
 {
-    if (a->sign == b->sign) {
-        // Same sign: add absolute values
-        return bn_add_abs_ip_checked(a, b);
-    } else {
-        // Different signs: subtract absolute values
-        int cmp = bn_cmp_abs(a, b);
-        if (cmp == 0) {
-            // Result is zero
-            a->len = 0;
-            a->sign = 0;
-            return true;
-        } else if (cmp > 0) {
-            // |a| > |b|, keep a's sign
-            bn_sub_abs_ip(a, b);
-            return true;
-        } else {
-            // |b| > |a|, switch sign
-            // Need to copy b and subtract a from it
-            bignum *tmp = bn_sub_abs(b, a);
-            if (!tmp)
-                return false;
-            // Copy result back to a
-            if (!bn_ensure_cap(a, tmp->len)) {
-                bn_free(tmp);
-                return false;
-            }
-            memcpy(a->limbs, tmp->limbs, tmp->len * sizeof(limb_t));
-            a->len = tmp->len;
-            a->sign = b->sign;
-            bn_free(tmp);
-            return true;
-        }
-    }
+    size_t len = a->len > b->len ? a->len : b->len;
+    if (len == SIZE_MAX || !bn_ensure_cap(a, len + 1))
+        return false;
+    bn_add_into(a, a, b);
+    return true;
 }
 
 bool bn_sub_ip_checked(bignum *a, const bignum *b)
@@ -1685,66 +1577,22 @@ bool bn_mul_limb_ip_checked(bignum *a, limb_t b)
     if (a->len == SIZE_MAX || !bn_ensure_cap(a, a->len + 1))
         return false;
 
-    dlimb_t carry = 0;
+    limb_t carry = 0;
     for (size_t i = 0; i < a->len; i++) {
         dlimb_t prod = (dlimb_t)a->limbs[i] * b + carry;
-        a->limbs[i] = (limb_t)(prod & LIMB_MAX);
-        carry = prod >> LIMB_BITS;
+        a->limbs[i] = (limb_t)prod;
+        carry = (limb_t)(prod >> LIMB_BITS);
     }
-    if (carry) {
-        a->limbs[a->len++] = (limb_t)carry;
-    }
+    if (carry)
+        a->limbs[a->len++] = carry;
     return true;
 }
 
 // In-place add a single limb
 bool bn_add_limb_ip_checked(bignum *a, limb_t b)
 {
-    if (b == 0)
-        return true;
-
-    if (a->len == 0) {
-        if (!bn_ensure_cap(a, 1))
-            return false;
-        a->limbs[0] = b;
-        a->len = 1;
-        return true;
-    }
-
-    if (a->sign) {
-        // Negative number: compute out-of-place so failure can be reported.
-        // Avoid aliasing the stack parameter `b` directly (see bug #6).
-        bignum *operand = bn_from_uint((uint64_t)b);
-        if (!operand)
-            return false;
-        bignum *sum = bn_add(a, operand);
-        bn_free(operand);
-        if (!sum)
-            return false;
-        if (!bn_ensure_cap(a, sum->len)) {
-            bn_free(sum);
-            return false;
-        }
-        memcpy(a->limbs, sum->limbs, sum->len * sizeof(limb_t));
-        a->len = sum->len;
-        a->sign = sum->sign;
-        bn_free(sum);
-        return true;
-    }
-
-    if (a->len == SIZE_MAX || !bn_ensure_cap(a, a->len + 1))
-        return false;
-
-    dlimb_t carry = b;
-    for (size_t i = 0; i < a->len && carry; i++) {
-        dlimb_t sum = (dlimb_t)a->limbs[i] + carry;
-        a->limbs[i] = (limb_t)(sum & LIMB_MAX);
-        carry = sum >> LIMB_BITS;
-    }
-    if (carry) {
-        a->limbs[a->len++] = (limb_t)carry;
-    }
-    return true;
+    const bignum operand = {.limbs = &b, .len = b != 0, .cap = 1};
+    return bn_add_ip_checked(a, &operand);
 }
 
 // In-place negate

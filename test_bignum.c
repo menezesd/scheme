@@ -624,7 +624,7 @@ static limb_t test_random_limb(void)
     test_rng_state ^= test_rng_state << 13;
     test_rng_state ^= test_rng_state >> 7;
     test_rng_state ^= test_rng_state << 17;
-    return (limb_t)(test_rng_state >> 16);
+    return test_rng_state;
 }
 
 // Operand shapes that stress the multiplication splits: dense random limbs,
@@ -680,9 +680,9 @@ TEST(bn_from_limbs_normalizes)
     ASSERT_EQ(zero->sign, 0);
     bn_free(zero);
 
-    const limb_t two_32[] = {0, 1};
-    bignum *b = bn_from_limbs(two_32, 2, 0);
-    bignum *expected_b = bn_from_int(INT64_C(1) << 32);
+    const limb_t two_64[] = {0, 1};
+    bignum *b = bn_from_limbs(two_64, 2, 0);
+    bignum *expected_b = bn_from_string("18446744073709551616", 10);
     ASSERT(b != NULL && expected_b != NULL);
     ASSERT_EQ(bn_cmp(b, expected_b), 0);
     bn_free(b);
@@ -695,10 +695,10 @@ static size_t reference_product(const bignum *a, const bignum *b, limb_t *out)
     size_t len = a->len + b->len;
     memset(out, 0, len * sizeof(limb_t));
     for (size_t i = 0; i < a->len; i++) {
-        uint64_t carry = 0;
+        dlimb_t carry = 0;
         for (size_t j = 0; j < b->len; j++) {
-            uint64_t t =
-                (uint64_t)a->limbs[i] * b->limbs[j] + out[i + j] + carry;
+            dlimb_t t =
+                (dlimb_t)a->limbs[i] * b->limbs[j] + out[i + j] + carry;
             out[i + j] = (limb_t)t;
             carry = t >> LIMB_BITS;
         }

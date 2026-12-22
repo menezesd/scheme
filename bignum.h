@@ -6,25 +6,27 @@
 #include <stdint.h>
 
 // Bignum representation:
-// - Uses 32-bit limbs for easy carry handling (fits in 64-bit for
-// multiplication)
+// - 64-bit limbs
 // - Stored little-endian (least significant limb first)
 // - Sign stored separately
 // - Normalized: no leading zero limbs (except for zero itself)
 
-typedef uint32_t limb_t;
-typedef uint64_t dlimb_t; // Double limb for multiplication
+typedef uint64_t limb_t;
+typedef unsigned __int128 dlimb_t; // Double limb for multiplication
 
-#define LIMB_BITS 32
-#define LIMB_MAX UINT32_MAX
-#define KARATSUBA_THRESHOLD                                                    \
-    32 // Use Karatsuba for numbers with >= this many limbs
+#define LIMB_BITS 64
+#define LIMB_MAX UINT64_MAX
+// Use Karatsuba multiplication for numbers of at least this many limbs
+#define KARATSUBA_THRESHOLD 40
+
+#define BN_OWN_LIMBS 4
 
 typedef struct {
     limb_t *limbs; // Array of limbs (little-endian)
     size_t len;    // Number of limbs
     size_t cap;    // Allocated capacity
     int sign;      // 0 = positive/zero, 1 = negative
+    limb_t own[BN_OWN_LIMBS]; // The array, if it is no longer than this
 } bignum;
 
 // ============================================================================
