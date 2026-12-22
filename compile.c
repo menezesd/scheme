@@ -622,7 +622,86 @@ static var_mask formals_bind_bits(unsigned formals, const int64_t *ids,
     return hit;
 }
 
-// contains_reference for each member of mask.
+// What the walks remember about the forms of the unit being compiled goes by
+// the forms' cells, so it holds until the next unit or collection. Both are
+// counted, and so their sum tells whether something is still current.
+static uint64_t compile_unit_count;
+
+static uint64_t known_forms_stamp(void)
+{
+    return compile_unit_count + env_gc_epoch;
+}
+
+// The names in a form are remembered as a set of 64 bits, one for each name's
+// hash: enough to tell that a form does not mention a variable, so that it
+// need not be walked for it. Every enclosing form asks this again.
+#define FORM_NAMES 4096
+#define FORM_NAMES_DEPTH 1000
+#define FORM_NAMES_CELLS (1u << 20)
+#define ANY_NAMES UINT64_MAX
+static struct {
+    uint64_t stamp;
+    uint64_t names;
+    unsigned form;
+} known_form_names[FORM_NAMES];
+
+static uint64_t name_bit(int64_t id)
+{
+    return UINT64_C(1) << ((uint64_t)id * UINT64_C(0x9e3779b97f4a7c15) >> 58);
+}
+
+// A form nested too deeply, or larger than budget, as quoted data that is
+// circular always is, counts as mentioning everything.
+static uint64_t form_names(unsigned form, unsigned *budget, unsigned depth)
+{
+    unsigned slot = form % FORM_NAMES;
+    uint64_t stamp = known_forms_stamp();
+    if (known_form_names[slot].form == form &&
+        known_form_names[slot].stamp == stamp)
+        return known_form_names[slot].names;
+    if (depth == FORM_NAMES_DEPTH)
+        return ANY_NAMES;
+    uint64_t names = 0;
+    unsigned e = form;
+    for (; IS_PAIR(e) && *budget; e = cdr(e), --*budget) {
+        if (IS_ATOM(car(e)))
+            names |= name_bit(CELL_ID(car(e)));
+        else if (IS_PAIR(car(e)))
+            names |= form_names(car(e), budget, depth + 1);
+    }
+    if (!*budget)
+        names = ANY_NAMES;
+    else if (IS_ATOM(e))
+        names |= name_bit(CELL_ID(e));
+    known_form_names[slot].stamp = stamp;
+    known_form_names[slot].names = names;
+    known_form_names[slot].form = form;
+    return names;
+}
+
+// The members of mask that expr may mention: a superset of those that occur
+// in it as any atom at all, and so of what contains_reference finds and of
+// what any of the walks below can answer yes for.
+static var_mask mentions_bits(unsigned expr, const int64_t *ids,
+                              var_mask mask)
+{
+    if (IS_ATOM(expr))
+        return id_bits(CELL_ID(expr), ids, mask);
+    if (!IS_PAIR(expr))
+        return 0;
+    unsigned budget = FORM_NAMES_CELLS;
+    uint64_t names = form_names(expr, &budget, 0);
+    var_mask hit = 0;
+    for (var_mask m = mask; m; m &= m - 1) {
+        unsigned k = (unsigned)__builtin_ctzll(m);
+        if (names & name_bit(ids[k]))
+            hit |= (var_mask)1 << k;
+    }
+    return hit;
+}
+
+// The members of mask that expr refers to: that occur in it, quoted or not,
+// except in a lambda that has a parameter of that name.
 static var_mask contains_reference_bits(unsigned expr, const int64_t *ids,
                                         var_mask mask)
 {
@@ -637,8 +716,6 @@ static var_mask contains_reference_bits(unsigned expr, const int64_t *ids,
         if (!IS_PAIR(expr))
             return hit;
         if (IS_KEYWORD(car(expr), ctx.kw_lambda)) {
-            // As contains_reference: a parameter shadows the variable for
-            // the whole lambda.
             unsigned params = cadr(expr);
             if (IS_ATOM(params))
                 mask &= ~id_bits(CELL_ID(params), ids, mask);
@@ -647,42 +724,16 @@ static var_mask contains_reference_bits(unsigned expr, const int64_t *ids,
             expr = cddr(expr);
             continue;
         }
-        hit |= contains_reference_bits(car(expr), ids, mask);
+        var_mask open = mentions_bits(car(expr), ids, mask);
+        if (open)
+            hit |= contains_reference_bits(car(expr), ids, open);
         expr = cdr(expr);
     }
 }
 
-// The members of mask that occur anywhere in expr, as any atom at all - a
-// superset of what contains_reference finds, and of what any of the walks
-// below can answer yes for, so a form that mentions none of the variables
-// need not be walked or have its heads looked up. Past a budget of cells it
-// stops and answers with the whole mask, which only forgoes the pruning: a
-// huge or circular quoted datum costs no more than it did unpruned.
-#define MENTIONS_BUDGET 4096
-
-static var_mask mentions_bits_walk(unsigned expr, const int64_t *ids,
-                                   var_mask mask, var_mask hit,
-                                   unsigned *budget)
+static bool contains_reference(unsigned expr, int64_t var_id)
 {
-    for (;;) {
-        if (hit == mask || !expr)
-            return hit;
-        if (!(*budget)--)
-            return mask;
-        if (IS_ATOM(expr))
-            return hit | id_bits(CELL_ID(expr), ids, mask & ~hit);
-        if (!IS_PAIR(expr))
-            return hit;
-        hit = mentions_bits_walk(car(expr), ids, mask, hit, budget);
-        expr = cdr(expr);
-    }
-}
-
-static var_mask mentions_bits(unsigned expr, const int64_t *ids,
-                              var_mask mask)
-{
-    unsigned budget = MENTIONS_BUDGET;
-    return mentions_bits_walk(expr, ids, mask, 0, &budget);
+    return contains_reference_bits(expr, &var_id, 1) != 0;
 }
 
 // The members of mask named by a let-style binding list ((var init ...) ...).
@@ -711,6 +762,14 @@ static var_mask do_loop_captures(unsigned expr, const int64_t *ids,
     return hit | body_captures(cddr(expr), ids, mask & ~hit, env);
 }
 
+// What the head of a form means to the walks below, TOK_ERROR for a core form.
+// They take a core form's name to mean it, although it can be rebound: the
+// answer is a prediction, and the question comes up for every form.
+static unsigned walked_head_binding(int64_t id, unsigned env)
+{
+    return atom_core_form(id) ? TOK_ERROR : lookup_silent(id, env);
+}
+
 // The members of mask that evaluating the form expr might capture in a
 // closure it creates. A reference by itself is not a capture.
 static var_mask form_captures(unsigned expr, const int64_t *ids,
@@ -735,25 +794,21 @@ static var_mask form_captures(unsigned expr, const int64_t *ids,
         return hit | body_captures(cdr(expr), ids, mask & ~hit, env);
     }
 
-    // Heads are compared as keywords with core aliases read as the
-    // keyword they stand for, but looked up as written: a core alias is
-    // the core form even where its name is rebound.
     int64_t head_id = CELL_ID(head);
     int64_t kw = kw_canon(head_id);
-    unsigned binding = lookup_silent(head_id, env);
+    unsigned binding = walked_head_binding(head_id, env);
     bool unbound = binding == TOK_ERROR;
     bool syntax = !unbound && IS_SYNTAX(binding);
-    if (kw == ctx.kw_quote && unbound)
+    if (kw == ctx.kw_quote)
         return 0;
     // A nested lambda captures a variable if its body refers to the outer
     // binding. Check the full lambda form so shadowing parameters are
     // handled by contains_reference.
-    if (kw == ctx.kw_lambda && unbound)
+    if (kw == ctx.kw_lambda)
         return contains_reference_bits(expr, ids, mask);
     // (define (name . formals) body ...) builds a closure without a
     // literal lambda; treat it as (lambda formals body ...).
-    if (kw == ctx.kw_define && unbound && IS_PAIR(cdr(expr)) &&
-        IS_PAIR(cadr(expr)))
+    if (kw == ctx.kw_define && IS_PAIR(cdr(expr)) && IS_PAIR(cadr(expr)))
         return contains_reference_bits(
             cddr(expr), ids,
             mask & ~formals_bind_bits(cdr(cadr(expr)), ids, mask));
@@ -761,7 +816,7 @@ static var_mask form_captures(unsigned expr, const int64_t *ids,
     // The let family, built in or the standard library's macros. A plain
     // let or let* is an inlined lambda application, letrec builds no
     // closure of its own, and a named let closes over its body only.
-    if ((unbound || syntax) && IS_PAIR(cdr(expr)) &&
+    if (IS_PAIR(cdr(expr)) &&
         (kw == ctx.kw_let || kw == ctx.kw_letstar || kw == ctx.kw_letrec)) {
         unsigned second = cadr(expr);
         if (kw == ctx.kw_let && IS_ATOM(second)) {
@@ -799,13 +854,8 @@ static var_mask form_captures(unsigned expr, const int64_t *ids,
     // Any other syntax-rules macro: a use that does not mention a variable
     // cannot capture it, and one whose templates make no closure is walked
     // like a call.
-    if (syntax) {
-        mask = contains_reference_bits(cdr(expr), ids, mask);
-        if (!mask)
-            return 0;
-        if (syntax_template_scan(binding, SCAN_CLOSURE, NULL, 0))
-            return mask;
-    }
+    if (syntax && syntax_template_scan(binding, SCAN_CLOSURE, NULL, 0))
+        return contains_reference_bits(cdr(expr), ids, mask);
     return body_captures(cdr(expr), ids, mask, env);
 }
 
@@ -853,22 +903,16 @@ static var_mask assigned_in_body(unsigned body, const int64_t *ids,
             continue;
         unsigned head = car(expr);
         if (IS_ATOM(head)) {
-            int64_t kw = kw_canon(CELL_ID(head));
-            unsigned binding = lookup_silent(CELL_ID(head), env);
-            if (kw == ctx.kw_quote && binding == TOK_ERROR)
+            int form = atom_core_form(CELL_ID(head));
+            unsigned binding = walked_head_binding(CELL_ID(head), env);
+            if (form == CF_QUOTE)
                 continue;
-            if (kw == ctx.kw_set && binding == TOK_ERROR &&
-                IS_PAIR(cdr(expr)) && IS_ATOM(cadr(expr))) {
+            if (form == CF_SET && IS_PAIR(cdr(expr)) && IS_ATOM(cadr(expr)))
                 hit |= id_bits(CELL_ID(cadr(expr)), ids, open);
-                open &= ~hit;
-            }
-            if (open && binding != TOK_ERROR && IS_SYNTAX(binding)) {
-                var_mask refs = contains_reference_bits(cdr(expr), ids, open);
-                if (refs && syntax_template_scan(binding, SCAN_ASSIGN, NULL, 0)) {
-                    hit |= refs;
-                    open &= ~refs;
-                }
-            }
+            else if (binding != TOK_ERROR && IS_SYNTAX(binding) &&
+                     syntax_template_scan(binding, SCAN_ASSIGN, NULL, 0))
+                hit |= contains_reference_bits(cdr(expr), ids, open);
+            open &= ~hit;
         }
         hit |= assigned_in_body(expr, ids, open, env);
     }
@@ -906,25 +950,21 @@ static var_mask stack_unsafe_bits(unsigned body, const int64_t *ids,
 
 // The verdicts on the loops of the unit being compiled, by the cell of the
 // form. Every walk of an enclosing form asks again, so without this the work
-// would multiply with each level of nesting. A collection moves the cells,
-// and so ends the validity of all of them. The environment a verdict was
+// would multiply with each level of nesting. The environment a verdict was
 // reached in is not recorded: that of an enclosing form can differ in what a
 // macro's name means, but a wrong verdict here only costs a recompilation.
 #define LOOP_VERDICTS 1024
 static struct {
     unsigned form;
     bool in_place;
-    uint64_t unit;
-    uint64_t gc_epoch;
+    uint64_t stamp;
 } loop_verdicts[LOOP_VERDICTS];
-static uint64_t loop_verdict_unit;
 
 static bool known_loop_verdict(unsigned form, bool *in_place)
 {
     unsigned slot = form % LOOP_VERDICTS;
     if (loop_verdicts[slot].form != form ||
-        loop_verdicts[slot].unit != loop_verdict_unit ||
-        loop_verdicts[slot].gc_epoch != env_gc_epoch)
+        loop_verdicts[slot].stamp != known_forms_stamp())
         return false;
     *in_place = loop_verdicts[slot].in_place;
     return true;
@@ -935,8 +975,7 @@ static bool note_loop_verdict(unsigned form, bool in_place)
     unsigned slot = form % LOOP_VERDICTS;
     loop_verdicts[slot].form = form;
     loop_verdicts[slot].in_place = in_place;
-    loop_verdicts[slot].unit = loop_verdict_unit;
-    loop_verdicts[slot].gc_epoch = env_gc_epoch;
+    loop_verdicts[slot].stamp = known_forms_stamp();
     return in_place;
 }
 
@@ -1027,7 +1066,7 @@ static bool loop_name_escapes(unsigned expr, int64_t name, bool tail,
                 return true;
             if ((int64_t)CELL_ID(car(args)) == name ||
                 binding_names_bits(bindings, &name, 1) ||
-                !mentions_bits(body, &name, 1))
+                !contains_reference(body, name))
                 return false;
             return loop_name_escapes_body(body, name, tail, env) ||
                    !named_let_stays_in_place(expr, env);
@@ -1046,7 +1085,7 @@ static bool loop_name_escapes(unsigned expr, int64_t name, bool tail,
         return loop_name_escapes(car(cadr(args)), name, false, env) ||
                loop_name_escapes_body(cddr(args), name, false, env) ||
                loop_name_escapes_body(cdr(cadr(args)), name, tail, env) ||
-               (mentions_bits(cdr(cadr(args)), &name, 1) &&
+               (contains_reference(cdr(cadr(args)), name) &&
                 !do_stays_in_place(expr, env));
     }
     if (syntax && is_stdlib_conditional(head_id)) {
@@ -1130,47 +1169,6 @@ static bool do_stays_in_place(unsigned expr, unsigned env)
     if (!hit)
         hit = assigned_in_body(cddr(expr), ids, all, env);
     return note_loop_verdict(expr, !hit);
-}
-
-// Check if expr contains a reference to var_id (for detecting self-reference)
-static bool contains_reference(unsigned expr, int64_t var_id)
-{
-    COMPILE_STACK_GUARD(true);
-    // Spine iteratively, cars recursively, for the same reason as above.
-    for (;;) {
-        if (!expr)
-            return false;
-        if (IS_ATOM(expr))
-            return CELL_ID(expr) == var_id;
-        if (!IS_PAIR(expr))
-            return false;
-
-        // Check lambda - don't descend if var_id is shadowed by a parameter
-        if (IS_KEYWORD(car(expr), ctx.kw_lambda)) {
-            unsigned params = cadr(expr);
-            // Check if var_id is in params
-            if (IS_ATOM(params) && CELL_ID(params) == var_id)
-                return false; // Shadowed by rest param
-            if (IS_PAIR(params)) {
-                for (unsigned p = params; p; p = IS_PAIR(p) ? cdr(p) : 0) {
-                    if (IS_ATOM(p) && CELL_ID(p) == var_id)
-                        return false; // Shadowed by rest param
-                    if (IS_PAIR(p) && IS_ATOM(car(p)) &&
-                        CELL_ID(car(p)) == var_id)
-                        return false; // Shadowed by regular param
-                    if (!IS_PAIR(p))
-                        break;
-                }
-            }
-            // Check body
-            expr = cddr(expr);
-            continue;
-        }
-
-        if (contains_reference(car(expr), var_id))
-            return true;
-        expr = cdr(expr);
-    }
 }
 
 // ============================================================================
@@ -3847,10 +3845,10 @@ static bool instructions_reach_symbol(const code_object *code, unsigned from,
     return false;
 }
 
-static bool code_reaches_symbol(const code_object *code, int64_t sym,
-                                int depth)
+static bool code_reaches_symbol(const code_object *code, int64_t sym)
 {
-    if (!code || depth > 64 || code->code_len > code->code_cap ||
+    COMPILE_STACK_GUARD(true);
+    if (!code || code->code_len > code->code_cap ||
         code->children_len > code->children_cap || !code->code ||
         (code->children_len && !code->children))
         return true; // be conservative
@@ -3860,7 +3858,7 @@ static bool code_reaches_symbol(const code_object *code, int64_t sym,
     if (instructions_reach_symbol(code, 0, sym))
         return true;
     for (unsigned i = 0; i < code->children_len; i++)
-        if (code_reaches_symbol(code->children[i], sym, depth + 1))
+        if (code_reaches_symbol(code->children[i], sym))
             return true;
     return false;
 }
@@ -3905,7 +3903,7 @@ static bool children_reach_symbol(const code_object *code,
                                   unsigned children_start, int64_t sym)
 {
     for (unsigned i = children_start; i < code->children_len; i++)
-        if (code_reaches_symbol(code->children[i], sym, 0))
+        if (code_reaches_symbol(code->children[i], sym))
             return true;
     return false;
 }
@@ -6693,7 +6691,7 @@ static code_object *compile_unit(unsigned expr, unsigned name, unsigned env,
         return NULL;
     cctx->tail_levels = 0;
     procedure_name_expr = 0; // a panic may have left them set
-    loop_verdict_unit++;
+    compile_unit_count++;
     cctx->code->toplevel = true;
 
     // A unit compiled from inside another (a procedural transformer calling

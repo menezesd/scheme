@@ -51,7 +51,7 @@ enum pat_opcode {
                             // enclosing iterator so vector ellipses can nest
     PAT_VEC_ELLIPSIS_NEXT,  // If done, jump to operand; else advance
     PAT_VEC_ELLIPSIS_DONE,  // Restore the enclosing iterator saved by INIT
-    PAT_INPUT_VEC_ITER,     // Push input, set input = vec[pre_count + iter_idx]
+    PAT_INPUT_VEC_ITER,     // Push input, set input = vec[iter.pre + iter.idx - 1]
     PAT_INPUT_VECREF_END,   // Push input, set input = vec[len - 1 - operand]
 
     // Matching - compare input against expected value
@@ -65,9 +65,8 @@ enum pat_opcode {
     // Ellipsis - choice points and accumulation
     PAT_CHOICE_POINT,    // Push (input, operand) onto choice stack
     PAT_COMMIT,          // Pop choice point without backtracking (success path)
-    PAT_ELLIPSIS_SAVE,   // Save current bindings for ellipsis accumulation
-    PAT_ELLIPSIS_ACCUM,  // Append saved bindings to ellipsis lists
-    PAT_ELLIPSIS_LIST,   // Finalize: bindings[operand] = reverse(ellipsis_list[operand])
+    PAT_ELLIPSIS_ACCUM,  // Append the bindings to the lists of depth operand
+    PAT_ELLIPSIS_LIST,   // Finalize the lists accumulated at depth operand
 
     // Control flow
     PAT_JUMP,            // ip = operand
@@ -111,6 +110,7 @@ typedef struct compiled_pattern {
     pat_instruction *code;
     unsigned code_len;
     unsigned code_cap;
+    bool code_checked; // found well formed as it is now
 
     // Constant pool - literals to match (cell indices, updated by GC)
     unsigned *constants;
@@ -123,11 +123,13 @@ typedef struct compiled_pattern {
     unsigned var_cap;
 
     // What macros.c remembers about the rule's template (template_free_ids):
-    // its free identifiers, updated by GC, and the core forms (bits by CF_
-    // number) that must be unbound at the definition for them to be so.
+    // its free identifiers, updated by GC, and the special forms, as bits,
+    // that must be unbound at the definition for them to be so.
     bool free_ids_known;
     unsigned free_ids;
     uint32_t free_ids_forms;
+    // hygienize_template found no binding in the template to rename.
+    bool template_binds_nothing;
 
     // GC registry (linked list of all patterns)
     struct compiled_pattern *gc_next;

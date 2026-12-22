@@ -334,6 +334,7 @@ void pattern_emit(compiled_pattern *pat, unsigned opcode, unsigned operand)
     pat->code[pat->code_len].opcode = opcode;
     pat->code[pat->code_len].operand = operand;
     pat->code_len++;
+    pat->code_checked = false;
 }
 
 unsigned pattern_current_pos(compiled_pattern *pat)
@@ -346,6 +347,7 @@ void pattern_patch(compiled_pattern *pat, unsigned pos, unsigned value)
     if (!pat || pos >= pat->code_len)
         lisp_panic("pattern_patch: position out of bounds");
     pat->code[pos].operand = value;
+    pat->code_checked = false;
 }
 
 // ============================================================================
@@ -614,7 +616,6 @@ static const char *opcode_names[] = {
     [PAT_BIND_UNDERSCORE] = "BIND_UNDERSCORE",
     [PAT_CHOICE_POINT] = "CHOICE_POINT",
     [PAT_COMMIT] = "COMMIT",
-    [PAT_ELLIPSIS_SAVE] = "ELLIPSIS_SAVE",
     [PAT_ELLIPSIS_ACCUM] = "ELLIPSIS_ACCUM",
     [PAT_ELLIPSIS_LIST] = "ELLIPSIS_LIST",
     [PAT_JUMP] = "JUMP",
@@ -634,6 +635,7 @@ static bool pattern_jump_target_is_valid(compiled_pattern *pat,
     return target <= pat->code_len;
 }
 
+// Checked before the first match, and then again only if the code changed.
 static bool pattern_bytecode_is_well_formed(compiled_pattern *pat)
 {
     // Patterns are registry-managed.  Validate their backing-array metadata
@@ -641,6 +643,8 @@ static bool pattern_bytecode_is_well_formed(compiled_pattern *pat)
     if (!pat || !compiled_pattern_is_registered(pat) ||
         !pattern_arrays_well_formed(pat) || pat->code_len == 0)
         return false;
+    if (pat->code_checked)
+        return true;
 
     for (unsigned i = 0; i < pat->code_len; i++) {
         pat_instruction *instr = &pat->code[i];
@@ -671,6 +675,7 @@ static bool pattern_bytecode_is_well_formed(compiled_pattern *pat)
         }
     }
 
+    pat->code_checked = true;
     return true;
 }
 
@@ -744,8 +749,6 @@ static void compile_ellipsis(unsigned pattern, pattern_compile_ctx *pctx)
     // Check that we have more input
     pattern_emit(pctx->pattern, PAT_CHECK_PAIR, 0);
 
-    // Save bindings before matching element
-    pattern_emit(pctx->pattern, PAT_ELLIPSIS_SAVE, 0);
 
     // Match car(input) against element pattern
     pattern_emit(pctx->pattern, PAT_INPUT_CAR, 0);
@@ -889,8 +892,6 @@ static void compile_pattern_node(unsigned pattern, pattern_compile_ctx *pctx)
             pattern_emit(pctx->pattern, PAT_VEC_ELLIPSIS_NEXT, 0);  // Placeholder
             unsigned done_patch = pattern_current_pos(pctx->pattern) - 1;
 
-            // Save and match element
-            pattern_emit(pctx->pattern, PAT_ELLIPSIS_SAVE, 0);
             pattern_emit(pctx->pattern, PAT_INPUT_VEC_ITER, 0);
             compile_pattern_node(elem_pattern, pctx);
             pattern_emit(pctx->pattern, PAT_INPUT_POP, 0);
@@ -1262,21 +1263,15 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
 
         switch (instr->opcode) {
         case PAT_INPUT_CAR:
-            if (!IS_PAIR(state.input)) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!IS_PAIR(state.input))
+                goto mismatch;
             push_input(&state, state.input);
             state.input = car(state.input);
             break;
 
         case PAT_INPUT_CDR:
-            if (!IS_PAIR(state.input)) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!IS_PAIR(state.input))
+                goto mismatch;
             push_input(&state, state.input);
             state.input = cdr(state.input);
             break;
@@ -1290,62 +1285,46 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
 
         case PAT_INPUT_ADVANCE:
             // Advance to cdr without pushing (for ellipsis consumption)
-            if (!IS_PAIR(state.input)) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!IS_PAIR(state.input))
+                goto mismatch;
             state.input = cdr(state.input);
             break;
 
         case PAT_INPUT_VECREF:
         {
             vector_data *vd = pattern_vector_data(state.input);
-            if (!vd || instr->operand >= vd->len) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!vd || instr->operand >= vd->len)
+                goto mismatch;
             push_input(&state, state.input);
             state.input = vd->data[instr->operand];
             break;
         }
 
         case PAT_CHECK_PAIR:
-            if (!IS_PAIR(state.input)) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (!IS_PAIR(state.input))
+                goto mismatch;
             break;
 
         case PAT_CHECK_NULL:
-            if (state.input != 0) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (state.input != 0)
+                goto mismatch;
             break;
 
         case PAT_CHECK_ATOM:
-            if (!IS_ATOM(state.input)) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (!IS_ATOM(state.input))
+                goto mismatch;
             break;
 
         case PAT_CHECK_VECTOR:
-            if (!pattern_vector_data(state.input)) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (!pattern_vector_data(state.input))
+                goto mismatch;
             break;
 
         case PAT_CHECK_VECLEN:
         {
             vector_data *vd = pattern_vector_data(state.input);
-            if (!vd || vd->len != instr->operand) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (!vd || vd->len != instr->operand)
+                goto mismatch;
             break;
         }
 
@@ -1357,18 +1336,14 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
             // after the match keeps backtracking consistent: a split of an
             // ellipsis the binding check rejects is never the one chosen.
             if (!literal_matches(&state, state.input,
-                                 (int64_t)instr->operand)) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+                                 (int64_t)instr->operand))
+                goto mismatch;
             break;
 
         case PAT_MATCH_LITERAL: {
             unsigned expected = pat->constants[instr->operand];
-            if (!deep_equal(state.input, expected)) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (!deep_equal(state.input, expected))
+                goto mismatch;
             break;
         }
 
@@ -1388,10 +1363,6 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
         case PAT_COMMIT:
             if (state.choice_sp > 0)
                 commit_choice(&state);
-            break;
-
-        case PAT_ELLIPSIS_SAVE:
-            // No-op: we use current bindings directly in ELLIPSIS_ACCUM
             break;
 
         case PAT_ELLIPSIS_ACCUM: {
@@ -1487,20 +1458,16 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
             for (unsigned t = state.input; IS_PAIR(t) && pairs <= instr->operand;
                  t = cdr(t))
                 pairs++;
-            if (pairs != instr->operand) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (pairs != instr->operand)
+                goto mismatch;
             break;
         }
 
         case PAT_CHECK_VECLEN_MIN:
         {
             vector_data *vd = pattern_vector_data(state.input);
-            if (!vd || vd->len < instr->operand) {
-                if (!backtrack(&state))
-                    failed = true;
-            }
+            if (!vd || vd->len < instr->operand)
+                goto mismatch;
             break;
         }
 
@@ -1508,20 +1475,14 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
             // Setup vector ellipsis iteration
             // operand = pre_count | (post_count << 16)
             vector_data *vd = pattern_vector_data(state.input);
-            if (!vd) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!vd)
+                goto mismatch;
             unsigned pre_count = instr->operand & 0xFFFF;
             unsigned post_count = instr->operand >> 16;
             unsigned len = vd->len;
             // Validate bounds to prevent underflow
-            if (pre_count + post_count > len) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (pre_count + post_count > len)
+                goto mismatch;
             // Save the enclosing iterator: an inner vector ellipsis would
             // otherwise clobber the outer iteration and silently drop
             // elements
@@ -1548,19 +1509,13 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
 
         case PAT_INPUT_VEC_ITER: {
             // Access current ellipsis iteration element
-            // idx is incremented before access, so ranges from 1 to vec_iter_count
+            // idx is incremented before access, so it runs from 1 to iter.count
             vector_data *vd = pattern_vector_data(state.iter.vec);
-            if (!vd || state.iter.idx == 0) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!vd || state.iter.idx == 0)
+                goto mismatch;
             unsigned idx = state.iter.pre + state.iter.idx - 1;
-            if (idx >= vd->len) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (idx >= vd->len)
+                goto mismatch;
             push_input(&state, state.input);
             state.input = vd->data[idx];
             break;
@@ -1569,17 +1524,11 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
         case PAT_INPUT_VECREF_END: {
             // Access element from end of vector (operand = offset from end)
             vector_data *vd = pattern_vector_data(state.input);
-            if (!vd) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (!vd)
+                goto mismatch;
             unsigned len = vd->len;
-            if (instr->operand >= len) {
-                if (!backtrack(&state))
-                    failed = true;
-                break;
-            }
+            if (instr->operand >= len)
+                goto mismatch;
             push_input(&state, state.input);
             state.input = vd->data[len - 1 - instr->operand];
             break;
@@ -1589,6 +1538,10 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
             failed = true;
             break;
         }
+        continue;
+
+    mismatch:
+        failed = !backtrack(&state);
     }
 
     gc_unprotect(2);

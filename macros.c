@@ -90,7 +90,6 @@
 #include <string.h>
 
 // External gensym counter
-extern unsigned gensym_counter;
 
 // Generate a fresh gensym atom
 unsigned do_gensym(void)
@@ -1953,25 +1952,39 @@ static bool binding_shadows_special(int64_t sym_id, unsigned bindings)
     return is_special_form(sym_id) && is_pattern_var(sym_id, bindings);
 }
 
-// The core forms, as bits, that keyword_bound_at_definition has found unbound
-// since this was last cleared; the bit of CF_NONE, which is no form's, if it
-// gave an answer that cannot be put that way.
-static uint32_t forms_found_unbound;
-#define FORMS_NOT_REMEMBERED (UINT32_C(1) << CF_NONE)
-_Static_assert(CF_COUNT <= 32, "a core form has a bit of its own");
+// The special forms (is_special_form) as the bits of a word: the core forms by
+// their numbers, then the names that only mean something in macros.
+enum { SPECIAL_ELLIPSIS = CF_COUNT, SPECIAL_UNDERSCORE, SPECIAL_COUNT };
+_Static_assert(SPECIAL_COUNT <= 32, "a special form has a bit of its own");
+
+static int64_t special_form_id(int bit)
+{
+    return bit < CF_COUNT             ? core_form_keywords[bit]
+           : bit == SPECIAL_ELLIPSIS ? ctx.kw_ellipsis
+                                     : ctx.kw_underscore;
+}
+
+// Which special forms keyword_bound_at_definition has been asked about since
+// this was last cleared, and whether it found one bound. Core aliases, which
+// are never bound, are left out.
+static struct {
+    uint32_t asked;
+    bool bound;
+} definition_forms;
 
 static bool keyword_bound_at_definition(int64_t sym_id, unsigned closure_env)
 {
-    if (!is_special_form(sym_id))
+    if (!is_special_form(sym_id) || atom_is_core_alias(sym_id))
         return false;
+    int bit = sym_id == ctx.kw_ellipsis     ? (int)SPECIAL_ELLIPSIS
+              : sym_id == ctx.kw_underscore ? (int)SPECIAL_UNDERSCORE
+                                            : atom_core_form(sym_id);
+    definition_forms.asked |= UINT32_C(1) << bit;
     unsigned value = lookup_silent(sym_id, closure_env);
-    bool bound = value != TOK_ERROR && !IS_SYNTAX(value);
-    int form = atom_core_form(sym_id);
-    if (!bound && sym_id == core_form_keywords[form])
-        forms_found_unbound |= UINT32_C(1) << form;
-    else if (!atom_is_core_alias(sym_id))
-        forms_found_unbound |= FORMS_NOT_REMEMBERED;
-    return bound;
+    if (value == TOK_ERROR || IS_SYNTAX(value))
+        return false;
+    definition_forms.bound = true;
+    return true;
 }
 
 static bool set_form_like(unsigned expr)
@@ -4187,9 +4200,9 @@ static unsigned apply_procedural_syntax(unsigned transformer, unsigned input,
 
 // collect_free_ids for the template of the rule whose pattern is cpat, matched
 // with bindings. The answer rests on the names the pattern binds, which are
-// always the same ones, and on whether the core forms that head forms of the
+// always the same ones, and on whether the special forms heading parts of the
 // template were bound where the macro was defined, so it is remembered with
-// the pattern together with those forms.
+// the pattern, with the forms it was asked of, if none was.
 static unsigned template_free_ids(compiled_pattern *cpat, unsigned tmpl,
                                   unsigned bindings, int64_t ellipsis_id,
                                   unsigned closure_env)
@@ -4197,17 +4210,18 @@ static unsigned template_free_ids(compiled_pattern *cpat, unsigned tmpl,
     if (cpat->free_ids_known) {
         uint32_t forms = cpat->free_ids_forms;
         while (forms && !keyword_bound_at_definition(
-                            core_form_keywords[__builtin_ctz(forms)],
+                            special_form_id(__builtin_ctz(forms)),
                             closure_env))
             forms &= forms - 1;
         if (!forms)
             return cpat->free_ids;
     }
-    forms_found_unbound = 0;
+    definition_forms.asked = 0;
+    definition_forms.bound = false;
     unsigned ids =
         collect_free_ids(tmpl, bindings, 0, ellipsis_id, closure_env);
-    cpat->free_ids_known = !(forms_found_unbound & FORMS_NOT_REMEMBERED);
-    cpat->free_ids_forms = forms_found_unbound;
+    cpat->free_ids_known = !definition_forms.bound;
+    cpat->free_ids_forms = definition_forms.asked;
     cpat->free_ids = cpat->free_ids_known ? ids : 0;
     return ids;
 }
@@ -4380,10 +4394,16 @@ unsigned apply_syntax(unsigned transformer, unsigned input, unsigned use_env,
                 return TOK_ERROR;
 
             // Hygienize template: rename introduced bindings to gensyms
-            unsigned hygienic_tmpl = hygienize_template(renamed_tmpl, bindings);
+            unsigned hygienic_tmpl = renamed_tmpl;
+            if (renamed_tmpl != tmpl || !cpat->template_binds_nothing) {
+                unsigned gensyms = gensym_counter;
+                hygienic_tmpl = hygienize_template(renamed_tmpl, bindings);
+                if (hygienic_tmpl == TOK_ERROR)
+                    return TOK_ERROR;
+                if (renamed_tmpl == tmpl && gensym_counter == gensyms)
+                    cpat->template_binds_nothing = true;
+            }
             gc_protect(&hygienic_tmpl);
-            if (hygienic_tmpl == TOK_ERROR)
-                return TOK_ERROR;
             unsigned result =
                 syntax_expand(hygienic_tmpl, bindings, mark, ellipsis_id);
             gc_protect(&result);

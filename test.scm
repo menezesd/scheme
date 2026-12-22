@@ -11813,6 +11813,36 @@
 ;;; Summary
 ;;; ============================================================================
 
+;;; Source nested deeply: compiling it takes time in proportion, more or less,
+;;; whatever each level closes over or assigns
+(define (nested-source n innermost wrap)
+  (let loop ((i 0) (source innermost))
+    (if (= i n)
+        (eval (list 'lambda '(x) source) system-global-environment)
+        (loop (+ i 1) (wrap (symbol-append 'v (string->symbol (number->string i))) source)))))
+(define (nested-call-all f n)
+  (if (= n 0) f (nested-call-all (f n) (- n 1))))
+(test "nested lambdas" 11
+      (nested-call-all
+       ((nested-source 150 '(+ x v0) (lambda (v source) `(lambda (,v) ,source))) 10)
+       150))
+(test "nested lets" '(11 11 21)
+      ((nested-source 300 '(list v299 v0 (+ v0 v299 -1))
+                      (lambda (v source) `(let ((,v (+ x 1))) ,source)))
+       10))
+(test "nested lets closed over" '(12 12)
+      ((nested-source 150 '(list v149 v0)
+                      (lambda (v source)
+                        `(let ((,v x))
+                           ((lambda (set) (set (+ x 2))) (lambda (new) (set! ,v new)))
+                           ,source)))
+       10))
+(test "nested loops" 60
+      (((nested-source 60 '(lambda (hit) (hit v0))
+                       (lambda (v source)
+                         `(let next ((,v 0)) (if (< ,v 1) (next (+ ,v 1)) ,source))))
+        10)
+       (lambda (v) (* 60 v))))
 (newline)
 (display "========================================")
 (newline)
