@@ -85,6 +85,13 @@ struct let_slot_binding {
     bool assigned; // a set! reached it (the source scan predicted none)
 };
 
+// Is the expression being compiled in tail position of the procedure, not
+// just of the innermost loops compiled in place (see tail_levels)?
+static bool in_tail_position(const compile_ctx *cctx)
+{
+    return cctx->tail_levels > cctx->open_loop_count;
+}
+
 // Resolve var_id to the stack slot holding it in this body, or -1 if it
 // lives in an environment. *binding_out (if given) receives the index of the
 // let-slot binding, or -1 for a parameter.
@@ -136,7 +143,34 @@ static int find_stack_local_slot(compile_ctx *cctx, int64_t var_id)
 // environment frame, as all of them did before let slots.
 #define LET_SLOT_LIMIT 64
 
-static bool let_scope_banned(const compile_ctx *cctx, unsigned scope)
+// A let scope or loop compiled into a stack-local body is known by its path:
+// the scope around it and its number among those directly inside that one.
+// Compiling the body again, with some scope made a closure this time, leaves
+// the others what they were. (Two paths that hash alike share a ban, which
+// costs a slot.)
+struct let_scope {
+    uint64_t outer;
+    unsigned outer_children;
+};
+
+static uint64_t let_scope_enter(compile_ctx *cctx, struct let_scope *saved)
+{
+    saved->outer = cctx->let_scope;
+    saved->outer_children = ++cctx->let_scope_children;
+    cctx->let_scope = (cctx->let_scope ^ cctx->let_scope_children) *
+                          UINT64_C(0x9e3779b97f4a7c15) +
+                      1;
+    cctx->let_scope_children = 0;
+    return cctx->let_scope;
+}
+
+static void let_scope_leave(compile_ctx *cctx, const struct let_scope *saved)
+{
+    cctx->let_scope = saved->outer;
+    cctx->let_scope_children = saved->outer_children;
+}
+
+static bool let_scope_banned(const compile_ctx *cctx, uint64_t scope)
 {
     for (unsigned i = 0; i < cctx->let_scope_ban_count; i++)
         if (cctx->let_scope_bans[i] == scope)
@@ -144,10 +178,11 @@ static bool let_scope_banned(const compile_ctx *cctx, unsigned scope)
     return false;
 }
 
-// What was emitted for a let scope shows its bindings cannot all stay in
-// slots after all. Have compile_lambda compile the body again, with this
-// scope in an environment frame as before let slots.
-static void let_scope_ban(compile_ctx *cctx, unsigned scope)
+// What was emitted for a scope shows its bindings cannot all stay in slots,
+// or its loop not be compiled in place, after all. Have compile_lambda
+// compile the body again, with this scope in an environment frame or a
+// closure, as before there were slots.
+static void let_scope_ban(compile_ctx *cctx, uint64_t scope)
 {
     cctx->let_slot_retry = true;
     if (let_scope_banned(cctx, scope))
@@ -155,7 +190,7 @@ static void let_scope_ban(compile_ctx *cctx, unsigned scope)
     if (cctx->let_scope_ban_count == cctx->let_scope_ban_cap) {
         unsigned cap = cctx->let_scope_ban_cap ? cctx->let_scope_ban_cap * 2
                                                : 8;
-        unsigned *bans =
+        uint64_t *bans =
             checked_realloc_array(cctx->let_scope_bans, cap, sizeof *bans);
         if (!bans) {
             // Cannot record it: no let slots at all on the next attempt.
@@ -340,6 +375,7 @@ static void register_known_lambda(compile_ctx *cctx, unsigned var,
 
 // Forward declaration
 static bool contains_reference(unsigned expr, int64_t var_id);
+static bool body_has_define_syntax(unsigned exprs, unsigned env);
 static unsigned is_internal_define(unsigned expr, unsigned env);
 static bool is_keyword_shadowed(int64_t kw, unsigned env);
 
@@ -398,6 +434,8 @@ typedef uint64_t var_mask;
 static var_mask body_captures(unsigned body, const int64_t *ids,
                               var_mask mask, unsigned env);
 static bool formals_bind(unsigned formals, int64_t sym);
+static bool named_let_stays_in_place(unsigned expr, unsigned env);
+static bool do_stays_in_place(unsigned expr, unsigned env);
 
 // The standard library's do: not a core form, so it has no cached keyword.
 static int64_t do_keyword_id(void)
@@ -406,6 +444,18 @@ static int64_t do_keyword_id(void)
     if (!id)
         id = intern("do"); // the atom table only; no cell is allocated
     return id;
+}
+
+// case, when and unless are macros too, whose last form is a tail position.
+static bool is_stdlib_conditional(int64_t id)
+{
+    static int64_t ids[3];
+    if (!ids[0]) {
+        ids[1] = intern("when");
+        ids[2] = intern("unless");
+        ids[0] = intern("case");
+    }
+    return id == ids[0] || id == ids[1] || id == ids[2];
 }
 
 // ((lambda formals body ...) arg ...) in a shape compile_call inlines: the
@@ -648,6 +698,16 @@ static var_mask binding_names_bits(unsigned bindings, const int64_t *ids,
 static var_mask binding_inits_capture(unsigned bindings, const int64_t *ids,
                                       var_mask mask, unsigned env);
 
+// What the steps, test, results and commands of a well-formed do capture.
+static var_mask do_loop_captures(unsigned expr, const int64_t *ids,
+                                 var_mask mask, unsigned env)
+{
+    var_mask hit = 0;
+    for (unsigned b = cadr(expr); IS_PAIR(b); b = cdr(b))
+        hit |= body_captures(cddr(car(b)), ids, mask & ~hit, env);
+    return hit | body_captures(cddr(expr), ids, mask & ~hit, env);
+}
+
 // The members of mask that evaluating the form expr might capture in a
 // closure it creates. A reference by itself is not a capture.
 static var_mask form_captures(unsigned expr, const int64_t *ids,
@@ -710,19 +770,23 @@ static var_mask form_captures(unsigned expr, const int64_t *ids,
             var_mask rest = mask & ~hit &
                             ~id_bits(CELL_ID(second), ids, mask) &
                             ~binding_names_bits(bindings, ids, mask);
+            if (named_let_stays_in_place(expr, env))
+                return hit | body_captures(cdddr(expr), ids, rest, env);
             return hit | contains_reference_bits(cdddr(expr), ids, rest);
         }
         var_mask hit = binding_inits_capture(second, ids, mask, env);
         return hit | body_captures(cddr(expr), ids, mask & ~hit, env);
     }
     // (do ((var init step ...) ...) (test expr ...) command ...): the inits
-    // run outside the loop's closure, everything else inside it.
+    // run outside the loop's closure, if it is one, everything else inside.
     if ((unbound || syntax) && head_id == do_keyword_id() &&
         IS_PAIR(cdr(expr))) {
         unsigned bindings = cadr(expr);
         var_mask hit = binding_inits_capture(bindings, ids, mask, env);
         var_mask rest =
             mask & ~hit & ~binding_names_bits(bindings, ids, mask);
+        if (do_stays_in_place(expr, env))
+            return hit | do_loop_captures(expr, ids, rest, env);
         for (unsigned b = bindings; IS_PAIR(b); b = cdr(b))
             if (IS_PAIR(car(b)) && IS_PAIR(cdr(car(b))))
                 hit |= contains_reference_bits(cddr(car(b)), ids,
@@ -820,6 +884,215 @@ static var_mask stack_unsafe_bits(unsigned body, const int64_t *ids,
     if (assignments && hit != mask)
         hit |= assigned_in_body(body, ids, mask & ~hit, env);
     return hit;
+}
+
+// ============================================================================
+// Loops compiled in place
+// ============================================================================
+//
+// A named let, a do, or a letrec of one lambda whose body calls it, is by
+// definition a closure that is called and calls itself. When its name is
+// only ever called, in tail position of its body and with the right number
+// of arguments, it is a loop: inside a stack-local body its variables take
+// let slots, its body is compiled where it stands, and a call to it assigns
+// the slots and jumps back (compile_loop_in_place, compile_loop_call). The
+// variables around it then need not be captured, and stay in slots too.
+//
+// This too is predicted from the source, for the walks above, and checked
+// against the code emitted.
+
+// Loops nested deeper than this inside one another stay closures: each level
+// is walked once for every level around it.
+#define LOOP_NEST_LIMIT 6
+static unsigned loop_nesting;
+
+// Does expr, itself in tail position of the loop's body or not, use the
+// loop's name in any way but calling it from tail position? Unknown macros
+// are given the benefit of the doubt.
+static bool loop_name_escapes(unsigned expr, int64_t name, bool tail,
+                              unsigned env);
+
+// The same for a body, whose last form is in tail position if it is.
+static bool loop_name_escapes_body(unsigned body, int64_t name, bool tail,
+                                   unsigned env)
+{
+    for (unsigned e = body; e; e = cdr(e)) {
+        if (!IS_PAIR(e))
+            return contains_reference(e, name);
+        if (loop_name_escapes(car(e), name, tail && !cdr(e), env))
+            return true;
+    }
+    return false;
+}
+
+static bool loop_name_escapes_inits(unsigned bindings, int64_t name,
+                                    unsigned env)
+{
+    for (unsigned b = bindings; IS_PAIR(b); b = cdr(b))
+        if (IS_PAIR(car(b)) &&
+            loop_name_escapes_body(cdr(car(b)), name, false, env))
+            return true;
+    return false;
+}
+
+static bool loop_name_escapes(unsigned expr, int64_t name, bool tail,
+                              unsigned env)
+{
+    COMPILE_STACK_GUARD(true);
+    if (!mentions_bits(expr, &name, 1))
+        return false;
+    if (!IS_PAIR(expr))
+        return true;
+    unsigned head = car(expr), args = cdr(expr);
+    if (!IS_ATOM(head)) {
+        unsigned formals = 0, fn_body = 0;
+        if (!inlined_lambda_application(expr, env, &formals, &fn_body))
+            return loop_name_escapes_body(expr, name, false, env);
+        return loop_name_escapes_body(args, name, false, env) ||
+               (!formals_bind(formals, name) &&
+                loop_name_escapes_body(fn_body, name, tail, env));
+    }
+
+    int64_t head_id = CELL_ID(head);
+    if (head_id == name)
+        return !tail || loop_name_escapes_body(args, name, false, env);
+    unsigned binding = lookup_silent(head_id, env);
+    bool syntax = binding != TOK_ERROR && IS_SYNTAX(binding);
+    if ((binding != TOK_ERROR && !syntax) || !IS_PAIR(args))
+        return loop_name_escapes_body(args, name, false, env);
+
+    int64_t kw = kw_canon(head_id);
+    if (kw == ctx.kw_quote)
+        return false;
+    if (kw == ctx.kw_lambda || kw == ctx.kw_define)
+        return contains_reference(expr, name);
+    if (kw == ctx.kw_begin || kw == ctx.kw_and || kw == ctx.kw_or)
+        return loop_name_escapes_body(args, name, tail, env);
+    if (kw == ctx.kw_if)
+        return loop_name_escapes(car(args), name, false, env) ||
+               !IS_PAIR(cdr(args)) ||
+               loop_name_escapes(cadr(args), name, tail, env) ||
+               loop_name_escapes_body(cddr(args), name, tail, env);
+    if (kw == ctx.kw_cond) {
+        for (unsigned c = args; IS_PAIR(c); c = cdr(c)) {
+            if (!IS_PAIR(car(c)))
+                return true;
+            if (loop_name_escapes(car(car(c)), name, false, env) ||
+                loop_name_escapes_body(cdr(car(c)), name, tail, env))
+                return true;
+        }
+        return false;
+    }
+    if (kw == ctx.kw_let || kw == ctx.kw_letstar || kw == ctx.kw_letrec) {
+        if (!IS_PAIR(cdr(args)))
+            return true;
+        if (kw == ctx.kw_let && IS_ATOM(car(args))) {
+            // From an inner loop's body, only if that is in place itself.
+            unsigned bindings = cadr(args), body = cddr(args);
+            if (loop_name_escapes_inits(bindings, name, env))
+                return true;
+            if ((int64_t)CELL_ID(car(args)) == name ||
+                binding_names_bits(bindings, &name, 1) ||
+                !mentions_bits(body, &name, 1))
+                return false;
+            return loop_name_escapes_body(body, name, tail, env) ||
+                   !named_let_stays_in_place(expr, env);
+        }
+        return loop_name_escapes_inits(car(args), name, env) ||
+               (!binding_names_bits(car(args), &name, 1) &&
+                loop_name_escapes_body(cdr(args), name, tail, env));
+    }
+    if (head_id == do_keyword_id()) {
+        if (!IS_PAIR(cdr(args)) || !IS_PAIR(cadr(args)))
+            return true;
+        if (loop_name_escapes_inits(car(args), name, env))
+            return true;
+        if (binding_names_bits(car(args), &name, 1))
+            return false;
+        return loop_name_escapes(car(cadr(args)), name, false, env) ||
+               loop_name_escapes_body(cddr(args), name, false, env) ||
+               loop_name_escapes_body(cdr(cadr(args)), name, tail, env) ||
+               (mentions_bits(cdr(cadr(args)), &name, 1) &&
+                !do_stays_in_place(expr, env));
+    }
+    if (syntax && is_stdlib_conditional(head_id)) {
+        if (loop_name_escapes(car(args), name, false, env))
+            return true;
+        if (kw_canon(head_id) != intern("case"))
+            return loop_name_escapes_body(cdr(args), name, tail, env);
+        for (unsigned c = cdr(args); IS_PAIR(c); c = cdr(c))
+            if (!IS_PAIR(car(c)) ||
+                loop_name_escapes_body(cdr(car(c)), name, tail, env))
+                return true;
+        return false;
+    }
+    return syntax ? false : loop_name_escapes_body(args, name, false, env);
+}
+
+// Can body, with the loop's n variables ids, be compiled in place, going by
+// its definitions and by what it captures or assigns?
+static bool loop_body_stays_in_place(unsigned body, unsigned env)
+{
+    return IS_PAIR(body) && !body_defines_internally(body, env) &&
+           !body_has_define_syntax(body, env);
+}
+
+static bool loop_stays_in_place(int64_t name, const int64_t *ids, unsigned n,
+                                unsigned body, unsigned env)
+{
+    if (loop_nesting >= LOOP_NEST_LIMIT ||
+        !loop_body_stays_in_place(body, env))
+        return false;
+    loop_nesting++;
+    bool in_place = (id_bits(name, ids, var_mask_all(n)) != 0 ||
+                     !loop_name_escapes_body(body, name, true, env)) &&
+                    !stack_unsafe_bits(body, ids, n, true, env);
+    loop_nesting--;
+    return in_place;
+}
+
+// The variables of a let-style binding list into ids[VAR_MASK_BITS]; false
+// if there are more, or it is something else.
+static bool loop_binding_ids(unsigned bindings, int64_t *ids, unsigned *n)
+{
+    for (*n = 0; bindings; bindings = cdr(bindings)) {
+        if (!IS_PAIR(bindings) || !IS_PAIR(car(bindings)) ||
+            !IS_ATOM(car(car(bindings))) || !IS_PAIR(cdr(car(bindings))) ||
+            *n == VAR_MASK_BITS)
+            return false;
+        ids[(*n)++] = CELL_ID(car(car(bindings)));
+    }
+    return true;
+}
+
+// expr is (let name . rest) with name an identifier.
+static bool named_let_stays_in_place(unsigned expr, unsigned env)
+{
+    int64_t ids[VAR_MASK_BITS];
+    unsigned n;
+    return IS_PAIR(cddr(expr)) && loop_binding_ids(caddr(expr), ids, &n) &&
+           loop_stays_in_place(CELL_ID(cadr(expr)), ids, n, cdddr(expr), env);
+}
+
+// expr is (do . rest). Its name is out of the program's reach.
+static bool do_stays_in_place(unsigned expr, unsigned env)
+{
+    int64_t ids[VAR_MASK_BITS];
+    unsigned n;
+    if (loop_nesting >= LOOP_NEST_LIMIT || !IS_PAIR(cdr(expr)) ||
+        !loop_binding_ids(cadr(expr), ids, &n) || !IS_PAIR(cddr(expr)) ||
+        !IS_PAIR(caddr(expr)) ||
+        !loop_body_stays_in_place(cddr(expr), env))
+        return false;
+    loop_nesting++;
+    var_mask all = var_mask_all(n);
+    var_mask hit = do_loop_captures(expr, ids, all, env);
+    for (unsigned b = cadr(expr); b && !hit; b = cdr(b))
+        hit = assigned_in_body(cddr(car(b)), ids, all, env);
+    if (!hit)
+        hit = assigned_in_body(cddr(expr), ids, all, env);
+    loop_nesting--;
+    return !hit;
 }
 
 // Check if expr contains a reference to var_id (for detecting self-reference)
@@ -929,7 +1202,7 @@ static compile_ctx *cctx_new(compile_ctx *parent, unsigned env)
     cctx->env = env;
     cctx->immutable_base = parent ? parent->immutable_base
                                   : compile_base_is_immutable(env);
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     cctx->loop_var_id = -1;
     cctx->num_locals = -1;
     // Inherit known_lambdas from parent (they're still in scope)
@@ -3023,18 +3296,18 @@ static compile_result compile_if(unsigned expr, compile_ctx *cctx)
     if (!syntax_arity_checked(expr, 2, 3, "if"))
         return emit_syntax_error(cctx, "if: invalid syntax");
 
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
     unsigned saved_pos = cctx->code->code_len;
 
     // Compile test (not in tail position)
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     compile_result test_result = compile_expr_internal(cadr(expr), cctx);
 
     // Branch folding: if test is constant, only compile one branch
     if (test_result.is_const) {
         // Rewind - don't need the test bytecode
         code_truncate(cctx->code, saved_pos, cctx->code->children_len);
-        cctx->tail_position = tail;
+        cctx->tail_levels = tail;
 
         if (IS_TRUTHY(test_result.value)) {
             // Test is truthy - compile only then branch
@@ -3057,7 +3330,7 @@ static compile_result compile_if(unsigned expr, compile_ctx *cctx)
     unsigned else_jump = emit_jump(cctx, OP_JUMPIFNOT);
 
     // Compile then branch
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     compile_result then_result = compile_expr_internal(caddr(expr), cctx);
     cctx->env = branch_env;
 
@@ -3066,7 +3339,7 @@ static compile_result compile_if(unsigned expr, compile_ctx *cctx)
 
     // Compile else branch
     patch_jump(cctx, else_jump);
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     compile_result else_result;
     if (cdddr(expr)) {
         else_result = compile_expr_internal(cadddr(expr), cctx);
@@ -3379,7 +3652,7 @@ static bool trmc_scan_tail(unsigned expr, compile_ctx *cctx,
             }
             if (kw == ctx.kw_and || kw == ctx.kw_or) {
                 // Only the last operand is in tail position - compile_and_or
-                // sets tail_position = tail && is_last - so a site can only
+                // keeps the tail levels for the last only - so a site can only
                 // appear there.
                 unsigned e = cdr(expr);
                 if (!IS_PAIR(e))
@@ -3507,17 +3780,11 @@ static bool formals_bind(unsigned formals, int64_t sym)
     return false;
 }
 
-static bool code_reaches_symbol(const code_object *code, int64_t sym,
-                                int depth)
+// The same of the instructions from `from` on, closures made there aside.
+static bool instructions_reach_symbol(const code_object *code, unsigned from,
+                                      int64_t sym)
 {
-    if (!code || depth > 64 || code->code_len > code->code_cap ||
-        code->children_len > code->children_cap || !code->code ||
-        (code->children_len && !code->children))
-        return true; // be conservative
-    if (code->params < code->const_len &&
-        formals_bind(code->constants[code->params], sym))
-        return false;
-    for (unsigned ip = 0; ip < code->code_len;) {
+    for (unsigned ip = from; ip < code->code_len;) {
         unsigned op = code->code[ip];
         unsigned size = instruction_size(op);
         if (size == 0 || size > code->code_len - ip)
@@ -3539,6 +3806,21 @@ static bool code_reaches_symbol(const code_object *code, int64_t sym,
         }
         ip += size;
     }
+    return false;
+}
+
+static bool code_reaches_symbol(const code_object *code, int64_t sym,
+                                int depth)
+{
+    if (!code || depth > 64 || code->code_len > code->code_cap ||
+        code->children_len > code->children_cap || !code->code ||
+        (code->children_len && !code->children))
+        return true; // be conservative
+    if (code->params < code->const_len &&
+        formals_bind(code->constants[code->params], sym))
+        return false;
+    if (instructions_reach_symbol(code, 0, sym))
+        return true;
     for (unsigned i = 0; i < code->children_len; i++)
         if (code_reaches_symbol(code->children[i], sym, depth + 1))
             return true;
@@ -3753,7 +4035,7 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
         emit(cctx, OP_HALT);
         return dynamic_result();
     }
-    lambda_cctx->tail_position = true;
+    lambda_cctx->tail_levels = 1;
 
     // Pick up loop info staged by an enclosing letrec. Only the letrec
     // binding's own lambda may take it (loop_pending); lambdas nested inside
@@ -3830,10 +4112,11 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
         lambda_cctx->env = body_env;
         lambda_cctx->known_lambdas = body_known;
         lambda_cctx->env_depth = 0;
-        lambda_cctx->tail_position = true;
+        lambda_cctx->tail_levels = 1;
         lambda_cctx->locals_assigned = false;
         lambda_cctx->let_slot_retry = false;
-        lambda_cctx->let_scope_counter = 0;
+        lambda_cctx->let_scope = 0;
+        lambda_cctx->let_scope_children = 0;
         lambda_cctx->let_binding_count = 0;
 
         // Tail recursion modulo cons. Decided before the body is compiled,
@@ -3874,10 +4157,11 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
         compile_body(body, lambda_cctx);
 
         if (lambda_cctx->let_slot_retry) {
-            // A let scope needs an environment frame after all; its ordinal
-            // is now banned. Ordinals are stable between attempts (the same
-            // source compiles in the same order), but give up on let slots
-            // for this body rather than loop if they somehow are not.
+            // A let scope needs an environment frame after all, or a loop a
+            // closure, and is now banned. Its path is the same in the next
+            // attempt (the same source compiles in the same order), but give
+            // up on let slots for this body rather than loop if it somehow
+            // is not.
             if (++let_attempts >= 4 || !lambda_cctx->let_slots) {
                 lambda_cctx->let_slots = false;
                 lambda_cctx->let_scope_ban_count = 0;
@@ -4304,13 +4588,13 @@ static compile_result compile_begin(unsigned exprs, compile_ctx *cctx)
     if (body_scope && internal_defs)
         emit_unassigned_prebinds(cctx, exprs, internal_defs, scan_env);
 
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
     compile_result result = dynamic_result();
     bool had_prior_expr = false;
 
     while (exprs) {
         bool is_last = !cdr(exprs);
-        cctx->tail_position = tail && is_last;
+        cctx->tail_levels = is_last ? tail : 0;
 
         result = compile_expr_internal(car(exprs), cctx);
 
@@ -4373,8 +4657,8 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     gc_protect(&params);
     gc_protect(&args);
     unsigned argc = let_bindings_split(bindings, &params, &args);
-    bool tail = cctx->tail_position;
-    cctx->tail_position = false;
+    unsigned tail = cctx->tail_levels;
+    cctx->tail_levels = 0;
 
     unsigned a = args;
     gc_protect(&a);
@@ -4408,7 +4692,7 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     emit2(cctx, OP_CALL, argc);
 
     cctx->env = saved_env;
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     emit_popenv(cctx);
 
     return dynamic_result();
@@ -4437,10 +4721,10 @@ static compile_result compile_let(unsigned expr, compile_ctx *cctx)
     unsigned count = 0;
     FORLIST(b, bindings) { count++; }
 
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
 
     // Compile all values first (in current environment)
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     unsigned bind_cursor = bindings;
     gc_protect(&bind_cursor);
     while (bind_cursor) {
@@ -4504,7 +4788,7 @@ static compile_result compile_let(unsigned expr, compile_ctx *cctx)
     gc_unprotect(1);
 
     // Compile body in the same tail context as the let expression.
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     compile_result result = compile_body(body, cctx);
 
     // Restore compile-time environment and known_lambdas
@@ -4542,11 +4826,11 @@ static compile_result compile_letstar(unsigned expr, compile_ctx *cctx)
     unsigned saved_env = cctx->env;
     gc_protect(&saved_env);
 
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
 
     // Compile and define each binding sequentially
     // Each binding extends the compile-time environment for subsequent bindings
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     unsigned b = bindings;
     gc_protect(&b);
     for (; b; b = cdr(b)) {
@@ -4562,7 +4846,7 @@ static compile_result compile_letstar(unsigned expr, compile_ctx *cctx)
     gc_unprotect(1);
 
     // Compile body in the same tail context as the let* expression.
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     compile_body(body, cctx);
 
     // Restore compile-time environment
@@ -4575,6 +4859,12 @@ static compile_result compile_letstar(unsigned expr, compile_ctx *cctx)
 }
 
 // (letrec ((var val) ...) body...)
+static bool single_lambda_letrec(unsigned expr, unsigned env, unsigned *name,
+                                 unsigned *lambda, unsigned *body);
+static bool compile_loop_in_place(unsigned name, unsigned lambda,
+                                  unsigned args, bool name_in_args,
+                                  compile_ctx *cctx);
+
 static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
 {
     if (!syntax_arity_checked(expr, 2, UINT_MAX, "letrec"))
@@ -4585,6 +4875,16 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
     if (!binding_list_valid(bindings, "letrec") ||
         !list_length_checked(body, NULL, "letrec"))
         return emit_syntax_error(cctx, "letrec: invalid syntax");
+
+    // (letrec ((name (lambda ...))) (name arg ...)): what do becomes.
+    unsigned loop_name, loop_lambda, loop_call;
+    if (single_lambda_letrec(expr, cctx->env, &loop_name, &loop_lambda,
+                             &loop_call) &&
+        IS_PAIR(loop_call) && IS_ATOM(car(loop_call)) &&
+        CELL_ID(car(loop_call)) == CELL_ID(loop_name) &&
+        compile_loop_in_place(loop_name, loop_lambda, cdr(loop_call), true,
+                              cctx))
+        return dynamic_result();
 
     GC_GUARD;
     gc_protect(&bindings);
@@ -4617,7 +4917,7 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
     cctx->env = extend_compile_env(cctx->env, bindings);
 
     // Save tail position from enclosing context
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
 
     // Detect loop pattern: single binding of form (loop (lambda (params) body))
     // Pass loop info to the lambda compiler so recursive tail calls become SET+JUMP
@@ -4671,7 +4971,7 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
     }
 
     // Second pass: compile values and set variables
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     // Temporarily set loop info so compile_lambda can pick it up
     int64_t saved_loop_var = cctx->loop_var_id;
     unsigned saved_loop_params = cctx->loop_params;
@@ -4702,7 +5002,7 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
     emit(cctx, OP_LETREC_DONE);
 
     // Compile body with correct tail position from enclosing context
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     compile_body(body, cctx);
 
     // Restore compile-time environment
@@ -4739,7 +5039,7 @@ static compile_result compile_and_or(unsigned expr, compile_ctx *cctx,
     unsigned expr_count = 0;
     FORLIST(a, args) { expr_count++; }
 
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
     unsigned saved_pos = cctx->code->code_len;
 
     // Dynamically allocate jump array
@@ -4756,7 +5056,7 @@ static compile_result compile_and_or(unsigned expr, compile_ctx *cctx,
 
     while (args) {
         bool is_last = !cdr(args);
-        cctx->tail_position = tail && is_last;
+        cctx->tail_levels = is_last ? tail : 0;
 
         unsigned expr_saved_pos = cctx->code->code_len;
         compile_result result = compile_expr_internal(car(args), cctx);
@@ -4855,7 +5155,7 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
     unsigned clause_count = 0;
     FORLIST(c, clauses) { clause_count++; }
 
-    bool tail = cctx->tail_position;
+    unsigned tail = cctx->tail_levels;
 
     // Dynamically allocate end jump array
     unsigned *end_jumps = checked_malloc_array(clause_count, sizeof(unsigned));
@@ -4880,7 +5180,7 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
 
         // Check for else clause
         if (macros_identifier_is_core(test, cctx->env, CF_ELSE)) {
-            cctx->tail_position = tail;
+            cctx->tail_levels = tail;
             if (conseq) {
                 compile_begin(conseq, cctx);
             } else {
@@ -4893,7 +5193,7 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
         }
 
         // Compile test
-        cctx->tail_position = false;
+        cctx->tail_levels = 0;
         unsigned test_saved_pos = cctx->code->code_len;
         compile_result test_result = compile_expr_internal(test, cctx);
         if (test_result.is_const) {
@@ -4904,7 +5204,7 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
                 continue;
             }
 
-            cctx->tail_position = tail;
+            cctx->tail_levels = tail;
             bool is_arrow = conseq &&
                 macros_identifier_is_core(car(conseq), cctx->env, CF_ARROW);
             if (is_arrow) {
@@ -4912,11 +5212,11 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
                       code_add_const(cctx->code, test_result.value));
                 unsigned receiver_expr = cadr(conseq);
                 gc_protect(&receiver_expr);
-                cctx->tail_position = false;
+                cctx->tail_levels = 0;
                 compile_expr_internal(receiver_expr, cctx);
-                cctx->tail_position = tail;
+                cctx->tail_levels = tail;
                 gc_unprotect(1);
-                emit2(cctx, trmc_call_opcode(cctx, tail), 1);
+                emit2(cctx, trmc_call_opcode(cctx, in_tail_position(cctx)), 1);
             } else if (conseq) {
                 compile_begin(conseq, cctx);
             } else {
@@ -4948,19 +5248,19 @@ static compile_result compile_cond(unsigned expr, compile_ctx *cctx)
         }
 
         // Compile consequence
-        cctx->tail_position = tail;
+        cctx->tail_levels = tail;
         if (is_arrow) {
             // (test => receiver) syntax
             // Stack has: test-value (from DUP)
             unsigned receiver_expr = cadr(conseq);
             gc_protect(&receiver_expr);
-            cctx->tail_position = false;
+            cctx->tail_levels = 0;
             compile_expr_internal(receiver_expr, cctx);
-            cctx->tail_position = tail;
+            cctx->tail_levels = tail;
             gc_unprotect(1);
             // Stack has: test-value receiver
             // CALL pops fn first, then args - already in correct order
-            emit2(cctx, trmc_call_opcode(cctx, tail), 1);
+            emit2(cctx, trmc_call_opcode(cctx, in_tail_position(cctx)), 1);
         } else if (conseq) {
             // Normal consequent - compile expressions
             compile_begin(conseq, cctx);
@@ -5030,7 +5330,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         unsigned lambda_expr = alloc_cons(lambda_atom, lambda_args);
         gc_protect(&lambda_expr);
 
-        cctx->tail_position = false;
+        cctx->tail_levels = 0;
         compile_named_value(lambda_expr, name, cctx);
         env_note_primitive_define(CELL_ID(name));
         emit2(cctx, OP_DEFINE, CELL_ID(name));
@@ -5044,7 +5344,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         // (define var expr)
         GC_GUARD;
         gc_protect(&second);
-        cctx->tail_position = false;
+        cctx->tail_levels = 0;
         compile_named_value(caddr(expr), second, cctx);
         // Covers guards for the name compiled before this runs, too: the
         // VM's OP_DEFINE leaves guards alone (env.h).
@@ -5073,7 +5373,7 @@ static compile_result compile_set(unsigned expr, compile_ctx *cctx)
     gc_protect(&var);
     gc_protect(&val_expr);
 
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     compile_expr_internal(val_expr, cctx);
 
     // Use LOCAL_SET if variable is a stack local (and not shadowed)
@@ -5107,11 +5407,12 @@ static void emit_self_call_loop(unsigned fn, unsigned args, compile_ctx *cctx)
     GC_GUARD;
     gc_protect(&fn);
     gc_protect(&args);
-    cctx->tail_position = false;
+    unsigned tail = cctx->tail_levels;
+    cctx->tail_levels = 0;
     for (; args; args = cdr(args))
         compile_expr_internal(car(args), cctx);
     compile_expr_internal(fn, cctx);
-    cctx->tail_position = true;
+    cctx->tail_levels = tail;
 
     if (cctx->code->use_locals) {
         emit(cctx, OP_RECURSE);
@@ -5253,12 +5554,12 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
     GC_GUARD;
     gc_protect(&fn_expr);
     gc_protect(&args);
-    bool tail = cctx->tail_position;
+    bool tail = in_tail_position(cctx);
     // An integrated primitive (env.h) is as fixed as an immutable binding.
     bool immutable = (cctx->immutable_base &&
                       env_binding_is_immutable(CELL_ID(fn_expr), cctx->env)) ||
                      env_reference_integrated(CELL_ID(fn_expr), cctx->env);
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     unsigned saved_pos = cctx->code->code_len;
     // The operands' results, kept for folding (up to 256 of them) and for
     // emit_unary_arithmetic. Small calls use the array in this frame, which
@@ -5354,10 +5655,10 @@ static compile_result compile_general_call(unsigned fn_expr, unsigned args,
 {
     GC_GUARD;
     gc_protect(&fn_expr);
-    bool tail = cctx->tail_position;
+    bool tail = in_tail_position(cctx);
 
     // Compile arguments first (left to right)
-    cctx->tail_position = false;
+    cctx->tail_levels = 0;
     unsigned a = args;
     gc_protect(&a);
     while (a) {
@@ -5468,8 +5769,8 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     gc_protect(&rest_param);
 
     // Save tail position before compiling arguments
-    bool tail = cctx->tail_position;
-    cctx->tail_position = false;
+    unsigned tail = cctx->tail_levels;
+    cctx->tail_levels = 0;
 
     // Compile fixed arguments first
     unsigned args_remaining = args;
@@ -5575,12 +5876,14 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     // needs a frame if its body defines anything, or if any binding
     // must stay in one; a scope with none pushes nothing, which also
     // keeps the loop optimization's self calls at env_depth 0.
-    unsigned scope = 0;
+    uint64_t scope = 0;
+    struct let_scope outer_scope = {0, 0};
+    bool in_scope = cctx->let_slots;
     bool frameless = false;
     unsigned saved_slot_next = cctx->let_slot_next;
     unsigned saved_binding_count = cctx->let_binding_count;
-    if (cctx->let_slots) {
-        scope = cctx->let_scope_counter++;
+    if (in_scope) {
+        scope = let_scope_enter(cctx, &outer_scope);
         frameless = !let_scope_banned(cctx, scope) &&
                     !body_defines_internally(lambda_body, cctx->env) &&
                     !body_has_define_syntax(lambda_body, cctx->env);
@@ -5676,7 +5979,7 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
             p = cdr(p);
         }
     }
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     unsigned body_code_start = cctx->code->code_len;
     unsigned body_children_start = cctx->code->children_len;
     compile_body(lambda_body, cctx);
@@ -5705,6 +6008,8 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
         if (unsafe)
             let_scope_ban(cctx, scope);
     }
+    if (in_scope)
+        let_scope_leave(cctx, &outer_scope);
     cctx->let_binding_count = saved_binding_count;
     cctx->let_slot_next = saved_slot_next;
     free(param_ids);
@@ -5719,6 +6024,189 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
         emit_popenv(cctx);
 
     *result = dynamic_result();
+    return true;
+}
+
+// A loop being compiled in place, linked from the innermost outwards.
+struct open_loop {
+    struct open_loop *outer;
+    int64_t name;
+    unsigned name_frame; // position of the compile-env frame binding name
+    unsigned arity;
+    unsigned first_slot; // of its variables, in order
+    unsigned start;      // ip its calls jump to
+    unsigned env_depth;  // environment frames pushed at start
+};
+
+// (let name ((var arg) ...) body ...), given as name, (lambda (var ...)
+// body ...) and the args; name_in_args if they are in the scope of name.
+// Compiled in place if it is a loop (see "Loops compiled in place" above);
+// otherwise false, with nothing compiled.
+static bool compile_loop_in_place(unsigned name, unsigned lambda,
+                                  unsigned args, bool name_in_args,
+                                  compile_ctx *cctx)
+{
+    if (!cctx->let_slots || !IS_PAIR(cdr(lambda)))
+        return false;
+    unsigned formals = cadr(lambda), body = cddr(lambda);
+    int64_t ids[VAR_MASK_BITS];
+    unsigned arity, rest, argc;
+    if (!lambda_params_validate(formals, &arity, &rest) || rest ||
+        !list_length_checked(args, &argc, "application") || argc != arity ||
+        arity > VAR_MASK_BITS ||
+        cctx->let_slot_next + arity > LET_SLOT_LIMIT)
+        return false;
+    unsigned n = 0;
+    for (unsigned p = formals; p; p = cdr(p))
+        ids[n++] = CELL_ID(car(p));
+
+    struct let_scope outer_scope;
+    uint64_t scope = let_scope_enter(cctx, &outer_scope);
+    if (let_scope_banned(cctx, scope) || !proper_list_silent(body) ||
+        (name_in_args &&
+         loop_name_escapes_body(args, CELL_ID(name), false, cctx->env)) ||
+        !loop_stays_in_place(CELL_ID(name), ids, n, body, cctx->env)) {
+        let_scope_leave(cctx, &outer_scope);
+        return false;
+    }
+
+    GC_GUARD;
+    gc_protect(&name);
+    gc_protect(&formals);
+    gc_protect(&body);
+    gc_protect(&args);
+    unsigned saved_env = cctx->env;
+    gc_protect(&saved_env);
+    unsigned saved_slot_next = cctx->let_slot_next;
+    unsigned saved_binding_count = cctx->let_binding_count;
+    unsigned tail = cctx->tail_levels;
+    unsigned code_start = cctx->code->code_len;
+    unsigned children_start = cctx->code->children_len;
+
+    cctx->tail_levels = 0;
+    for (; args; args = cdr(args))
+        compile_expr_internal(car(args), cctx);
+    if (!name_in_args) {
+        code_start = cctx->code->code_len;
+        children_start = cctx->code->children_len;
+    }
+    cctx->env = extend_compile_env_with_binding(cctx->env, name);
+    unsigned name_frame = compile_env_length(cctx->env);
+    cctx->env = extend_compile_env_with_names(cctx->env, formals);
+    bool fits = true;
+    for (unsigned k = 0; k < arity; k++)
+        fits = let_binding_push(cctx, name_frame + 1, ids[k],
+                                cctx->let_slot_next++) &&
+               fits;
+    if (cctx->let_slot_next > cctx->let_slot_max)
+        cctx->let_slot_max = cctx->let_slot_next;
+    for (unsigned k = arity; k-- > 0;)
+        emit2(cctx, OP_LOCAL_SET_VOID, saved_slot_next + k);
+
+    struct open_loop loop = {
+        cctx->open_loop, CELL_ID(name),          name_frame,     arity,
+        saved_slot_next, cctx->code->code_len, cctx->env_depth};
+    cctx->open_loop = &loop;
+    cctx->open_loop_count++;
+    cctx->tail_levels = tail + 1;
+    compile_body(body, cctx);
+    cctx->tail_levels = tail;
+    cctx->open_loop_count--;
+    cctx->open_loop = loop.outer;
+
+    // Check the predictions against what was emitted, as for a let scope:
+    // a use of the name other than the calls compiled to jumps looks it up.
+    bool unsafe = !fits ||
+                  code_defines_outside_own_frames(cctx->code, loop.start) ||
+                  instructions_reach_symbol(cctx->code, code_start,
+                                            loop.name) ||
+                  children_reach_symbol(cctx->code, children_start, loop.name);
+    for (unsigned k = saved_binding_count;
+         !unsafe && k < cctx->let_binding_count; k++) {
+        const struct let_slot_binding *b = &cctx->let_bindings[k];
+        unsafe = b->assigned ||
+                 children_reach_symbol(cctx->code, children_start, b->var_id);
+    }
+    if (unsafe)
+        let_scope_ban(cctx, scope);
+
+    let_scope_leave(cctx, &outer_scope);
+    cctx->let_binding_count = saved_binding_count;
+    cctx->let_slot_next = saved_slot_next;
+    cctx->env = saved_env;
+    return true;
+}
+
+// The position of the innermost compile-env frame binding var_id, 0 if none.
+static unsigned compile_binding_frame(unsigned env, int64_t var_id)
+{
+    unsigned pos = compile_env_length(env);
+    for (; IS_PAIR(env); env = cdr(env), pos--)
+        if (compile_frame_binds(car(env), var_id))
+            return pos;
+    return 0;
+}
+
+// (name arg ...) where name is a loop being compiled in place and the call
+// is in tail position of its body: assign its variables and jump back.
+// False, with nothing compiled, for any other call.
+static bool compile_loop_call(unsigned name, unsigned args, unsigned argc,
+                              compile_ctx *cctx)
+{
+    const struct open_loop *loop = cctx->open_loop;
+    unsigned level = 1;
+    while (loop && loop->name != CELL_ID(name)) {
+        loop = loop->outer;
+        level++;
+    }
+    if (!loop || cctx->tail_levels < level || argc != loop->arity ||
+        compile_binding_frame(cctx->env, loop->name) != loop->name_frame)
+        return false;
+
+    GC_GUARD;
+    gc_protect(&args);
+    unsigned tail = cctx->tail_levels;
+    cctx->tail_levels = 0;
+    var_mask unchanged = 0;
+    unsigned k = 0;
+    for (; args; args = cdr(args), k++) {
+        unsigned arg = car(args);
+        if (IS_ATOM(arg) && find_stack_local_slot(cctx, CELL_ID(arg)) ==
+                                (int)(loop->first_slot + k))
+            unchanged |= (var_mask)1 << k;
+        else
+            compile_expr_internal(arg, cctx);
+    }
+    cctx->tail_levels = tail;
+    while (k-- > 0)
+        if (!(unchanged >> k & 1))
+            emit2(cctx, OP_LOCAL_SET_VOID, loop->first_slot + k);
+    // Leave the frames pushed since. The code that follows this jump still
+    // has them, so env_depth stays as it is.
+    for (unsigned d = cctx->env_depth; d > loop->env_depth; d--)
+        emit(cctx, OP_POPENV);
+    emit2(cctx, OP_JUMP, loop->start);
+    return true;
+}
+
+// The name and lambda of (letrec ((name (lambda ...))) body), and the body.
+static bool single_lambda_letrec(unsigned expr, unsigned env, unsigned *name,
+                                 unsigned *lambda, unsigned *body)
+{
+    if (!proper_list_silent(expr) || !IS_PAIR(cdr(expr)) ||
+        !IS_PAIR(cddr(expr)) || cdddr(expr))
+        return false;
+    unsigned bindings = cadr(expr);
+    if (!IS_PAIR(bindings) || cdr(bindings) ||
+        !proper_list_silent(car(bindings)))
+        return false;
+    unsigned binding = car(bindings);
+    if (!binding || !identifier_valid(car(binding)) || !cdr(binding) ||
+        cddr(binding) || !form_is_core(cadr(binding), ctx.kw_lambda, env))
+        return false;
+    *name = car(binding);
+    *lambda = cadr(binding);
+    *body = caddr(expr);
     return true;
 }
 
@@ -5760,11 +6248,12 @@ static compile_result compile_validated_call(unsigned expr, unsigned argc,
     // The guarded loop call unwinds pending environment frames only on its
     // fast path, and updates the original parameter slots even when an inner
     // let shadows their names.
-    if (cctx->trmc_mode != TRMC_MODE_NONE && cctx->tail_position &&
+    if (cctx->trmc_mode != TRMC_MODE_NONE && in_tail_position(cctx) &&
         trmc_classify(expr, cctx, &trmc_operands, &trmc_call, &trmc_op)) {
         gc_protect(&trmc_operands);
         gc_protect(&trmc_call);
-        cctx->tail_position = false;
+        unsigned tail = cctx->tail_levels;
+        cctx->tail_levels = 0;
         // Classification admits only (op E (self ...)). Evaluate E once;
         // there are no leading n-ary operands to combine or traverse here.
         compile_expr_internal(car(trmc_operands), cctx);
@@ -5774,7 +6263,7 @@ static compile_result compile_validated_call(unsigned expr, unsigned argc,
         emit(cctx, accumulate);
         if (accumulate == OP_TRMC_PUSH)
             code_emit(cctx->code, code_add_const(cctx->code, fn_expr));
-        cctx->tail_position = true;
+        cctx->tail_levels = tail;
         emit_self_call_loop(car(trmc_call), cdr(trmc_call), cctx);
         return dynamic_result();
     }
@@ -5785,12 +6274,25 @@ static compile_result compile_validated_call(unsigned expr, unsigned argc,
             return compile_primitive_call(fn_expr, args, argc, CELL_ID(fn), cctx);
     }
 
+    if (IS_ATOM(fn_expr) && cctx->open_loop &&
+        compile_loop_call(fn_expr, args, argc, cctx))
+        return dynamic_result();
+
+    // ((letrec ((name (lambda ...))) name) arg ...): what named let becomes.
+    unsigned loop_name, loop_lambda, loop_body;
+    if (form_is_core(fn_expr, ctx.kw_letrec, cctx->env) &&
+        single_lambda_letrec(fn_expr, cctx->env, &loop_name, &loop_lambda,
+                             &loop_body) &&
+        IS_ATOM(loop_body) && CELL_ID(loop_body) == CELL_ID(loop_name) &&
+        compile_loop_in_place(loop_name, loop_lambda, args, false, cctx))
+        return dynamic_result();
+
     // ========================================================================
     // Loop Optimization: recursive tail call to letrec-bound lambda
     // ========================================================================
     // The VM reuses stack locals when the resolved callee still has this
     // activation's code and environment, without allocating a call frame.
-    if (IS_ATOM(fn_expr) && cctx->tail_position &&
+    if (IS_ATOM(fn_expr) && in_tail_position(cctx) &&
         cctx->loop_var_id >= 0 &&
         CELL_ID(fn_expr) == cctx->loop_var_id &&
         cctx->env_depth == 0) {
@@ -6105,10 +6607,10 @@ static compile_result compile_quasiquote(unsigned expr, compile_ctx *cctx)
     // never in tail position, even when the quasiquote is: the template's
     // value is assembled after they return, so a tail call there would
     // return the unquoted value alone from the enclosing procedure.
-    bool tail = cctx->tail_position;
-    cctx->tail_position = false;
+    unsigned tail = cctx->tail_levels;
+    cctx->tail_levels = 0;
     compile_qq_rec(tmpl, cctx, 1);
-    cctx->tail_position = tail;
+    cctx->tail_levels = tail;
     return dynamic_result();
 }
 
@@ -6126,8 +6628,9 @@ static code_object *compile_unit(unsigned expr, unsigned env,
     compile_ctx *cctx = cctx_new(NULL, env);
     if (!cctx)
         return NULL;
-    cctx->tail_position = false;
-    procedure_name_expr = 0; // a panic may have left it set
+    cctx->tail_levels = 0;
+    procedure_name_expr = 0; // a panic may have left them set
+    loop_nesting = 0;
     cctx->code->toplevel = true;
 
     // A unit compiled from inside another (a procedural transformer calling

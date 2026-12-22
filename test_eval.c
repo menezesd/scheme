@@ -8028,16 +8028,17 @@ TEST(let_slots_hold_inlined_lambda_bindings)
     gc_protect(&env);
     // An immediately applied lambda is what the stdlib's let and let* expand
     // to (test_eval has no stdlib, so it is spelled out here). In a
-    // stack-local body its bindings take stack slots: the loop pushes no
-    // frame per iteration, and its self call stays a guarded jump.
+    // stack-local body its bindings take stack slots: the loop, a procedure
+    // because it is returned, pushes no frame per iteration, and its self
+    // call stays a guarded jump.
     const char *src =
-        "(define ls-sum (lambda (n)"
+        "(define ls-sum (lambda ()"
         "  (letrec ((loop (lambda (i acc)"
         "    (if (= i 0) acc"
         "        ((lambda (sq d)"
         "           ((lambda (a) (loop (- i 1) (+ acc a))) (+ sq d)))"
         "         (* i i) (- i 1))))))"
-        "    (loop n 0))))";
+        "    loop)))";
     code_object *code = trmc_compile(src, env);
     const code_object *outer = first_lambda(code);
     const code_object *loop = first_lambda(outer);
@@ -8048,11 +8049,44 @@ TEST(let_slots_hold_inlined_lambda_bindings)
     ASSERT(!code_tree_has_opcode(loop, OP_PUSHENV));
     ASSERT(!code_tree_has_opcode(loop, OP_DEFINE));
     ASSERT(compiled_eval_string(src, env) != TOK_ERROR);
-    ASSERT(is_int(compiled_eval_string("(ls-sum 10)", env), 430));
+    ASSERT(is_int(compiled_eval_string("((ls-sum) 10 0)", env), 430));
     // A body that needs no slot keeps no (empty) reservation.
     code = trmc_compile("(define ls-plain (lambda (a b) (+ a b)))", env);
     ASSERT(first_lambda(code) != NULL && first_lambda(code)->use_locals);
     ASSERT(!code_tree_has_opcode(code, OP_RESERVE_LOCALS));
+    PASS();
+}
+
+TEST(loops_compile_in_place)
+{
+    unsigned env = default_environment();
+    GC_GUARD;
+    gc_protect(&env);
+    // A loop whose every use is a call in its own tail position is a jump
+    // within the procedure around it: no closure, no call, no frame.
+    const char *src =
+        "(define lp-sum (lambda (n)"
+        "  (+ 1 (letrec ((loop (lambda (i acc)"
+        "         (if (= i 0) acc (loop (- i 1) (+ acc i))))))"
+        "    (loop n 0)))))";
+    code_object *code = trmc_compile(src, env);
+    const code_object *sum = first_lambda(code);
+    ASSERT(sum != NULL && sum->use_locals);
+    ASSERT_EQ(sum->children_len, 0);
+    ASSERT(code_tree_has_opcode(sum, OP_JUMP));
+    ASSERT(!code_tree_has_opcode(sum, OP_CALL));
+    ASSERT(!code_tree_has_opcode(sum, OP_TAILCALL));
+    ASSERT(!code_tree_has_opcode(sum, OP_RECURSE));
+    ASSERT(!code_tree_has_opcode(sum, OP_PUSHENV));
+    ASSERT(compiled_eval_string(src, env) != TOK_ERROR);
+    ASSERT(is_int(compiled_eval_string("(lp-sum 10)", env), 56));
+    // One called where its result is still needed has to be a procedure.
+    code = trmc_compile("(define lp-count (lambda (n)"
+                        "  (letrec ((loop (lambda (i)"
+                        "    (if (= i n) 0 (+ 1 (loop (+ i 1)))))))"
+                        "    (loop 0))))", env);
+    ASSERT(code_tree_has_opcode(code, OP_CLOSURE));
+    ASSERT(first_lambda(first_lambda(code)) != NULL);
     PASS();
 }
 
@@ -9460,6 +9494,7 @@ int main(void)
     RUN_TEST(inlined_lambda_preserves_fixed_and_rest_bindings);
     RUN_TEST(inlined_lambda_builds_rest_arguments_in_bulk);
     RUN_TEST(let_slots_hold_inlined_lambda_bindings);
+    RUN_TEST(loops_compile_in_place);
     RUN_TEST(let_slots_keep_captured_and_assigned_bindings_in_frames);
     RUN_TEST(assigned_bindings_see_assignments_after_reentry);
     RUN_TEST(stack_locals_survive_macros_that_make_no_closure);

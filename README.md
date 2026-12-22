@@ -576,6 +576,8 @@ Key optimizations:
 - Constant folding for pure operations
 - Inline caches for variable lookup, and side indexes for large frames
 - Parameters kept on the VM stack when no closure can capture them
+- Named `let`, `do` and `letrec` loops compiled in place, as jumps within the
+  procedure around them, when the loop's name is only called in tail position
 - A threaded inner loop for the common case of the common instructions, with
   its registers in C locals; everything else falls back to one general switch
 - Tail call optimization via dedicated TAILCALL opcode, and loops for
