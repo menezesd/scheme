@@ -526,7 +526,8 @@ counter     ; => 1 (evaluated once at definition)
 | `compile.c`, `compile_internal.h` | Bytecode compiler with constant folding |
 | `optimize.c` | Peephole optimizer and bytecode disassembler |
 | `code_object.c` | Code objects and their garbage collection |
-| `vm.c` | Stack-based virtual machine |
+| `vm.c`, `vm_internal.h` | Stack-based virtual machine |
+| `vm_fast.c` | The virtual machine's fast dispatch loop |
 | `bytecode.h` | Opcode definitions and VM structures |
 | `types.h` | Core type definitions, cell structure |
 | `context.c/h` | Memory management, GC, cell allocation |
