@@ -821,7 +821,7 @@ static inline unsigned ic_set(code_object *code, unsigned word, int64_t symbol,
     unsigned cell = ic_set_cell(code, word, symbol, env);
     if (__builtin_expect(cell != 0, 1)) {
         unsigned old = car(cell);
-        if (__builtin_expect(!IS_BINDING_REF(old) && !IS_BUILTIN(old), 1)) {
+        if (__builtin_expect(env_assignment_is_plain(symbol, old), 1)) {
             cell_set_car(cell, val);
             return old;
         }

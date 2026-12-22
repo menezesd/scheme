@@ -112,7 +112,10 @@ struct callee {
     code_object *code;
     unsigned closure;
     unsigned env;
-    uint32_t epoch; // the low half of env_gc_epoch then
+    uint32_t gc_epoch; // the low half of env_gc_epoch then
+    // env_callee_epoch then, if the variable is the same wherever the call is
+    // made from: while that lasts there is no need to look at it.
+    uint32_t epoch;
 } __attribute__((packed, aligned(sizeof(unsigned))));
 #define CALL_VAR_SIZE (7 + sizeof(struct callee) / sizeof(unsigned))
 

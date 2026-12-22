@@ -60,10 +60,27 @@ uint64_t env_bind_stamps[ENV_BIND_BUCKETS];
 bool env_bind_dynamic[ENV_BIND_BUCKETS];
 uint64_t env_bind_marks[ENV_BIND_BUCKETS];
 uint64_t env_gc_epoch;
+uint32_t env_callee_epoch;
 
-_Static_assert((ENV_BIND_BUCKETS & (ENV_BIND_BUCKETS - 1)) == 0 &&
-                   ENV_BIND_BUCKETS == (1u << (64 - 51)),
-               "env_bind_bucket shifts by 51 for 8192 buckets");
+uint8_t env_callee_state[ENV_BIND_BUCKETS];
+
+bool env_note_callee(int64_t var)
+{
+    unsigned bucket = env_bind_bucket(var);
+    if (env_callee_state[bucket] == CALLEE_CHANGED)
+        return false;
+    env_callee_state[bucket] = CALLEE_NOTED;
+    return true;
+}
+
+// var is being assigned, or bound anew.
+static inline void note_callee_change(int64_t var)
+{
+    if (__builtin_expect(env_callee_noted(var), 0)) {
+        env_callee_state[env_bind_bucket(var)] = CALLEE_CHANGED;
+        env_callee_epoch++;
+    }
+}
 
 // Was frame allocated after the cache last recorded a resolution of a name
 // in this bucket (env_note_binding_cached)? Then no cache entry for such a
@@ -93,6 +110,7 @@ static bool frame_unseen_by_cache(unsigned bucket, unsigned frame)
 static void note_binding_added(int64_t var, bool nested, unsigned frame)
 {
     unsigned bucket = env_bind_bucket(var);
+    note_callee_change(var);
     if (nested) {
         if (env_bind_dynamic[bucket] && frame_unseen_by_cache(bucket, frame))
             return;
@@ -107,6 +125,7 @@ void env_invalidate_cache(void)
 {
     bump_acyclic_epoch();
     env_gc_epoch++;
+    env_callee_epoch++;
 }
 
 static unsigned deref_binding_value(unsigned val)
@@ -309,6 +328,11 @@ static unsigned set_binding_value(unsigned val_cell, unsigned aval)
         unsigned target_old = car(target_val_cell);
         if (IS_BUILTIN(target_old))
             note_primitive_alias_assignment();
+        // The reference may name another reference to the cell (an import
+        // follows them to the end) rather than the variable whose cell it is,
+        // so go by the value: calls are only noted of compiled closures.
+        if (IS_CELL(target_old) && CELL_TYPE(target_old) == BT_VMCLOSURE)
+            env_callee_epoch++;
         cell_set_car(target_val_cell, aval);
         return deref_binding_value(target_old);
     }
@@ -932,6 +956,7 @@ static unsigned define_variable(unsigned var, unsigned aval, unsigned env,
     }
     if (!guards_noted)
         note_primitive_rebinding(CELL_ID(var));
+    note_callee_change(CELL_ID(var));
     // The user environment's frame holds top-level definitions, like the
     // outermost frame, although it is not outermost (see env_is_toplevel).
     bool nested = !env_is_toplevel(env);
@@ -1157,6 +1182,7 @@ unsigned env_assign_binding_cell(int64_t var, unsigned val_cell,
     // guards alone.
     if (IS_PAIR(val_cell) && IS_BUILTIN(car(val_cell)))
         note_primitive_rebinding(var);
+    note_callee_change(var);
     return set_binding_value(val_cell, aval);
 }
 

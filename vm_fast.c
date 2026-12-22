@@ -507,15 +507,6 @@ static inline bool variable_value(unsigned held, unsigned *out)
     return true;
 }
 
-// What the binding of a variable holds, if cached_cell can tell, else 0.
-static inline unsigned variable_holds(struct vm_ic_entry *e,
-                                      unsigned symbol, unsigned bucket,
-                                      unsigned env)
-{
-    unsigned cell = cached_cell(e, symbol, bucket, env);
-    return cell ? car(cell) : 0;
-}
-
 // Is fn a closure that a call with argc arguments can enter with them where
 // they are?
 static inline bool is_simple_closure(unsigned fn, unsigned argc)
@@ -526,15 +517,35 @@ static inline bool is_simple_closure(unsigned fn, unsigned argc)
     return code && code->fast_argc == argc && code->use_locals;
 }
 
-// Note, for the next time, that a call with argc arguments calls fn, if that
-// is a simple closure. False if it is not, or that has been noted already.
-static bool note_callee(struct callee *callee, unsigned fn, unsigned argc)
+// What the variable of the call instruction at pc holds, if there is a quick
+// way to tell, else 0.
+static inline unsigned find_callee(const code_object *code, const unsigned *pc,
+                                   unsigned env)
 {
-    if (!is_simple_closure(fn, argc) ||
-        (callee->closure == fn && callee->epoch == (uint32_t)env_gc_epoch))
+    unsigned cell = cached_cell(&code->ic_entries[pc[5]], pc[4], pc[6], env);
+    return cell ? car(cell) : 0;
+}
+
+static inline bool is_noted_callee(const struct callee *callee, unsigned fn)
+{
+    return callee->closure == fn && callee->gc_epoch == (uint32_t)env_gc_epoch;
+}
+
+// Note, for the next times, that the call instruction at pc calls fn, which
+// find_callee has found, if it is a simple closure. False if not.
+static bool note_callee(const code_object *code, unsigned *pc, unsigned fn)
+{
+    if (!is_simple_closure(fn, pc[2]))
         return false;
-    *callee = (struct callee){GET_CLOSURE_CODE(fn), fn, GET_CLOSURE_ENV(fn),
-                              (uint32_t)env_gc_epoch};
+    bool steady =
+        code->ic_entries[pc[5]].outer && env_note_callee((int64_t)pc[4]);
+    *(struct callee *)&pc[7] = (struct callee){
+        .code = GET_CLOSURE_CODE(fn),
+        .closure = fn,
+        .env = GET_CLOSURE_ENV(fn),
+        .gc_epoch = (uint32_t)env_gc_epoch,
+        .epoch = steady ? env_callee_epoch : UINT32_MAX,
+    };
     return true;
 }
 
@@ -666,11 +677,6 @@ void vm_run_fast(vm_state *vm)
         sp = base_ + argc_;                                                    \
         ENTER(callee_, callee_env_, base_);                                    \
     } while (0)
-// Does the variable of the call at pc hold the procedure it did last time?
-#define CALLS_SAME(callee)                                                     \
-    ((callee)->epoch == (uint32_t)env_gc_epoch &&                              \
-     (callee)->closure ==                                                      \
-         variable_holds(&code->ic_entries[pc[5]], pc[4], pc[6], env))
 // Set `held` to what the binding of the variable at pc[at] holds.
 #define VARIABLE(held, at)                                                     \
     do {                                                                       \
@@ -820,7 +826,7 @@ SET_VOID: {
     unsigned cell = ic_set_cell(code, pc[1] + 2, pc[2], env);
     SLOW_UNLESS(cell);
     unsigned old = car(cell);
-    SLOW_UNLESS(!IS_BINDING_REF(old) && !IS_BUILTIN(old));
+    SLOW_UNLESS(env_assignment_is_plain(pc[2], old));
     cell_set_car(cell, value);
     if (*pc == FAST_SET)
         sp[-1] = old == CELL_UNASSIGNED ? CELL_UNSPECIFIC : old;
@@ -891,11 +897,15 @@ TAILGUARD:
 CALL_VAR: {
     // Most call the same procedure every time.
     const struct callee *callee = (const struct callee *)&pc[7];
-    if (__builtin_expect(CALLS_SAME(callee), 1))
-        CALL_PROCEDURE(callee->code, callee->env, sp - pc[2]);
-    VARIABLE(fn, 4);
-    if (note_callee((struct callee *)&pc[7], fn, pc[2]))
-        NEXT;
+    if (__builtin_expect(callee->epoch != env_callee_epoch, 0)) {
+        fn = find_callee(code, pc, env);
+        if (!is_noted_callee(callee, fn) && !note_callee(code, pc, fn))
+            goto call_other;
+    }
+    CALL_PROCEDURE(callee->code, callee->env, sp - pc[2]);
+call_other:
+    if (!IS_BUILTIN(fn))
+        VARIABLE(fn, 4);
     to.tail = false;
     prim_size = CALL_VAR_SIZE;
     goto call_variable;
@@ -903,11 +913,17 @@ CALL_VAR: {
 
 TAILCALL_VAR: {
     const struct callee *callee = (const struct callee *)&pc[7];
-    if (__builtin_expect(CALLS_SAME(callee) && fr > frames, 1))
+    if (__builtin_expect(callee->epoch != env_callee_epoch, 0)) {
+        fn = find_callee(code, pc, env);
+        if (!is_noted_callee(callee, fn) && !note_callee(code, pc, fn))
+            goto tailcall_other;
+    }
+    if (__builtin_expect(fr > frames, 1))
         TAILCALL_PROCEDURE(callee->code, callee->env, sp - pc[2]);
-    VARIABLE(fn, 4);
-    if (fr > frames && note_callee((struct callee *)&pc[7], fn, pc[2]))
-        NEXT;
+    fn = callee->closure;
+tailcall_other:
+    if (!IS_BUILTIN(fn))
+        VARIABLE(fn, 4);
     to.tail = true;
     prim_size = CALL_VAR_SIZE;
 }

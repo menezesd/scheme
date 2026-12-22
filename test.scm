@@ -11674,6 +11674,78 @@
 (set! min translated-saved-min)
 
 ;;; ============================================================================
+;;; Calls remember which procedure their variable holds, until it is assigned
+;;; ============================================================================
+
+(define (callee-f x) 'first)
+(define (callee-set value) (set! callee-f (lambda (x) value)))
+(define (callee-call) (callee-f 1))
+(define (callee-tail-calls n acc)
+  (if (= n 0)
+      acc
+      (begin
+        (if (even? n) (callee-set n))
+        (callee-tail-calls (- n 1) (cons (callee-f n) acc)))))
+(test "a called variable assigned again and again" '(first first 1 2 3 3 4)
+      (let* ((a (callee-call)) (b (callee-call))
+             (c (begin (callee-set 1) (callee-call)))
+             (d (begin (callee-set 2) (callee-call)))
+             (e (begin (callee-set 3) (callee-call)))
+             (f (callee-call))
+             (g (begin (callee-set 4) (callee-call))))
+        (list a b c d e f g)))
+(test "a called variable assigned in the loop that calls it"
+      '((2 2 4 4 6 6 8 8) (2 2 4 4 6 6 8 8))
+      (let ((a (callee-tail-calls 8 '())))
+        (list a (callee-tail-calls 8 '()))))
+
+(define (callee-g x) (list 'old x))
+(define (callee-g-call) (callee-g 1))
+(test "a called variable before it is defined again" '((old 1) (old 1))
+      (let ((a (callee-g-call))) (list a (callee-g-call))))
+(define (callee-g x) (list 'new x))
+(test "a called variable defined again" '(new 1) (callee-g-call))
+
+;; Assigned under another name, by a macro.
+(define (callee-h x) (list x))
+(define-syntax callee-h-set! (syntax-rules () ((_ value) (set! callee-h value))))
+(define (callee-h-calls n)
+  (if (= n 0)
+      '()
+      (begin
+        (if (= n 3) (callee-h-set! (lambda (x) 'assigned)))
+        (let ((first (callee-h n)))
+          (cons first (callee-h-calls (- n 1)))))))
+(test "a called variable assigned by a macro" '((5) (4) assigned assigned assigned)
+      (callee-h-calls 5))
+
+;; A library procedure, once called, defined by the program.
+(define (callee-library-call) (delete 1 '(1 2 3)))
+(test "a library procedure" '((2 3) (2 3))
+      (let ((a (callee-library-call))) (list a (callee-library-call))))
+(define callee-saved-delete delete)
+(define (delete item list) 'mine)
+(test "a library procedure shadowed by a definition" 'mine (callee-library-call))
+(set! delete callee-saved-delete)
+(test "and assigned" '(2 3) (callee-library-call))
+
+;; Assigned through an import of an import, both renamed.
+(define-library (callee inner)
+  (export (rename callee-i callee-i-once) callee-i-call)
+  (import (scheme base))
+  (begin (define (callee-i x) (list 'old x))
+         (define (callee-i-call) (callee-i 0))))
+(define-library (callee outer)
+  (export (rename callee-i-once callee-i-twice))
+  (import (scheme base) (callee inner)))
+(import (callee inner) (callee outer))
+(test "a library's procedure" '((old 0) (old 0) (old 0))
+      (let* ((a (callee-i-call)) (b (callee-i-call))) (list a b (callee-i-call))))
+(set! callee-i-twice (lambda (x) (list 'new x)))
+(test "a library's procedure assigned by a program that imports it"
+      '((new 0) (new 1)) (list (callee-i-call) (callee-i-once 1)))
+
+;;; ============================================================================
 ;;; Summary
 ;;; ============================================================================
 

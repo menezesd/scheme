@@ -160,6 +160,34 @@ static inline void env_note_binding_cached(int64_t var)
         ((uint64_t)(uint32_t)env_gc_epoch << 32) | ctx.nursery_ptr;
 }
 
+// Calls that remember which procedure their variable holds (note_callee,
+// vm_fast.c) do so for as long as env_callee_epoch stays the same: it changes
+// with every collection, when a closure is replaced through an alias, and when
+// a name such a call has been noted for is assigned or gets another binding.
+// Each name (or, again, bucket) does that only once, so a variable that keeps
+// changing does not keep every other call from remembering: it is not noted a
+// second time.
+extern uint32_t env_callee_epoch;
+// Note a call of what var holds. False if it may not be remembered.
+bool env_note_callee(int64_t var);
+
+// For each bucket, whether a call has been noted for a name in it, and
+// whether one that had was changed since.
+enum { CALLEE_NONE, CALLEE_NOTED, CALLEE_CHANGED };
+extern uint8_t env_callee_state[ENV_BIND_BUCKETS];
+
+static inline bool env_callee_noted(int64_t var)
+{
+    return env_callee_state[env_bind_bucket(var)] == CALLEE_NOTED;
+}
+
+// Is assigning var, whose value cell holds old, only a matter of writing to
+// the cell? Otherwise it takes env_assign_binding_cell.
+static inline bool env_assignment_is_plain(int64_t var, unsigned old)
+{
+    return !IS_BINDING_REF(old) && !IS_BUILTIN(old) && !env_callee_noted(var);
+}
+
 // Primitive guards (OP_GUARD_PRIMITIVE), per name (atom id).
 //
 // The compiler inlines (f args ...) when f is bound to a primitive, behind a
