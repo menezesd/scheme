@@ -26,6 +26,19 @@ INVALID_PROGRAM = """\
 """
 
 
+def start(mode, program, available):
+    """Run program with these bytes in the pipe that is its input, and the pipe
+    left open. They are there from the start: the program does not wait."""
+    read_end, write_end = os.pipe()
+    os.write(write_end, available)
+    proc = subprocess.Popen([str(ROOT / "vesper"), *mode, str(program)],
+                            cwd=ROOT, stdin=read_end,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(read_end)
+    proc.stdin = os.fdopen(write_end, "wb")
+    return proc
+
+
 def read_lines(proc, name, count):
     output = b""
     deadline = time.monotonic() + 10
@@ -43,13 +56,9 @@ def read_lines(proc, name, count):
 
 def run(mode, program):
     name = "interpreter" if mode else "vm"
-    proc = subprocess.Popen([str(ROOT / "vesper"), *mode, str(program)],
-                            cwd=ROOT, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # ASCII A and only half of a scalar.
+    proc = start(mode, program, b"A\xf0\x9f")
     try:
-        # Leave a blocking pipe open after ASCII A and only half of a scalar.
-        proc.stdin.write(b"A\xf0\x9f")
-        proc.stdin.flush()
         output = read_lines(proc, name, 6)
         if output != b"#\\A\n#f\n#f\n#\\A\n#\\A\n#f\n":
             raise RuntimeError(f"{name} reported partial UTF-8 ready: {output!r}")
@@ -70,14 +79,10 @@ def run(mode, program):
 
 def run_invalid(mode, program):
     name = "interpreter" if mode else "vm"
-    proc = subprocess.Popen([str(ROOT / "vesper"), *mode, str(program)],
-                            cwd=ROOT, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # The second byte already proves this sequence invalid: the reader is not
+    # to wait for further bytes.
+    proc = start(mode, program, b"\xf0(")
     try:
-        # The second byte already proves this sequence invalid; leave the
-        # writer open to ensure the reader does not wait for further bytes.
-        proc.stdin.write(b"\xf0(")
-        proc.stdin.flush()
         output = read_lines(proc, name, 3)
         expected = (b'#t\n"read-char-no-hang: invalid UTF-8 continuation byte"\n'
                     b'"read-char: invalid UTF-8 continuation byte"\n')
