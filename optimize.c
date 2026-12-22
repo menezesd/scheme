@@ -26,84 +26,52 @@ static void *calloc_array_plus_one(unsigned count, size_t elem_size)
     return checked_calloc_array(count_plus_one, elem_size);
 }
 
-bool is_jump_opcode(unsigned op)
-{
-    switch (op) {
-    case OP_GUARD_PRIMITIVE:
-    case OP_RECURSE:
-    case OP_JUMP:
-    case OP_JUMPIF:
-    case OP_JUMPIFNOT:
-    case OP_JUMPIFNULL:
-    case OP_JUMPIFNOTNULL:
-    case OP_JUMPIFZERO:
-    case OP_JUMPIFNOTZERO:
-    case OP_NUMEQ_JUMPIFNOT:
-    case OP_LT_JUMPIFNOT:
-    case OP_GT_JUMPIFNOT:
-    case OP_LE_JUMPIFNOT:
-    case OP_GE_JUMPIFNOT:
-        return true;
-    default:
-        return false;
-    }
-}
+#define JUMP 0x80
+const uint8_t opcode_shapes[OP_COUNT] = {
+    // The symbol and two inline cache words (vm.c).
+    [OP_LOOKUP] = 3,
+    [OP_SET] = 3,
+    [OP_SET_VOID] = 3,
+    [OP_PRIM] = 2,
+    [OP_DEFINE_ALIAS] = 2,
+    [OP_DEFINE_ALIAS_REF] = 2,
+    [OP_TRMC_PUSH] = 1,
+    [OP_RETURN_LOCALS] = 1,
+    [OP_LOCAL_GET] = 1,
+    [OP_LOCAL_SET] = 1,
+    [OP_LOCAL_SET_VOID] = 1,
+    [OP_LISTN] = 1,
+    [OP_RESERVE_LOCALS] = 1,
+    [OP_CONST] = 1,
+    [OP_DEFINE] = 1,
+    [OP_CLOSURE] = 1,
+    [OP_CALL] = 1,
+    [OP_TAILCALL] = 1,
+    [OP_TAILCALL_TRMC] = 1,
+    [OP_DEFSYNTAX] = 1,
+    [OP_LETREC_MARK] = 1,
+    [OP_GUARD_PRIMITIVE] = 7 | JUMP,
+    [OP_RECURSE] = 3 | JUMP,
+    [OP_JUMP] = 1 | JUMP,
+    [OP_JUMPIF] = 1 | JUMP,
+    [OP_JUMPIFNOT] = 1 | JUMP,
+    [OP_JUMPIFNULL] = 1 | JUMP,
+    [OP_JUMPIFNOTNULL] = 1 | JUMP,
+    [OP_JUMPIFZERO] = 1 | JUMP,
+    [OP_JUMPIFNOTZERO] = 1 | JUMP,
+    [OP_NUMEQ_JUMPIFNOT] = 1 | JUMP,
+    [OP_LT_JUMPIFNOT] = 1 | JUMP,
+    [OP_GT_JUMPIFNOT] = 1 | JUMP,
+    [OP_LE_JUMPIFNOT] = 1 | JUMP,
+    [OP_GE_JUMPIFNOT] = 1 | JUMP,
+};
+#undef JUMP
 
 // ============================================================================
 // Instruction Size
 // ============================================================================
 
 // Get the size of an instruction (opcode + operands)
-unsigned instruction_size(unsigned op)
-{
-    if (op >= OP_COUNT)
-        return 0;
-    switch (op) {
-    case OP_GUARD_PRIMITIVE:
-        return 8;
-    case OP_RECURSE:
-    case OP_LOOKUP:
-    case OP_SET:
-    case OP_SET_VOID:
-        return 4; // opcode + sym_id + two inline cache words (vm.c)
-    case OP_NUMEQ_JUMPIFNOT:
-    case OP_LT_JUMPIFNOT:
-    case OP_GT_JUMPIFNOT:
-    case OP_LE_JUMPIFNOT:
-    case OP_GE_JUMPIFNOT:
-    case OP_TRMC_PUSH:
-    case OP_RETURN_LOCALS:
-    case OP_LOCAL_GET:
-    case OP_LOCAL_SET:
-    case OP_LOCAL_SET_VOID:
-    case OP_LISTN:
-    case OP_RESERVE_LOCALS:
-    case OP_CONST:
-    case OP_DEFINE:
-    case OP_CLOSURE:
-    case OP_CALL:
-    case OP_TAILCALL:
-    case OP_TAILCALL_TRMC:
-    case OP_JUMP:
-    case OP_JUMPIF:
-    case OP_JUMPIFNOT:
-    case OP_JUMPIFNULL:
-    case OP_JUMPIFNOTNULL:
-    case OP_JUMPIFZERO:
-    case OP_JUMPIFNOTZERO:
-    case OP_DEFSYNTAX:
-    case OP_LETREC_MARK:
-        return 2; // opcode + 1 operand
-    case OP_DEFINE_ALIAS:
-    case OP_DEFINE_ALIAS_REF:
-        return 3; // opcode + alias + target
-    case OP_PRIM:
-        return 3; // opcode + 2 operands
-    default:
-        return 1; // opcode only
-    }
-}
-
 static bool instruction_fits(const unsigned *code, unsigned len, unsigned ip,
                              unsigned *size_out)
 {
@@ -753,9 +721,8 @@ static const char *opcode_names[] = {
 
 static const char *disassemble_atom_name(unsigned atom_id)
 {
-    if (atom_id < ctx.atom_table_cap && ctx.atom_table[atom_id])
-        return ctx.atom_table[atom_id];
-    return "<invalid-atom>";
+    const char *name = atom_name(atom_id);
+    return name ? name : "<invalid-atom>";
 }
 
 void disassemble(code_object *code, const char *name)

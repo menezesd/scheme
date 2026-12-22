@@ -146,39 +146,28 @@ static struct {
 static size_t prim_guard_alias_len;
 static size_t prim_guard_alias_cap;
 
-// Guards of the name with this slot have to look from now on, and so do
-// those of its aliases.
-static void demote_primitive_guard(unsigned char *slot)
+// Is there an entry for var in env_prim_guard_state? Not if var is no atom's
+// id, or memory is out (every guard of it then does the full check).
+static bool prim_guard_tracked(int64_t var)
 {
-    unsigned char was = *slot;
-    *slot = PRIM_GUARD_REBOUND;
+    return atom_marks_fit(&env_prim_guard_state, &env_prim_guard_cap, var);
+}
+
+// Guards of var, which is tracked, have to look from now on, and so do those
+// of its aliases.
+static void demote_primitive_guard(int64_t var)
+{
+    unsigned char was = env_prim_guard_state[var];
+    env_prim_guard_state[var] = PRIM_GUARD_REBOUND;
     if (was == PRIM_GUARD_NONE || was == PRIM_GUARD_REBOUND)
         return;
     env_prim_guard_epoch++;
     if (was != PRIM_GUARD_STABLE_OWNER)
         return;
-    int64_t owner = slot - env_prim_guard_state;
     for (size_t i = 0; i < prim_guard_alias_len; i++)
-        if (prim_guard_aliases[i].owner == owner)
+        if (prim_guard_aliases[i].owner == var)
             env_prim_guard_state[prim_guard_aliases[i].alias] =
                 PRIM_GUARD_REBOUND;
-}
-
-// The state slot for var, the table allocated on first use; NULL if var is
-// not an atom id or there is no table (every guard then does the full check).
-static unsigned char *prim_guard_slot(int64_t var)
-{
-    if (var < 0 || (uint64_t)var >= ctx.atom_table_cap)
-        return NULL;
-    if (!env_prim_guard_state) {
-        // Atom ids are slots of a table that never grows or moves.
-        env_prim_guard_state = calloc(ctx.atom_table_cap, 1);
-        if (!env_prim_guard_state)
-            return NULL;
-        env_prim_guard_cap = ctx.atom_table_cap;
-    }
-    return (uint64_t)var < env_prim_guard_cap ? &env_prim_guard_state[var]
-                                              : NULL;
 }
 
 // Note that var is guarded and names, through the reference ref, another
@@ -191,9 +180,9 @@ static bool note_primitive_guard_alias(int64_t var, unsigned ref, unsigned env)
     if (!IS_ATOM(target))
         return false;
     int64_t owner = CELL_ID(target);
-    unsigned char *owner_slot = prim_guard_slot(owner);
     unsigned cell = env_find_binding_cell(owner, env);
-    if (!owner_slot || *owner_slot == PRIM_GUARD_REBOUND ||
+    if (!prim_guard_tracked(owner) ||
+        env_prim_guard_state[owner] == PRIM_GUARD_REBOUND ||
         cell != CELL_CAR(ref) || !IS_PAIR(cell) || !IS_BUILTIN(car(cell)))
         return false;
     if (env_prim_guard_state[var] == PRIM_GUARD_NONE) {
@@ -210,7 +199,7 @@ static bool note_primitive_guard_alias(int64_t var, unsigned ref, unsigned env)
         prim_guard_aliases[prim_guard_alias_len].owner = owner;
         prim_guard_alias_len++;
     }
-    *owner_slot = PRIM_GUARD_STABLE_OWNER;
+    env_prim_guard_state[owner] = PRIM_GUARD_STABLE_OWNER;
     return true;
 }
 
@@ -218,25 +207,24 @@ void env_note_primitive_guard(int64_t var, unsigned env)
 {
     // The state covers every guard compiled for the name, so it has to be
     // right for the binding of each.
-    unsigned char *slot = prim_guard_slot(var);
-    if (!slot || *slot == PRIM_GUARD_REBOUND)
+    if (!prim_guard_tracked(var) ||
+        env_prim_guard_state[var] == PRIM_GUARD_REBOUND)
         return;
     unsigned cell = env_find_binding_cell(var, env);
     if (IS_PAIR(cell) && (!IS_BINDING_REF(car(cell)) ||
                           note_primitive_guard_alias(var, car(cell), env))) {
-        if (*slot == PRIM_GUARD_NONE)
-            *slot = PRIM_GUARD_STABLE;
+        if (env_prim_guard_state[var] == PRIM_GUARD_NONE)
+            env_prim_guard_state[var] = PRIM_GUARD_STABLE;
         prim_guard_any_stable = true;
     } else {
-        demote_primitive_guard(slot);
+        demote_primitive_guard(var);
     }
 }
 
 void env_note_primitive_define(int64_t var)
 {
-    unsigned char *slot = prim_guard_slot(var);
-    if (slot)
-        demote_primitive_guard(slot);
+    if (prim_guard_tracked(var))
+        demote_primitive_guard(var);
 }
 
 // var's binding, or which binding var names, is changing. A name no guard
@@ -245,25 +233,16 @@ void env_note_primitive_define(int64_t var)
 static inline void note_primitive_rebinding(int64_t var)
 {
     if (env_primitive_guard_stable(var))
-        demote_primitive_guard(&env_prim_guard_state[var]);
+        demote_primitive_guard(var);
 }
 
-// Which atom ids env_note_user_toplevel_alias has marked, one byte each,
-// the table allocated on first use like the primitive guards'.
+// Which atom ids env_note_user_toplevel_alias has marked, one byte each.
 static unsigned char *user_alias_marks;
 static size_t user_alias_cap;
 
 void env_note_user_toplevel_alias(int64_t alias_id)
 {
-    if (alias_id < 0 || (uint64_t)alias_id >= ctx.atom_table_cap)
-        return;
-    if (!user_alias_marks) {
-        user_alias_marks = calloc(ctx.atom_table_cap, 1);
-        if (!user_alias_marks)
-            return;
-        user_alias_cap = ctx.atom_table_cap;
-    }
-    if ((uint64_t)alias_id < user_alias_cap)
+    if (atom_marks_fit(&user_alias_marks, &user_alias_cap, alias_id))
         user_alias_marks[alias_id] = 1;
 }
 
@@ -313,7 +292,7 @@ static void note_primitive_alias_assignment(void)
         return;
     for (size_t i = 0; i < env_prim_guard_cap; i++)
         if (env_primitive_guard_stable((int64_t)i))
-            demote_primitive_guard(&env_prim_guard_state[i]);
+            demote_primitive_guard((int64_t)i);
     prim_guard_any_stable = false;
 }
 
@@ -948,7 +927,10 @@ static unsigned define_variable(unsigned var, unsigned aval, unsigned env,
 
     // Invalidate lookup cache - new binding may shadow outer variables
     bump_acyclic_epoch();
-    note_binder(var);
+    if (nested)
+        note_binder(var);
+    else
+        note_toplevel_binder(var);
 
     int64_t vid = CELL_ID(var);
     unsigned vals = cdr(frame);
@@ -1090,11 +1072,27 @@ unsigned defvar_alias(unsigned var, unsigned target_var, unsigned target_val_cel
     return defvar(var, ref, env);
 }
 
+// Set *env to the first of its frames that may bind var, false if it is
+// circular. Most of the names a program looks up from inside procedures are
+// of keywords and global procedures, and have never been bound in any frame
+// but the outer ones.
+static bool find_first_frame(int64_t var, unsigned *env)
+{
+    unsigned e = *env;
+    if (!(atom_flags_of(var) & ATOM_LOCAL_FLAG))
+        for (unsigned hops = 0; hops < 4096 && IS_PAIR(e) &&
+                                IS_PAIR(CELL_CAR(e)) && !env_is_toplevel(e);
+             hops++)
+            e = CELL_CDR(e);
+    *env = e;
+    return env_chain_acyclic(e);
+}
+
 // Immutability belongs to the frame owning the binding. A binding reference
 // may forward into a mutable frame, so it is deliberately not proven stable.
 bool env_binding_is_immutable(int64_t var, unsigned env)
 {
-    if (!env_chain_acyclic(env))
+    if (!find_first_frame(var, &env))
         return false;
     while (env) {
         unsigned frame = 0, next = 0, cell = 0;
@@ -1109,7 +1107,7 @@ bool env_binding_is_immutable(int64_t var, unsigned env)
 
 unsigned env_find_binding_cell(int64_t var, unsigned env)
 {
-    if (!env_chain_acyclic(env))
+    if (!find_first_frame(var, &env))
         return 0;
     while (env) {
         unsigned frame = 0;
@@ -1132,9 +1130,9 @@ static void show_variable_error(const char *what, int64_t var)
     // A macro's renamed reference is an alias gensym: name the identifier
     // it stands for, not ##gensym##N.
     var = macros_identifier_origin(var);
-    // Bounds check before accessing atom_table
-    if (var >= 0 && (unsigned)var < ctx.atom_table_cap && ctx.atom_table[var])
-        show_error("%s: %s", what, ctx.atom_table[var]);
+    const char *name = atom_name(var);
+    if (name)
+        show_error("%s: %s", what, name);
     else
         show_error("%s: <invalid id %ld>", what, (long)var);
 }
@@ -1155,7 +1153,7 @@ static void show_variable_error(const char *what, int64_t var);
 
 unsigned setvar(int64_t var, unsigned aval, unsigned env)
 {
-    if (!env_chain_acyclic(env))
+    if (!find_first_frame(var, &env))
         return TOK_ERROR;
     while (env) {
         unsigned frame = 0;
@@ -1230,12 +1228,14 @@ static unsigned integrated_alias_value(unsigned cell)
 
 bool env_reference_integrated(int64_t var, unsigned env)
 {
-    if (!integrated_marks || !env_chain_acyclic(env))
+    if (!integrated_marks)
         return false;
     // Only an integrated name, or a macro alias of one, can be integrated:
     // anything else need not walk the chain.
     bool named = name_integrated(var);
     if (!named && !name_integrated(macros_identifier_origin(var)))
+        return false;
+    if (!find_first_frame(var, &env))
         return false;
     while (env) {
         unsigned frame = 0, next = 0, cell = 0;
@@ -1501,7 +1501,7 @@ void env_integrate_primitives(unsigned sys_env, const char *stdlib_source,
         ctx.integrated_environment = 0;
         return;
     }
-    size_t cap = ctx.atom_table_cap;
+    size_t cap = ctx.atom_count;
     unsigned char *excluded = calloc(cap, 1);
     unsigned char *marks = calloc(cap, 1);
     if (!excluded || !marks || !IS_PAIR(sys_env) || !IS_PAIR(car(sys_env))) {
@@ -1556,9 +1556,8 @@ const char *env_integrations_changed(void)
 // Internal lookup - returns TOK_ERROR if not found (no error message)
 static unsigned lookup_internal(int64_t var, unsigned env)
 {
-    if (!env_chain_acyclic(env))
+    if (!find_first_frame(var, &env))
         return TOK_ERROR;
-
     while (env) {
         // The stdlib's own link to the system frame (env.h).
         if (env == ctx.global_environment && name_integrated(var))
@@ -1843,10 +1842,7 @@ static const char *const r7rs_base_exports[] = {
 
 static const char *valid_atom_name(unsigned atom)
 {
-    if (!IS_ATOM(atom) || CELL_ID(atom) < 0 ||
-        (uint64_t)CELL_ID(atom) >= ctx.atom_table_cap)
-        return NULL;
-    return ctx.atom_table[CELL_ID(atom)];
+    return IS_ATOM(atom) ? atom_name(CELL_ID(atom)) : NULL;
 }
 
 static bool r7rs_in_exports(const char *name, const char *const *exports)

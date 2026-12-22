@@ -23,6 +23,83 @@
 #include <string.h>
 
 // ============================================================================
+// Matching State
+// ============================================================================
+
+// An iteration over the elements of a vector that match an ellipsis.
+typedef struct {
+    unsigned vec;
+    unsigned idx;   // Elements begun
+    unsigned count; // Elements to go through
+    unsigned pre;   // Elements before them
+} pat_vec_iter;
+
+// Where to go on from when what follows an ellipsis fails to match.
+typedef struct {
+    unsigned input;
+    unsigned ip;
+    unsigned input_sp;
+    pat_vec_iter iter;
+    // The enclosing iterations, copied to saved_iters from here on.
+    unsigned saved_iters;
+    unsigned vec_sp;
+} pat_choice_point;
+
+// What the arrays of a match start out in; few outgrow it.
+typedef struct {
+    unsigned inputs[32];
+    unsigned vars[128];
+    pat_choice_point choices[8];
+} pat_match_space;
+
+typedef struct {
+    pat_match_space *space;
+    compiled_pattern *pattern;
+    unsigned ip;
+
+    unsigned input;        // Where in the input the match is
+    unsigned *input_stack; // Where it has to return to
+    unsigned input_sp;
+    unsigned input_cap;
+
+    // The variables' values, var_words for each choice point and as many
+    // again: those as they were at the choice points, then those now. Of
+    // these there are, for each variable,
+    //   its binding,
+    //   for each depth of ellipsis the list accumulated and its last pair,
+    //     row 0 (depth 1, the outermost ellipsis) being the final result and
+    //     deeper ones temporaries, finalized into the bindings per group;
+    //   and whether the binding is a real match, as a () binding is.
+    unsigned *vars;
+    unsigned vars_cap;
+    unsigned var_words;
+    unsigned max_depth; // Number of rows, at least 1
+    // In the values now:
+    unsigned *bindings;
+    unsigned *level_lists;
+    unsigned *level_tails;
+    unsigned *bound;
+
+    pat_choice_point *choices;
+    unsigned choice_sp;
+    unsigned choice_cap;
+
+    pat_vec_iter iter;       // The innermost iteration over a vector
+    pat_vec_iter *vec_stack; // Those around it
+    unsigned vec_sp;
+    unsigned vec_cap;
+    pat_vec_iter *saved_iters; // The vec_stack of each choice point
+    unsigned saved_iters_len;
+    unsigned saved_iters_cap;
+
+    // Literal identifiers match by binding (R7RS 4.3.2), not just by name,
+    // when these are set - see execute_pattern_in_envs. GC roots.
+    bool check_literal_bindings;
+    unsigned literal_closure_env; // The macro's definition environment
+    unsigned literal_use_env;     // The macro use's environment
+} pat_match_state;
+
+// ============================================================================
 // Pattern Registry (for GC)
 // ============================================================================
 
@@ -376,47 +453,23 @@ static void update_match_state_roots(pat_match_state *state,
     state->input = update(state->input);
     state->literal_closure_env = update(state->literal_closure_env);
     state->literal_use_env = update(state->literal_use_env);
-    state->vec_iter_vec = update(state->vec_iter_vec);
+    state->iter.vec = update(state->iter.vec);
     for (unsigned i = 0; i < state->vec_sp; i++)
         state->vec_stack[i].vec = update(state->vec_stack[i].vec);
-
-    for (unsigned i = 0; i < state->input_sp; i++) {
+    for (unsigned i = 0; i < state->saved_iters_len; i++)
+        state->saved_iters[i].vec = update(state->saved_iters[i].vec);
+    for (unsigned i = 0; i < state->input_sp; i++)
         state->input_stack[i] = update(state->input_stack[i]);
-    }
     for (unsigned i = 0; i < state->choice_sp; i++) {
         state->choices[i].input = update(state->choices[i].input);
-        state->choices[i].vec_iter_vec = update(state->choices[i].vec_iter_vec);
-        for (unsigned j = 0; j < state->choices[i].vec_sp; j++)
-            state->choices[i].vec_stack[j].vec =
-                update(state->choices[i].vec_stack[j].vec);
-        unsigned n = state->pattern ? state->pattern->var_count : 0;
-        for (unsigned j = 0; j < n; j++) {
-            if (state->choices[i].bindings)
-                state->choices[i].bindings[j] =
-                    update(state->choices[i].bindings[j]);
-        }
-        unsigned total = n * state->max_depth;
-        for (unsigned j = 0; j < total; j++) {
-            if (state->choices[i].level_lists)
-                state->choices[i].level_lists[j] =
-                    update(state->choices[i].level_lists[j]);
-            if (state->choices[i].level_tails)
-                state->choices[i].level_tails[j] =
-                    update(state->choices[i].level_tails[j]);
-        }
+        state->choices[i].iter.vec = update(state->choices[i].iter.vec);
     }
-
-    unsigned n = state->pattern ? state->pattern->var_count : 0;
-    for (unsigned i = 0; i < n; i++) {
-        if (state->bindings)
-            state->bindings[i] = update(state->bindings[i]);
-    }
-    unsigned total = n * state->max_depth;
-    for (unsigned i = 0; i < total; i++) {
-        if (state->level_lists)
-            state->level_lists[i] = update(state->level_lists[i]);
-        if (state->level_tails)
-            state->level_tails[i] = update(state->level_tails[i]);
+    // All but the flags of whether a binding is one, which come last.
+    unsigned cells = state->var_words - state->pattern->var_count;
+    for (unsigned i = 0; i <= state->choice_sp; i++) {
+        unsigned *vars = state->vars + (size_t)i * state->var_words;
+        for (unsigned j = 0; j < cells; j++)
+            vars[j] = update(vars[j]);
     }
 }
 
@@ -936,152 +989,108 @@ compiled_pattern *compile_pattern(unsigned pattern, unsigned literals,
 // Pattern Execution (Phase 3)
 // ============================================================================
 
-static void free_match_arrays(pat_match_state *state)
+// Make room in a growable array of the match for needed elements. It is moved
+// out of the space it started in, if it did.
+static void *grow_match_array(void *array, const void *space, unsigned *cap,
+                              unsigned needed, size_t elem_size)
 {
-    free(state->input_stack);
-    free(state->bindings);
-    free(state->bound);
-    free(state->level_lists);
-    free(state->level_tails);
-    free(state->vec_stack);
-    state->input_stack = NULL;
-    state->bindings = NULL;
-    state->bound = NULL;
-    state->level_lists = NULL;
-    state->level_tails = NULL;
-    state->vec_stack = NULL;
-    state->vec_sp = 0;
-    state->vec_cap = 0;
+    unsigned new_cap = *cap;
+    while (new_cap < needed)
+        new_cap = checked_grow_capacity(new_cap, elem_size,
+                                        "pattern match: capacity overflow");
+    void *grown =
+        checked_realloc_array(array == space ? NULL : array, new_cap, elem_size);
+    if (!grown)
+        lisp_panic("pattern match: out of memory");
+    if (array && array == space)
+        memcpy(grown, space, *cap * elem_size);
+    *cap = new_cap;
+    return grown;
 }
 
 // Save the current vector iterator before a nested INIT replaces it
 static void push_vec_iter(pat_match_state *state)
 {
-    if (state->vec_sp == state->vec_cap) {
-        unsigned new_cap = state->vec_cap ? state->vec_cap * 2 : 8;
-        pat_vec_iter *grown = checked_realloc_array(
-            state->vec_stack, new_cap, sizeof(pat_vec_iter));
-        if (!grown)
-            lisp_panic("pattern vector iterator stack: realloc failed");
-        state->vec_stack = grown;
-        state->vec_cap = new_cap;
-    }
-    pat_vec_iter *slot = &state->vec_stack[state->vec_sp++];
-    slot->vec = state->vec_iter_vec;
-    slot->idx = state->vec_iter_idx;
-    slot->count = state->vec_iter_count;
-    slot->pre = state->vec_iter_pre;
+    if (state->vec_sp == state->vec_cap)
+        state->vec_stack =
+            grow_match_array(state->vec_stack, NULL, &state->vec_cap,
+                             state->vec_sp + 1, sizeof(pat_vec_iter));
+    state->vec_stack[state->vec_sp++] = state->iter;
 }
 
 static void pop_vec_iter(pat_match_state *state)
 {
-    if (state->vec_sp == 0)
-        return; // Unbalanced DONE: leave the iterator unchanged
-    pat_vec_iter *slot = &state->vec_stack[--state->vec_sp];
-    state->vec_iter_vec = slot->vec;
-    state->vec_iter_idx = slot->idx;
-    state->vec_iter_count = slot->count;
-    state->vec_iter_pre = slot->pre;
+    if (state->vec_sp) // else unbalanced DONE: leave the iterator unchanged
+        state->iter = state->vec_stack[--state->vec_sp];
 }
 
-static void free_choice_snapshot(pat_choice_point *cp)
+// Make room for the values now, after those of the choice points.
+static void find_current_vars(pat_match_state *state)
 {
-    free(cp->bindings);
-    free(cp->bound);
-    free(cp->level_lists);
-    free(cp->level_tails);
-    free(cp->vec_stack);
-    cp->bindings = NULL;
-    cp->bound = NULL;
-    cp->level_lists = NULL;
-    cp->level_tails = NULL;
-    cp->vec_stack = NULL;
-    cp->vec_sp = 0;
+    unsigned n = state->pattern->var_count;
+    size_t needed = ((size_t)state->choice_sp + 1) * state->var_words;
+    if (needed > UINT_MAX)
+        lisp_panic("pattern match: capacity overflow");
+    if (needed > state->vars_cap)
+        state->vars =
+            grow_match_array(state->vars, state->space->vars, &state->vars_cap,
+                             (unsigned)needed, sizeof(unsigned));
+    state->bindings = state->vars + (needed - state->var_words);
+    state->level_lists = state->bindings + n;
+    state->level_tails = state->level_lists + (size_t)n * state->max_depth;
+    state->bound = state->level_tails + (size_t)n * state->max_depth;
 }
 
-// Initialize match state - returns false on allocation failure
-static bool init_match_state(pat_match_state *state, compiled_pattern *pat,
-                             unsigned input)
+static void init_match_state(pat_match_state *state, pat_match_space *space,
+                             compiled_pattern *pat, unsigned input)
 {
-    memset(state, 0, sizeof(*state));
-
-    state->input = input;
-    state->pattern = pat;
-    state->ip = 0;
-
-    // Input stack
-    state->input_cap = 32;
-    state->input_stack =
-        checked_malloc_array(state->input_cap, sizeof(unsigned));
-    if (!state->input_stack)
-        return false;
-    state->input_sp = 0;
-
-    // Bindings and per-depth ellipsis accumulators. One accumulator row
-    // per nesting depth: sharing rows across depths corrupts bindings when
-    // ellipses nest three or more deep.
-    state->max_depth = 1;
-    for (unsigned i = 0; i < pat->var_count; i++) {
+    *state = (pat_match_state){
+        .space = space,
+        .pattern = pat,
+        .input = input,
+        .input_stack = space->inputs,
+        .input_cap = sizeof(space->inputs) / sizeof(*space->inputs),
+        .vars = space->vars,
+        .vars_cap = sizeof(space->vars) / sizeof(*space->vars),
+        .choices = space->choices,
+        .choice_cap = sizeof(space->choices) / sizeof(*space->choices),
+        .max_depth = 1,
+    };
+    // One accumulator row per nesting depth: sharing rows across depths
+    // corrupts bindings when ellipses nest three or more deep.
+    for (unsigned i = 0; i < pat->var_count; i++)
         if (pat->var_slots[i].depth > state->max_depth)
             state->max_depth = pat->var_slots[i].depth;
-    }
-    if (pat->var_count > 0) {
-        unsigned total = pat->var_count * state->max_depth;
-        state->bindings =
-            checked_calloc_array(pat->var_count, sizeof(unsigned));
-        state->bound =
-            checked_calloc_array(pat->var_count, sizeof(unsigned));
-        state->level_lists = checked_calloc_array(total, sizeof(unsigned));
-        state->level_tails = checked_calloc_array(total, sizeof(unsigned));
-        if (!state->bindings || !state->bound || !state->level_lists ||
-            !state->level_tails) {
-            free_match_arrays(state);
-            return false;
-        }
-    }
-
-    // Choice points
-    state->choice_cap = 16;
-    state->choices =
-        checked_malloc_array(state->choice_cap, sizeof(pat_choice_point));
-    if (!state->choices) {
-        free_match_arrays(state);
-        return false;
-    }
-    state->choice_sp = 0;
-    return true;
+    size_t words = (size_t)pat->var_count * (2 + 2 * (size_t)state->max_depth);
+    if (words > UINT_MAX)
+        lisp_panic("pattern match: capacity overflow");
+    state->var_words = (unsigned)words;
+    find_current_vars(state);
+    memset(state->bindings, 0, words * sizeof(unsigned));
 }
 
-// Cleanup match state
 static void cleanup_match_state(pat_match_state *state)
 {
-    for (unsigned i = 0; i < state->choice_sp; i++) {
-        free_choice_snapshot(&state->choices[i]);
-    }
-    free_match_arrays(state);
-    free(state->choices);
-    state->choices = NULL;
+    if (state->input_stack != state->space->inputs)
+        free(state->input_stack);
+    if (state->vars != state->space->vars)
+        free(state->vars);
+    if (state->choices != state->space->choices)
+        free(state->choices);
+    free(state->vec_stack);
+    free(state->saved_iters);
 }
 
-// Push input onto stack
 static void push_input(pat_match_state *state, unsigned input)
 {
-    if (state->input_sp >= state->input_cap) {
-        unsigned new_cap = checked_grow_capacity(
-            state->input_cap, sizeof(unsigned),
-            "pattern input stack: capacity overflow");
-        unsigned *new_stack =
-            checked_realloc_array(state->input_stack, new_cap,
-                                  sizeof(unsigned));
-        if (!new_stack)
-            lisp_panic("pattern input stack: realloc failed");
-        state->input_stack = new_stack;
-        state->input_cap = new_cap;
-    }
+    if (state->input_sp == state->input_cap)
+        state->input_stack =
+            grow_match_array(state->input_stack, state->space->inputs,
+                             &state->input_cap, state->input_sp + 1,
+                             sizeof(unsigned));
     state->input_stack[state->input_sp++] = input;
 }
 
-// Pop input from stack
 static bool pop_input(pat_match_state *state, unsigned *input_out)
 {
     if (state->input_sp == 0)
@@ -1090,99 +1099,70 @@ static bool pop_input(pat_match_state *state, unsigned *input_out)
     return true;
 }
 
-static unsigned *copy_choice_array(unsigned *src, unsigned len)
-{
-    if (!src || len == 0)
-        return NULL;
-    unsigned *copy = checked_malloc_array(len, sizeof(unsigned));
-    if (!copy)
-        lisp_panic("pattern choice snapshot: allocation failed");
-    memcpy(copy, src, len * sizeof(unsigned));
-    return copy;
-}
-
-// Push choice point
 static void push_choice(pat_match_state *state, unsigned retry_ip)
 {
-    if (state->choice_sp >= state->choice_cap) {
-        unsigned new_cap = checked_grow_capacity(
-            state->choice_cap, sizeof(pat_choice_point),
-            "pattern choice stack: capacity overflow");
-        pat_choice_point *new_choices = checked_realloc_array(
-            state->choices, new_cap, sizeof(pat_choice_point));
-        if (!new_choices)
-            lisp_panic("pattern choice stack: realloc failed");
-        state->choices = new_choices;
-        state->choice_cap = new_cap;
-    }
-    pat_choice_point *cp = &state->choices[state->choice_sp++];
-    cp->input = state->input;
-    cp->ip = retry_ip;
-    cp->input_sp = state->input_sp;
-    cp->vec_iter_vec = state->vec_iter_vec;
-    cp->vec_iter_idx = state->vec_iter_idx;
-    cp->vec_iter_count = state->vec_iter_count;
-    cp->vec_iter_pre = state->vec_iter_pre;
-
-    unsigned n = state->pattern ? state->pattern->var_count : 0;
-    cp->bindings = copy_choice_array(state->bindings, n);
-    cp->bound = copy_choice_array(state->bound, n);
-    cp->level_lists =
-        copy_choice_array(state->level_lists, n * state->max_depth);
-    cp->level_tails =
-        copy_choice_array(state->level_tails, n * state->max_depth);
-    cp->vec_sp = state->vec_sp;
-    cp->vec_stack = NULL;
+    if (state->choice_sp == state->choice_cap)
+        state->choices =
+            grow_match_array(state->choices, state->space->choices,
+                             &state->choice_cap, state->choice_sp + 1,
+                             sizeof(pat_choice_point));
+    state->choices[state->choice_sp++] = (pat_choice_point){
+        .input = state->input,
+        .ip = retry_ip,
+        .input_sp = state->input_sp,
+        .iter = state->iter,
+        .saved_iters = state->saved_iters_len,
+        .vec_sp = state->vec_sp,
+    };
     if (state->vec_sp) {
-        cp->vec_stack = checked_malloc_array(state->vec_sp,
-                                             sizeof(pat_vec_iter));
-        if (!cp->vec_stack)
-            lisp_panic("pattern choice stack: snapshot alloc failed");
-        memcpy(cp->vec_stack, state->vec_stack,
+        unsigned len = state->saved_iters_len + state->vec_sp;
+        if (len > state->saved_iters_cap)
+            state->saved_iters =
+                grow_match_array(state->saved_iters, NULL,
+                                 &state->saved_iters_cap, len,
+                                 sizeof(pat_vec_iter));
+        memcpy(state->saved_iters + state->saved_iters_len, state->vec_stack,
                state->vec_sp * sizeof(pat_vec_iter));
+        state->saved_iters_len = len;
     }
+    // The values so far stay as they are, and a copy of them goes on.
+    find_current_vars(state);
+    memcpy(state->bindings, state->bindings - state->var_words,
+           state->var_words * sizeof(unsigned));
 }
 
-// Backtrack to previous choice point
+// Forget the last choice point; the match goes on as it is.
+static void commit_choice(pat_match_state *state)
+{
+    state->saved_iters_len = state->choices[--state->choice_sp].saved_iters;
+    const unsigned *now = state->bindings;
+    find_current_vars(state);
+    memcpy(state->bindings, now, state->var_words * sizeof(unsigned));
+}
+
+// Return to the last choice point. False if there is none.
 static bool backtrack(pat_match_state *state)
 {
-    if (state->choice_sp == 0) {
+    if (state->choice_sp == 0)
         return false;
-    }
 
-    pat_choice_point *cp = &state->choices[--state->choice_sp];
+    const pat_choice_point *cp = &state->choices[--state->choice_sp];
     state->input = cp->input;
     state->ip = cp->ip;
     state->input_sp = cp->input_sp;
-    state->vec_iter_vec = cp->vec_iter_vec;
-    state->vec_iter_idx = cp->vec_iter_idx;
-    state->vec_iter_count = cp->vec_iter_count;
-    state->vec_iter_pre = cp->vec_iter_pre;
+    state->iter = cp->iter;
     state->vec_sp = cp->vec_sp;
+    state->saved_iters_len = cp->saved_iters;
     if (cp->vec_sp)
-        memcpy(state->vec_stack, cp->vec_stack,
+        memcpy(state->vec_stack, state->saved_iters + cp->saved_iters,
                cp->vec_sp * sizeof(pat_vec_iter));
-
-    unsigned n = state->pattern ? state->pattern->var_count : 0;
-    if (n) {
-        unsigned total = n * state->max_depth;
-        memcpy(state->bindings, cp->bindings, n * sizeof(unsigned));
-        memcpy(state->bound, cp->bound, n * sizeof(unsigned));
-        memcpy(state->level_lists, cp->level_lists,
-               total * sizeof(unsigned));
-        memcpy(state->level_tails, cp->level_tails,
-               total * sizeof(unsigned));
-        // ELLIPSIS_ACCUM appends by mutating the shared tail cells in
-        // place, so restoring the head/tail pointers alone would leave
-        // elements accumulated after this snapshot spliced into the lists.
-        // Sever the restored tails to drop them.
-        for (unsigned i = 0; i < total; i++) {
-            if (IS_PAIR(state->level_tails[i]))
-                cell_set_cdr(state->level_tails[i], 0);
-        }
-    }
-    free_choice_snapshot(cp);
-
+    find_current_vars(state);
+    // ELLIPSIS_ACCUM appends by mutating the last pairs in place, so those
+    // accumulated since are still in the lists. Sever them.
+    size_t rows = (size_t)state->pattern->var_count * state->max_depth;
+    for (size_t i = 0; i < rows; i++)
+        if (IS_PAIR(state->level_tails[i]))
+            cell_set_cdr(state->level_tails[i], 0);
     return true;
 }
 
@@ -1260,11 +1240,9 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
         return TOK_ERROR;
     }
 
+    pat_match_space space;
     pat_match_state state;
-    if (!init_match_state(&state, pat, input)) {
-        show_error("pattern match: out of memory");
-        return TOK_ERROR;
-    }
+    init_match_state(&state, &space, pat, input);
     state.check_literal_bindings = check_literal_bindings;
     state.literal_closure_env = closure_env;
     state.literal_use_env = use_env;
@@ -1407,10 +1385,8 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
             break;
 
         case PAT_COMMIT:
-            if (state.choice_sp > 0) {
-                free_choice_snapshot(&state.choices[state.choice_sp - 1]);
-                state.choice_sp--;
-            }
+            if (state.choice_sp > 0)
+                commit_choice(&state);
             break;
 
         case PAT_ELLIPSIS_SAVE:
@@ -1549,19 +1525,19 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
             // otherwise clobber the outer iteration and silently drop
             // elements
             push_vec_iter(&state);
-            state.vec_iter_vec = state.input;
-            state.vec_iter_pre = pre_count;
-            state.vec_iter_count = len - pre_count - post_count;
-            state.vec_iter_idx = 0;
+            state.iter.vec = state.input;
+            state.iter.pre = pre_count;
+            state.iter.count = len - pre_count - post_count;
+            state.iter.idx = 0;
             break;
         }
 
         case PAT_VEC_ELLIPSIS_NEXT:
             // Check if iteration is done
-            if (state.vec_iter_idx >= state.vec_iter_count) {
+            if (state.iter.idx >= state.iter.count) {
                 state.ip = instr->operand;  // Jump to done label
             } else {
-                state.vec_iter_idx++;
+                state.iter.idx++;
             }
             break;
 
@@ -1572,13 +1548,13 @@ static unsigned execute_pattern_impl(compiled_pattern *pat, unsigned input,
         case PAT_INPUT_VEC_ITER: {
             // Access current ellipsis iteration element
             // idx is incremented before access, so ranges from 1 to vec_iter_count
-            vector_data *vd = pattern_vector_data(state.vec_iter_vec);
-            if (!vd || state.vec_iter_idx == 0) {
+            vector_data *vd = pattern_vector_data(state.iter.vec);
+            if (!vd || state.iter.idx == 0) {
                 if (!backtrack(&state))
                     failed = true;
                 break;
             }
-            unsigned idx = state.vec_iter_pre + state.vec_iter_idx - 1;
+            unsigned idx = state.iter.pre + state.iter.idx - 1;
             if (idx >= vd->len) {
                 if (!backtrack(&state))
                     failed = true;

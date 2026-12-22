@@ -1,12 +1,11 @@
 ;;; Atom-table growth under keyword shadowing.
 ;;;
-;;; The atom table has a fixed size and the process panics with "atom table
-;;; full" once it is exhausted. The CPS interpreter expands an inner lambda's
+;;; Symbols are never freed. The CPS interpreter expands an inner lambda's
 ;;; body every time the lambda is made, so a macro used there is expanded
 ;;; again on every call. If an expansion minted a symbol - as renaming a
 ;;; template's if past a use site that rebinds if once did, two per expansion
 ;;; here - the million expansions below (500000 calls of each procedure) would
-;;; overrun the table. Core keywords are renamed to their permanent core
+;;; leave millions behind. Core keywords are renamed to their permanent core
 ;;; aliases instead. Run by `make test-atom-growth` in both engines.
 
 (define-syntax my-when

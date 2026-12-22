@@ -319,7 +319,6 @@ typedef struct {
 // Constants
 // ============================================================================
 
-#define TABLE_SIZE 999983             // Size of atom table (prime for hashing)
 #define SEMISPACE_SIZE (16384 * 1024) // Size of each GC semispace (16M cells)
 #define INITIAL_STRING_CAP 32         // Initial capacity for string buffers
 
@@ -420,10 +419,9 @@ typedef struct {
     unsigned hptr;
     unsigned mmin;
     unsigned nmin;
-    const char **atom_table; // Dynamically allocated atom table
-    bool *atom_uninterned;   // Slots excluded from name-based interning
-    unsigned atom_count;     // Number of atoms in table (for load factor)
-    unsigned atom_table_cap; // Current capacity of atom table
+    const char **atom_table; // The name of each atom, by its id
+    bool *atom_uninterned;   // Whether each is out of reach of its name
+    unsigned atom_count;     // Number of atoms, the ids being 0 to one less
     unsigned atom_quote;
     unsigned atom_true;
     unsigned atom_false;

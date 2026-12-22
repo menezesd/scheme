@@ -735,12 +735,9 @@ cps_capture_backtrace(unsigned handler, unsigned env, unsigned cont)
         unsigned body = proc ? car(CELL_CDR(proc)) : 0;
         source_info info;
         bool located = body && reader_source_info(body, &info);
-        const char *name = located && info.name >= 0 &&
-                                   (uint64_t)info.name < ctx.atom_table_cap
-                               ? ctx.atom_table[info.name]
-                               : NULL;
-        if (!name && proc && IS_ATOM(binding) && atom_is_valid(binding))
-            name = ctx.atom_table[CELL_ID(binding)];
+        const char *name = located ? atom_name(info.name) : NULL;
+        if (!name && proc && IS_ATOM(binding))
+            name = atom_name(CELL_ID(binding));
         if (!proc && env_is_toplevel(kenv))
             continue; // top level
         if (backtrace_hides(name, located ? info.file : NULL))

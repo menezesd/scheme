@@ -519,48 +519,60 @@ static inline void tramp_error(void)
 // Atom/String Interning
 // ============================================================================
 
-// Hash function for strings
-int hash_function(const char *s);
-
-// Intern a string into the atom table
+// The id of the symbol with this name, made if there is none yet.
 int intern(const char *s);
+
+// The name of the atom with this id, or NULL if there is none.
+static inline const char *atom_name(int64_t id)
+{
+    return (uint64_t)id < ctx.atom_count ? ctx.atom_table[id] : NULL;
+}
+
+// Make room for id in a table of a byte for each atom, of size *cap: with
+// zeros, allocating it on first use. False if id is no atom's, or there is no
+// memory; the table then is as it was.
+bool atom_marks_fit(uint8_t **marks, size_t *cap, int64_t id);
 
 // Create a fresh symbol whose name cannot be used to recover its identity.
 unsigned make_uninterned_symbol(const char *name);
 bool atom_is_uninterned(unsigned atom);
 
-// Core keywords (enum core_form). atom_core_forms, indexed by atom id, holds
-// the form a core keyword's interned name stands for, or the form flagged
-// with CORE_ALIAS_FLAG for its core alias; 0 for every other atom.
+// What is known of each atom, by its id: in the low bits the core form
+// (enum core_form) its name stands for if it is a core keyword's interned
+// name, or, with CORE_ALIAS_FLAG, if it is that keyword's core alias; and
+// ATOM_LOCAL_FLAG once it has been bound in a frame that is not top level.
 #define CORE_ALIAS_FLAG 0x80
-extern uint8_t *atom_core_forms;
+#define ATOM_LOCAL_FLAG 0x40
+#define CORE_FORM_MASK 0x3F
+extern uint8_t *atom_flags;
+extern size_t atom_flags_cap;
 extern int64_t core_form_keywords[CF_COUNT];
 // Set once any core alias is bound - by a template that hands one to a
 // binding form it does not know (a do, a user macro). Until then a core
 // alias can be dispatched on without looking it up.
 extern bool core_alias_bound;
 
-static inline unsigned atom_core_entry(int64_t id)
+static inline unsigned atom_flags_of(int64_t id)
 {
-    return (uint64_t)id < ctx.atom_table_cap ? atom_core_forms[id] : 0;
+    return (uint64_t)id < atom_flags_cap ? atom_flags[id] : 0;
 }
 
 static inline int atom_core_form(int64_t id)
 {
-    return (int)(atom_core_entry(id) & ~CORE_ALIAS_FLAG);
+    return (int)(atom_flags_of(id) & CORE_FORM_MASK);
 }
 
 static inline bool atom_is_core_alias(int64_t id)
 {
-    return (atom_core_entry(id) & CORE_ALIAS_FLAG) != 0;
+    return (atom_flags_of(id) & CORE_ALIAS_FLAG) != 0;
 }
 
 // The interned keyword a core alias stands for; any other id unchanged.
 static inline int64_t kw_canon(int64_t id)
 {
-    unsigned entry = atom_core_entry(id);
-    return (entry & CORE_ALIAS_FLAG)
-               ? core_form_keywords[entry & ~CORE_ALIAS_FLAG]
+    unsigned flags = atom_flags_of(id);
+    return (flags & CORE_ALIAS_FLAG)
+               ? core_form_keywords[flags & CORE_FORM_MASK]
                : id;
 }
 
@@ -569,11 +581,22 @@ static inline unsigned core_alias_cell(int form)
     return CELL_CORE_ALIAS_BASE + (unsigned)form;
 }
 
-// For every frame builder: record that a core alias became a binder.
-static inline void note_binder(unsigned var)
+// For whatever binds a name at top level: record that a core alias became a
+// binder.
+static inline void note_toplevel_binder(unsigned var)
 {
     if (IS_ATOM(var) && atom_is_core_alias(CELL_ID(var)))
         core_alias_bound = true;
+}
+
+// For every builder of any other frame: also record that lookups of the name
+// have to look in such frames from now on (see find_first_frame, env.c).
+void note_new_local_name(unsigned var);
+
+static inline void note_binder(unsigned var)
+{
+    if (IS_ATOM(var) && !(atom_flags_of(CELL_ID(var)) & ATOM_LOCAL_FLAG))
+        note_new_local_name(var);
 }
 
 // A core alias heading a form, for a dispatcher: true when it can be taken as

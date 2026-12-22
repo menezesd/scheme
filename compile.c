@@ -3109,6 +3109,7 @@ static compile_result compile_let_syntax(unsigned expr, compile_ctx *cctx,
         }
 
         // Add to frame
+        note_binder(name);
         gc_protect(&transformer);
         unsigned vc = alloc_cons(name, frame_vars);
         gc_protect(&vc);
@@ -3125,7 +3126,7 @@ static compile_result compile_let_syntax(unsigned expr, compile_ctx *cctx,
         cell_set_car(frame, frame_vars);
         cell_set_cdr(frame, frame_vals);
     } else {
-        new_env = alloc_cons(alloc_cons(frame_vars, frame_vals), cctx->env);
+        new_env = extend_env(frame_vars, frame_vals, cctx->env);
     }
 
     // Push a new runtime frame for the body
@@ -3979,13 +3980,13 @@ static void note_procedure_source(code_object *code, int64_t name_id,
         code->source_line =
             code_line_at(parent->code, parent->code->code_len);
     }
-    bool named = name_id >= 0 && (uint64_t)name_id < ctx.atom_table_cap;
-    if (!named && !file)
+    const char *name = atom_name(name_id);
+    if (!name && !file)
         return;
     code_source *src = code_source_of(code);
     if (!src)
         return;
-    src->name = named ? ctx.atom_table[name_id] : NULL;
+    src->name = name;
     src->file = file;
 }
 
@@ -4055,12 +4056,8 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
 
         gc_unprotect(1);
 
-        if (vars) {
-            unsigned frame = alloc_cons(vars, vals);
-            gc_protect(&frame);
-            lambda_env = alloc_cons(frame, lambda_env);
-            gc_unprotect(1);
-        }
+        if (vars)
+            lambda_env = extend_env(vars, vals, lambda_env);
     }
 
     // Create new compilation context for lambda body with shadowed params
@@ -4346,8 +4343,7 @@ static unsigned extend_compile_env_frame(unsigned env, unsigned entries,
         vars = alloc_cons(name, vars);
         vals = alloc_cons(0, vals);
     }
-    unsigned frame = alloc_cons(vars, vals);
-    return alloc_cons(frame, env);
+    return extend_env(vars, vals, env);
 }
 
 static unsigned extend_compile_env_with_names(unsigned env, unsigned names)
@@ -4666,8 +4662,7 @@ static unsigned extend_compile_env_with_binding(unsigned env, unsigned name)
     unsigned vals = alloc_cons(0, 0);
     gc_protect(&vals);
     unsigned vars = alloc_cons(name, 0);
-    unsigned frame = alloc_cons(vars, vals);
-    return alloc_cons(frame, env);
+    return extend_env(vars, vals, env);
 }
 
 static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
@@ -5897,9 +5892,7 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
             frame_vals = val;
         }
 
-        unsigned frame = alloc_cons(frame_vars, frame_vals);
-        gc_protect(&frame);
-        cctx->env = alloc_cons(frame, cctx->env);
+        cctx->env = extend_env(frame_vars, frame_vals, cctx->env);
     }
 
     // Let slots. In a stack-local body a binding that no closure

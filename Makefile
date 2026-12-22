@@ -442,7 +442,7 @@ test-gcstress: $(TARGET)
 	done
 
 # A million macro expansions under keyword shadowing in each engine: none may
-# mint a symbol, since the atom table is fixed-size and panics when full.
+# mint a symbol, since symbols are never freed.
 test-atom-growth: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-atom-growth.XXXXXX") || exit 1; \
 	trap 'rm -f "$$tmp"' EXIT; \

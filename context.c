@@ -18,8 +18,8 @@
  * 5. Free external resources (strings, bignums, vectors) in old space
  *
  * ## Atom Interning
- * Symbols are interned using FNV-1a hashing with open addressing.
- * The atom table maps string -> unique ID, ensuring (eq? 'foo 'foo) is #t.
+ * Every symbol has an id, counting up from 0, that indexes the table of names.
+ * An FNV-1a hash index from name to id ensures that (eq? 'foo 'foo) is #t.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -80,7 +80,8 @@ tramp_state tramp;
 unsigned gensym_counter = 0;
 
 // See enum core_form and context.h.
-uint8_t *atom_core_forms = NULL; // Allocated in init_heap
+uint8_t *atom_flags;
+size_t atom_flags_cap;
 int64_t core_form_keywords[CF_COUNT];
 bool core_alias_bound = false;
 
@@ -912,24 +913,6 @@ void init_heap(void)
 {
     setlocale(LC_CTYPE, "");
     init_gc_stress();
-    // Allocate atom table
-    ctx.atom_table_cap = TABLE_SIZE;
-    size_t table_size = ctx.atom_table_cap * sizeof(const char *);
-    ctx.atom_table = malloc(table_size);
-    if (!ctx.atom_table) {
-        fprintf(stderr, "Fatal: failed to allocate %zu bytes for atom table\n",
-                table_size);
-        exit(EXIT_FAILURE);
-    }
-    memset(ctx.atom_table, 0, table_size);
-    ctx.atom_uninterned = calloc(ctx.atom_table_cap, sizeof(bool));
-    atom_core_forms = calloc(ctx.atom_table_cap, sizeof(uint8_t));
-    if (!ctx.atom_uninterned || !atom_core_forms) {
-        fprintf(stderr, "Fatal: failed to allocate atom metadata\n");
-        exit(EXIT_FAILURE);
-    }
-    ctx.atom_count = 0;
-
     // Generational GC enabled
     ctx.nursery_start = SEMISPACE_SIZE - NURSERY_SIZE;
     ctx.nursery_ptr = ctx.nursery_start;
@@ -2862,9 +2845,7 @@ bool atom_is_valid(unsigned atom)
 {
     if (!IS_ATOM(atom))
         return false;
-    int64_t id = CELL_ID(atom);
-    return id >= 0 && (uint64_t)id < ctx.atom_table_cap &&
-           ctx.atom_table[id] != NULL;
+    return atom_name(CELL_ID(atom)) != NULL;
 }
 
 bool vector_data_check(const vector_data *vd)
@@ -2949,109 +2930,106 @@ unsigned make_halt_cont(void)
 // Atom/String Interning
 // ============================================================================
 
-// Hash function using current table capacity
-static int hash_with_cap(const char *s, unsigned cap)
+// Atom ids count up from 0 as symbols are made, and index ctx.atom_table and
+// the tables beside it. Cells and code hold them, so an atom keeps its id, and
+// none is ever freed.
+static unsigned atom_table_cap;
+
+// Where to find the interned atoms by name: open addressing with linear
+// probing, its size a power of two and at most half of it in use.
+static struct atom_index_entry {
+    uint32_t hash;
+    uint32_t id_plus_one; // 0 if the entry is free
+} *atom_index;
+static unsigned atom_index_cap;
+static unsigned atom_index_len;
+
+bool atom_marks_fit(uint8_t **marks, size_t *cap, int64_t id)
+{
+    if (id < 0 || (uint64_t)id >= ctx.atom_count)
+        return false;
+    if ((uint64_t)id < *cap)
+        return true;
+    uint8_t *grown = realloc(*marks, atom_table_cap);
+    if (!grown)
+        return false;
+    memset(grown + *cap, 0, atom_table_cap - *cap);
+    *marks = grown;
+    *cap = atom_table_cap;
+    return true;
+}
+
+static int new_atom(const char *name, bool uninterned)
+{
+    if (ctx.atom_count == atom_table_cap) {
+        atom_table_cap = atom_table_cap ? 2 * atom_table_cap : 4096;
+        ctx.atom_table = checked_realloc_array(ctx.atom_table, atom_table_cap,
+                                               sizeof(*ctx.atom_table));
+        ctx.atom_uninterned =
+            checked_realloc_array(ctx.atom_uninterned, atom_table_cap,
+                                  sizeof(*ctx.atom_uninterned));
+        if (!ctx.atom_table || !ctx.atom_uninterned)
+            lisp_panic("failed to allocate memory for atoms");
+    }
+    char *copy = checked_string_copy(name);
+    if (!copy)
+        lisp_panic("failed to allocate memory for atom");
+    int id = (int)ctx.atom_count++;
+    ctx.atom_table[id] = copy;
+    ctx.atom_uninterned[id] = uninterned;
+    return id;
+}
+
+static uint32_t name_hash(const char *s)
 {
     uint64_t h = FNV_OFFSET_BASIS;
     for (const char *p = s; *p; ++p) {
         h ^= (uint64_t)(unsigned char)*p;
         h *= FNV_PRIME;
     }
-    return (int)(h % cap);
+    return (uint32_t)(h ^ (h >> 32));
 }
 
-int hash_function(const char *s)
+static void grow_atom_index(void)
 {
-    return hash_with_cap(s, ctx.atom_table_cap);
-}
-
-static bool str_equals(const char *a, const char *b)
-{
-    return strcmp(a, b) == 0;
-}
-
-// Symbol interning cache with move-to-front (LRU approximation)
-#define INTERN_CACHE_SIZE 16
-typedef struct {
-    const char *str; // Pointer into atom_table (not owned)
-    int atom_id;
-} intern_cache_entry;
-static intern_cache_entry intern_cache[INTERN_CACHE_SIZE];
-
-// Move cache entry at index i to front
-static inline void intern_cache_move_to_front(int i)
-{
-    if (i == 0)
-        return;
-    intern_cache_entry tmp = intern_cache[i];
-    for (int j = i; j > 0; j--) {
-        intern_cache[j] = intern_cache[j - 1];
+    unsigned cap = atom_index_cap ? 2 * atom_index_cap : 8192;
+    struct atom_index_entry *grown =
+        checked_calloc_array(cap, sizeof(*atom_index));
+    if (!grown)
+        lisp_panic("failed to allocate memory for atoms");
+    for (unsigned i = 0; i < atom_index_cap; i++) {
+        if (!atom_index[i].id_plus_one)
+            continue;
+        unsigned slot = atom_index[i].hash & (cap - 1);
+        while (grown[slot].id_plus_one)
+            slot = (slot + 1) & (cap - 1);
+        grown[slot] = atom_index[i];
     }
-    intern_cache[0] = tmp;
-}
-
-// Insert new entry at front, shifting others down
-static inline void intern_cache_insert_front(const char *str, int atom_id)
-{
-    for (int j = INTERN_CACHE_SIZE - 1; j > 0; j--) {
-        intern_cache[j] = intern_cache[j - 1];
-    }
-    intern_cache[0].str = str;
-    intern_cache[0].atom_id = atom_id;
-}
-
-static int atom_slot(const char *s, bool uninterned)
-{
-    // Atom IDs are table slots and are stored throughout the heap and
-    // environments.  Rehashing would move entries and silently change the
-    // identity of existing symbols, so this table must retain stable slots.
-    // The probe loop below reports a controlled failure only if this fixed
-    // table is actually full.
-
-    int hash_value = hash_function(s);
-    int original_hash = hash_value;
-
-    for (int i = 1; ctx.atom_table[hash_value] &&
-                    (uninterned || ctx.atom_uninterned[hash_value] ||
-                     !str_equals(ctx.atom_table[hash_value], s));
-         i++) {
-        hash_value = (original_hash + i) % (int)ctx.atom_table_cap;
-        // Prevent an infinite probe loop if the fixed table is full.
-        if ((unsigned)i >= ctx.atom_table_cap) {
-            lisp_panic("atom table full");
-        }
-    }
-
-    if (!ctx.atom_table[hash_value]) {
-        ctx.atom_table[hash_value] = checked_string_copy(s);
-        if (!ctx.atom_table[hash_value]) {
-            lisp_panic("failed to allocate memory for atom");
-        }
-        ctx.atom_uninterned[hash_value] = uninterned;
-        ctx.atom_count++;
-    }
-
-    return hash_value;
+    free(atom_index);
+    atom_index = grown;
+    atom_index_cap = cap;
 }
 
 int intern(const char *s)
 {
-    // Only interned symbols participate in the name lookup cache.
-    for (int i = 0; i < INTERN_CACHE_SIZE; i++) {
-        if (intern_cache[i].str && strcmp(intern_cache[i].str, s) == 0) {
-            intern_cache_move_to_front(i);
-            return intern_cache[0].atom_id;
-        }
+    if (2 * atom_index_len >= atom_index_cap)
+        grow_atom_index();
+    uint32_t hash = name_hash(s);
+    unsigned slot = hash & (atom_index_cap - 1);
+    for (; atom_index[slot].id_plus_one; slot = (slot + 1) & (atom_index_cap - 1)) {
+        int id = (int)(atom_index[slot].id_plus_one - 1);
+        if (atom_index[slot].hash == hash && strcmp(ctx.atom_table[id], s) == 0)
+            return id;
     }
-    int hash_value = atom_slot(s, false);
-    // Insert at front of cache
-    intern_cache_insert_front(ctx.atom_table[hash_value], hash_value);
-    return hash_value;
+    int id = new_atom(s, false);
+    atom_index[slot] = (struct atom_index_entry){hash, (uint32_t)id + 1};
+    atom_index_len++;
+    return id;
 }
 
 unsigned make_uninterned_symbol(const char *name)
 {
-    int id = atom_slot(name, true);
+    int id = new_atom(name, true);
     unsigned symbol = alloc();
     CELL_TYPE(symbol) = BT_ATOM;
     CELL_ID(symbol) = id;
@@ -3307,12 +3285,13 @@ bool assoc_list_has_atom_key_id(unsigned assoc_list, int64_t id)
 
 bool feature_id_available(int64_t id)
 {
-    if (id < 0 || (unsigned)id >= ctx.atom_table_cap || !ctx.atom_table[id])
+    const char *name = atom_name(id);
+    if (!name)
         return false;
     const char *const *features = feature_names();
     size_t feature_count = feature_name_count();
     for (size_t i = 0; i < feature_count; i++) {
-        if (strcmp(ctx.atom_table[id], features[i]) == 0)
+        if (strcmp(name, features[i]) == 0)
             return true;
     }
     return false;
@@ -4633,17 +4612,31 @@ static void init_permanent_atom(unsigned cell_id, const char *name)
 // but they must not share an atom id with any symbol: eq?, case, memq,
 // hashing and macro pattern variables all compare atoms by id, so interning
 // them as "true"/"false" made (eq? 'true #t) true and let a pattern variable
-// named true substitute into a literal #t. A private uninterned slot cannot be
+// named true substitute into a literal #t. An uninterned atom cannot be
 // reached by intern or string->symbol.
 static void init_boolean_atom(unsigned cell_id, const char *name)
 {
     CELL_TYPE(cell_id) = BT_ATOM;
-    CELL_ID(cell_id) = atom_slot(name, true);
+    CELL_ID(cell_id) = new_atom(name, true);
 }
 
-// Record each core keyword in atom_core_forms and give it its core alias: a
-// permanent atom in reserved space (so it needs no GC root) whose private slot
+// Record each core keyword in atom_flags and give it its core alias: a
+// permanent atom in reserved space (so it needs no GC root) which
 // prints as the keyword, like the booleans' (see enum core_form).
+static void add_atom_flags(int64_t id, unsigned flags)
+{
+    if (!atom_marks_fit(&atom_flags, &atom_flags_cap, id))
+        lisp_panic("failed to allocate memory for atoms");
+    atom_flags[id] |= (uint8_t)flags;
+}
+
+void note_new_local_name(unsigned var)
+{
+    note_toplevel_binder(var);
+    if (atom_is_valid(var))
+        add_atom_flags(CELL_ID(var), ATOM_LOCAL_FLAG);
+}
+
 static void init_core_forms(void)
 {
     static const char *const names[CF_COUNT] = {
@@ -4674,16 +4667,15 @@ static void init_core_forms(void)
     for (int form = CF_NONE + 1; form < CF_COUNT; form++) {
         int64_t id = intern(names[form]);
         core_form_keywords[form] = id;
-        atom_core_forms[id] = (uint8_t)form;
+        add_atom_flags(id, (unsigned)form);
         unsigned alias = core_alias_cell(form);
         CELL_TYPE(alias) = BT_ATOM;
-        CELL_ID(alias) = atom_slot(names[form], true);
-        atom_core_forms[CELL_ID(alias)] = (uint8_t)(form | CORE_ALIAS_FLAG);
+        CELL_ID(alias) = new_atom(names[form], true);
+        add_atom_flags(CELL_ID(alias), (unsigned)form | CORE_ALIAS_FLAG);
     }
     CELL_TYPE(CELL_EXPANDED_LAMBDA) = BT_ATOM;
-    CELL_ID(CELL_EXPANDED_LAMBDA) = atom_slot(names[CF_LAMBDA], true);
-    atom_core_forms[CELL_ID(CELL_EXPANDED_LAMBDA)] =
-        (uint8_t)(CF_LAMBDA | CORE_ALIAS_FLAG);
+    CELL_ID(CELL_EXPANDED_LAMBDA) = new_atom(names[CF_LAMBDA], true);
+    add_atom_flags(CELL_ID(CELL_EXPANDED_LAMBDA), CF_LAMBDA | CORE_ALIAS_FLAG);
 }
 
 void init_keywords(void)
@@ -4767,7 +4759,7 @@ void init_keywords(void)
     ctx.kw_let_syntax = intern("let-syntax");
     ctx.kw_letrec_syntax = intern("letrec-syntax");
     // This marker is private syntax metadata, never a user-spellable symbol.
-    ctx.kw_protected = atom_slot("##protected##", true);
+    ctx.kw_protected = new_atom("##protected##", true);
 
     init_core_forms();
 }

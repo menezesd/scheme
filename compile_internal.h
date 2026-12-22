@@ -23,14 +23,24 @@ void code_register(code_object *code);
 // Optimization (optimize.c)
 // ============================================================================
 
-// Get the size of an instruction (opcode + operands)
-unsigned instruction_size(unsigned op);
+// For each opcode the number of its operands, with the top bit set if the
+// first is a jump target.
+extern const uint8_t opcode_shapes[OP_COUNT];
+
+// The size of an instruction, opcode and operands; 0 if op is no opcode.
+static inline unsigned instruction_size(unsigned op)
+{
+    return op < OP_COUNT ? 1u + (opcode_shapes[op] & 0x7F) : 0;
+}
 
 // True for every opcode whose first operand is a jump target. Shared so that
 // the optimizer's jump fixup and the VM's bytecode verifier cannot disagree:
 // adding a branching opcode and teaching only one of them about it would
 // silently corrupt jump offsets.
-bool is_jump_opcode(unsigned op);
+static inline bool is_jump_opcode(unsigned op)
+{
+    return op < OP_COUNT && (opcode_shapes[op] & 0x80);
+}
 
 // Peephole optimization with proper jump target fixup
 void peephole_optimize(code_object *code);

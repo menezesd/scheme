@@ -2485,7 +2485,7 @@ b")
 
 ;; Renaming to a core alias mints nothing: an inner lambda's body is
 ;; expanded each time it is made in the interpreter, so a gensym per
-;; expansion would grow the fixed-size atom table without bound.
+;; expansion would grow the atom table without bound.
 (define (regress-ck-gensym-counter)
   (let ((s (symbol->string (gensym))))
     (string->number (substring s 1 (string-length s)))))

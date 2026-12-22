@@ -610,10 +610,13 @@ void reader_set_filename(const char *name)
 // String Buffer - eliminates repeated malloc/realloc pattern
 // ============================================================================
 
+// Nearly every token fits in the space of the buffer itself, which therefore
+// cannot be copied or moved.
 typedef struct {
     char *data;
     size_t len;
     size_t cap;
+    char space[INITIAL_STRING_CAP];
 } string_buffer;
 
 static void sb_free(string_buffer *sb);
@@ -621,13 +624,10 @@ static inline bool is_delimiter(int c);
 
 static void sb_init(string_buffer *sb)
 {
-    sb->data = checked_malloc_size(INITIAL_STRING_CAP);
-    if (!sb->data) {
-        lisp_panic("failed to allocate string buffer");
-    }
+    sb->data = sb->space;
     sb->data[0] = '\0';
     sb->len = 0;
-    sb->cap = INITIAL_STRING_CAP;
+    sb->cap = sizeof(sb->space);
 }
 
 static void sb_reserve_append(string_buffer *sb, size_t count)
@@ -643,9 +643,12 @@ static void sb_reserve_append(string_buffer *sb, size_t count)
         if (!checked_grow_capacity_size(new_cap, 1, &new_cap))
             lisp_panic("string buffer too large");
     }
-    char *new_data = checked_realloc_size(sb->data, new_cap);
+    bool in_space = sb->data == sb->space;
+    char *new_data = checked_realloc_size(in_space ? NULL : sb->data, new_cap);
     if (!new_data)
         lisp_panic("failed to grow string buffer");
+    if (in_space)
+        memcpy(new_data, sb->space, sb->len + 1);
     sb->data = new_data;
     sb->cap = new_cap;
 }
@@ -899,14 +902,20 @@ static bool skip_nested_block_comment(void)
 
 static char *sb_finish(string_buffer *sb)
 {
-    return sb->data; // Caller takes ownership
+    // Caller takes ownership
+    if (sb->data != sb->space)
+        return sb->data;
+    char *copy = checked_string_copy_len(sb->data, sb->len);
+    if (!copy)
+        lisp_panic("failed to allocate string");
+    return copy;
 }
 
 static void sb_free(string_buffer *sb)
 {
-    free(sb->data);
-    sb->data = NULL;
-    sb->len = sb->cap = 0;
+    if (sb->data != sb->space)
+        free(sb->data);
+    sb_init(sb);
 }
 
 typedef enum {
@@ -2499,7 +2508,7 @@ static unsigned opt_binding(unsigned var, unsigned init)
 
 // Cache only atom IDs, not heap cells, keyed weakly by the source formals.
 // Re-evaluating the same datum then reuses its private identifiers without
-// retaining the source or growing the fixed atom table on every evaluation.
+// retaining the source or making new symbols on every evaluation.
 static weak_cell_map optional_formal_names;
 static weak_cell_map optional_formal_arities;
 
@@ -2553,15 +2562,8 @@ static bool rewrite_optional_lambda(unsigned formals_cell)
         optargs = opt_symbol_from_id((unsigned)(cached_names >> 32));
         optcheck = opt_symbol_from_id((unsigned)cached_names);
     } else {
-        // Distinct spellings avoid clustering in the fixed-size atom table;
-        // identity is still supplied by uninterning.
-        static uint64_t optional_serial = 0;
-        char name[64];
-        uint64_t serial = optional_serial++;
-        snprintf(name, sizeof(name), "%%optargs%llu", (unsigned long long)serial);
-        optargs = make_uninterned_symbol(name);
-        snprintf(name, sizeof(name), "%%optcheck%llu", (unsigned long long)serial);
-        optcheck = make_uninterned_symbol(name);
+        optargs = make_uninterned_symbol("%optargs");
+        optcheck = make_uninterned_symbol("%optcheck");
         if (IS_PAIR(formals)) {
             cached_names = ((uint64_t)CELL_ID(optargs) << 32) |
                            (unsigned)CELL_ID(optcheck);

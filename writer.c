@@ -1160,10 +1160,9 @@ const char *procedure_name(unsigned proc)
         return code_name(GET_CLOSURE_CODE(proc));
     if (IS_FUNCTION(proc) && IS_PAIR(CELL_CDR(proc))) {
         source_info info;
-        if (reader_source_info(CELL_CAR(CELL_CDR(proc)), &info) &&
-            info.name >= 0 && (uint64_t)info.name < ctx.atom_table_cap)
-            return ctx.atom_table[info.name];
-        return NULL;
+        return reader_source_info(CELL_CAR(CELL_CDR(proc)), &info)
+                   ? atom_name(info.name)
+                   : NULL;
     }
     if (IS_BUILTIN(proc))
         return primitive_name(CELL_ID(proc));
