@@ -2987,6 +2987,7 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned closure = alloc_cons(code_cell, vm->env);
             gc_unprotect(1);
             CELL_TYPE(closure) = BT_VMCLOSURE;
+            vm_count_closure(child);
 
             vm_push(vm, closure);
             break;
@@ -3951,7 +3952,7 @@ static unsigned vm_dispatch(vm_state *vm)
             if (!vm_pop2(vm, &obj, &rtd))
                 break;
             vm->stack[vm->sp++] =
-                record_of_type(obj, rtd) ? ctx.atom_true : ctx.atom_false;
+                record_data(obj, rtd) ? ctx.atom_true : ctx.atom_false;
             break;
         }
 

@@ -94,6 +94,7 @@ struct translator {
     bool ended;
     // Is it a copy, made for a jump to it (see emit_jump)?
     bool copying;
+    bool fixed_env; // see code_object
     bool failed; // out of memory, or not what was expected
 };
 
@@ -326,6 +327,7 @@ static bool find_depths(struct translator *t)
     if (!work)
         return false;
     unsigned work_len = 0;
+    t->fixed_env = code->use_locals;
     bool ok = reach(t, 0, initial_depth(code), work, &work_len);
     while (ok && work_len) {
         unsigned ip = work[--work_len];
@@ -343,6 +345,7 @@ static bool find_depths(struct translator *t)
             ok = false;
             break;
         }
+        t->fixed_env = t->fixed_env && op != OP_PUSHENV;
         unsigned after = depth - pops + pushes;
         if (is_jump_opcode(op)) {
             unsigned target = instruction[1];
@@ -880,21 +883,19 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
             (user == OP_CALL || user == OP_TAILCALL)) {
             unsigned argc = code->code[next + 1];
             next += instruction_size(user);
-            emit2(t, user == OP_CALL ? FAST_CALL_VAR : FAST_TAILCALL_VAR, ip,
-                  argc, next);
+            emit2(t,
+                  user == OP_CALL ? FAST_CALL_VAR_STEADY
+                                  : FAST_TAILCALL_VAR_STEADY,
+                  ip, argc, next);
             put_variable(t, instruction[1], entry);
-            // Nothing called yet: no binding holds this.
+            // Nothing noted yet: no epoch is this.
             for (unsigned i = 7; i < CALL_VAR_SIZE; i++)
                 put(t, UINT_MAX);
         } else {
-            // Going by where it was found when this ran before.
-            bool steady = code->ic_entries[entry].outer;
-            emit0(t, steady ? FAST_LOOKUP_STEADY : FAST_LOOKUP, ip);
+            emit0(t, FAST_LOOKUP_STEADY, ip);
             put_variable(t, instruction[1], entry);
-            if (steady) {
-                put(t, 0);
-                put(t, UINT_MAX);
-            }
+            put(t, 0);
+            put(t, UINT_MAX);
         }
         break;
     }
@@ -1150,6 +1151,7 @@ bool vm_translate(code_object *code)
         goto done;
 
     code->fast = t.out;
+    code->fixed_env = t.fixed_env;
     t.out = NULL;
     // One more than the bytecode uses, which a rest list may take.
     code->max_stack = t.max_depth + 1;

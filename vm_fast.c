@@ -500,7 +500,7 @@ static inline struct answer do_CHARLT(unsigned a, unsigned b)
 
 static inline struct answer do_RECORDOF(unsigned obj, unsigned rtd)
 {
-    return answer(record_of_type(obj, rtd));
+    return answer(record_data(obj, rtd) != NULL);
 }
 
 // The value cell of the binding e is for, in env, if there is a quick way to
@@ -584,38 +584,84 @@ static inline unsigned find_callee(const code_object *code, const unsigned *pc,
 }
 
 // Note, for the next times, the cell of the variable that the lookup at pc
-// has just found the value of, if there is no more to finding it.
+// has just found the value of. If there is more to finding it, have the lookup
+// do so every time.
 static void note_cell(const code_object *code, unsigned *pc)
 {
     const struct vm_ic_entry *e = &code->ic_entries[pc[3]];
-    if (e->outer && e->stamp == env_binding_stamp(pc[2]) &&
+    if (vm_is_steady(code, e) && e->stamp == env_binding_stamp(pc[2]) &&
         !IS_BINDING_REF(car(e->cell)) && env_note_steady(pc[2], STEADY_CELL)) {
         pc[5] = e->cell;
         pc[6] = env_steady_epoch;
+    } else {
+        *pc = FAST_LOOKUP;
     }
 }
 
-static inline bool is_noted_callee(const struct callee *callee, unsigned fn)
+// What define-record-type defines are closures that only apply %record-of?,
+// %record-ref or %record-set! to their arguments and to variables they
+// captured. If callee, whose variable is steady, is one, note those. The
+// instruction to call it with, which may do its work without entering it.
+static enum fast_op note_record_procedure(struct callee *callee)
 {
-    return callee->closure == fn && callee->gc_epoch == (uint32_t)env_gc_epoch;
+    struct {
+        unsigned value; // or the number of an argument
+        bool is_argument;
+    } operands[5];
+    unsigned count = 0;
+    const unsigned *pc = callee->code->fast;
+    for (pc += *pc; count < 5; count++) {
+        unsigned value = pc[2];
+        if (*pc == FAST_LOOKUP || *pc == FAST_LOOKUP_STEADY) {
+            unsigned cell = env_find_binding_cell(pc[2], callee->env);
+            if (!cell || !variable_value(car(cell), &value) ||
+                !env_note_steady(pc[2], STEADY_CELL | STEADY_VALUE))
+                break;
+        } else if (*pc != FAST_PUSH_L && *pc != FAST_PUSH_K) {
+            break;
+        }
+        operands[count].value = value;
+        operands[count].is_argument = *pc == FAST_PUSH_L;
+        pc += operands[count].is_argument || *pc == FAST_PUSH_K ? 3 : 7;
+    }
+    if (count < 2 || !operands[0].is_argument || operands[0].value != 0 ||
+        operands[1].is_argument)
+        return FAST_CALL_VAR_STEADY;
+    callee->rtd = operands[1].value;
+    if (count == 2)
+        return *pc == FAST_RECORDOF_SS && pc[4] == FAST_RETURN_LOCALS_S
+                   ? FAST_CALL_RECORDOF
+                   : FAST_CALL_VAR_STEADY;
+    unsigned index = operands[2].value;
+    if (operands[2].is_argument || !IS_FIXNUM(index) || FIXNUM_VALUE(index) < 0)
+        return FAST_CALL_VAR_STEADY;
+    callee->field = RECORD_FIELDS_START + (unsigned)FIXNUM_VALUE(index);
+    if (count == 4 && *pc == FAST_RECORDREF && pc[2] == FAST_RETURN_LOCALS_S)
+        return FAST_CALL_RECORDREF;
+    if (count == 5 && *pc == FAST_PRIM && pc[4] == PRECORDSET &&
+        pc[5] == FAST_RETURN_LOCALS_S && operands[3].is_argument &&
+        operands[3].value == 1)
+        return FAST_CALL_RECORDSET;
+    return FAST_CALL_VAR_STEADY;
 }
 
-// Note, for the next times, that the call instruction at pc calls fn, which
-// find_callee has found, if it is a simple closure. False if not.
+// Note, for the next times, that the call instruction at pc calls fn, a simple
+// closure that find_callee has found. If the variable is not steady, have the
+// call look for it every time, and return false.
 static bool note_callee(const code_object *code, unsigned *pc, unsigned fn)
 {
-    if (!is_simple_closure(fn, pc[2]))
+    bool tail = *pc == FAST_TAILCALL_VAR_STEADY;
+    if (!vm_is_steady(code, &code->ic_entries[pc[5]]) ||
+        !env_note_steady(pc[4], STEADY_CELL | STEADY_VALUE)) {
+        *pc = tail ? FAST_TAILCALL_VAR : FAST_CALL_VAR;
         return false;
-    bool steady =
-        code->ic_entries[pc[5]].outer &&
-        env_note_steady((int64_t)pc[4], STEADY_CELL | STEADY_VALUE);
-    *(struct callee *)&pc[7] = (struct callee){
-        .code = GET_CLOSURE_CODE(fn),
-        .closure = fn,
-        .env = GET_CLOSURE_ENV(fn),
-        .gc_epoch = (uint32_t)env_gc_epoch,
-        .epoch = steady ? env_steady_epoch : UINT32_MAX,
-    };
+    }
+    struct callee *callee = (struct callee *)&pc[7];
+    callee->code = GET_CLOSURE_CODE(fn);
+    callee->env = GET_CLOSURE_ENV(fn);
+    callee->epoch = env_steady_epoch;
+    if (!tail)
+        *pc = note_record_procedure(callee);
     return true;
 }
 
@@ -889,7 +935,7 @@ LOOKUP: {
     unsigned value;
     VARIABLE(value, 2);
     *sp++ = value;
-    ADVANCE(5);
+    ADVANCE(7);
 }
 
 LOOKUP_STEADY: {
@@ -959,6 +1005,7 @@ CLOSURE: {
     CELL_PTR(marker) = child;
     init_cons(marker + 1, marker, env);
     CELL_TYPE(marker + 1) = BT_VMCLOSURE;
+    vm_count_closure(child);
     *sp++ = marker + 1;
     ADVANCE(3);
 }
@@ -974,39 +1021,88 @@ TAILGUARD:
     prim_size = 0;
     goto call_variable;
 
-CALL_VAR: {
+    // The procedure is not entered, unless to report an error.
+CALL_RECORDOF: {
+    const struct callee *callee = (const struct callee *)&pc[7];
+    if (__builtin_expect(callee->epoch != env_steady_epoch, 0))
+        goto CALL_VAR_STEADY;
+    sp[-1] = record_data(sp[-1], callee->rtd) ? CELL_ATOM_TRUE
+                                              : CELL_ATOM_FALSE;
+    ADVANCE(CALL_VAR_SIZE);
+}
+
+CALL_RECORDREF: {
+    const struct callee *callee = (const struct callee *)&pc[7];
+    if (__builtin_expect(callee->epoch != env_steady_epoch, 0))
+        goto CALL_VAR_STEADY;
+    const vector_data *vd = record_data(sp[-1], callee->rtd);
+    if (__builtin_expect(!vd || callee->field >= vd->len, 0))
+        goto CALL_VAR_STEADY;
+    sp[-1] = vm_unbox_fixnum_if_possible(vd->data[callee->field]);
+    ADVANCE(CALL_VAR_SIZE);
+}
+
+CALL_RECORDSET: {
+    const struct callee *callee = (const struct callee *)&pc[7];
+    if (__builtin_expect(callee->epoch != env_steady_epoch, 0))
+        goto CALL_VAR_STEADY;
+    vector_data *vd = record_data(sp[-2], callee->rtd);
+    if (__builtin_expect(!vd || callee->field >= vd->len, 0))
+        goto CALL_VAR_STEADY;
+    write_barrier(sp[-2], sp[-1]);
+    vd->data[callee->field] = sp[-1];
+    sp--;
+    sp[-1] = CELL_UNSPECIFIC;
+    ADVANCE(CALL_VAR_SIZE);
+}
+
+CALL_VAR_STEADY: {
     // Most call the same procedure every time.
     const struct callee *callee = (const struct callee *)&pc[7];
     if (__builtin_expect(callee->epoch != env_steady_epoch, 0)) {
         fn = find_callee(code, pc, env);
-        if (!is_noted_callee(callee, fn) && !note_callee(code, pc, fn))
+        if (!is_simple_closure(fn, pc[2]))
             goto call_other;
+        if (!note_callee(code, pc, fn))
+            goto CALL_VAR;
     }
     CALL_PROCEDURE(callee->code, callee->env, sp - pc[2]);
+}
+
+CALL_VAR:
+    fn = find_callee(code, pc, env);
+    if (__builtin_expect(is_simple_closure(fn, pc[2]), 1))
+        CALL_PROCEDURE(GET_CLOSURE_CODE(fn), GET_CLOSURE_ENV(fn), sp - pc[2]);
 call_other:
     if (!IS_BUILTIN(fn))
         VARIABLE(fn, 4);
     to.tail = false;
     prim_size = CALL_VAR_SIZE;
     goto call_variable;
-}
 
-TAILCALL_VAR: {
+TAILCALL_VAR_STEADY: {
     const struct callee *callee = (const struct callee *)&pc[7];
     if (__builtin_expect(callee->epoch != env_steady_epoch, 0)) {
         fn = find_callee(code, pc, env);
-        if (!is_noted_callee(callee, fn) && !note_callee(code, pc, fn))
+        if (!is_simple_closure(fn, pc[2]))
             goto tailcall_other;
+        if (!note_callee(code, pc, fn))
+            goto TAILCALL_VAR;
     }
     if (__builtin_expect(fr > frames, 1))
         TAILCALL_PROCEDURE(callee->code, callee->env, sp - pc[2]);
-    fn = callee->closure;
+}
+
+TAILCALL_VAR:
+    fn = find_callee(code, pc, env);
+    if (__builtin_expect(is_simple_closure(fn, pc[2]) && fr > frames, 1))
+        TAILCALL_PROCEDURE(GET_CLOSURE_CODE(fn), GET_CLOSURE_ENV(fn),
+                           sp - pc[2]);
 tailcall_other:
     if (!IS_BUILTIN(fn))
         VARIABLE(fn, 4);
     to.tail = true;
     prim_size = CALL_VAR_SIZE;
-}
 call_variable:
     to.args = to.base = sp - pc[2];
     goto call_with_args;
@@ -1387,8 +1483,8 @@ VECTORSET: {
 RECORDREF: {
     // Stack: [.., record, its type, the field's index, a name for errors].
     unsigned record = sp[-4], index = sp[-2];
-    SLOW_UNLESS(IS_FIXNUM(index) && record_of_type(record, sp[-3]));
-    const vector_data *vd = GET_VECTOR_PTR(record);
+    const vector_data *vd = record_data(record, sp[-3]);
+    SLOW_UNLESS(vd && IS_FIXNUM(index));
     int32_t i = FIXNUM_VALUE(index);
     SLOW_UNLESS(i >= 0 && (unsigned)i < vd->len - RECORD_FIELDS_START);
     sp -= 3;

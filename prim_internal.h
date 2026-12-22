@@ -1384,11 +1384,20 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
 // Record operations (prim_record.c)
 unsigned apply_record_primitive(unsigned prim_id, unsigned argc,
                                 unsigned *argv);
-// %record-of? and the checks behind %record-ref/%record-set!, shared with the
-// VM's inline record opcodes. record_field_slot reports the error (naming
-// who, the accessor) and returns NULL unless rec is an instance of rtd and
-// index (a fixnum or integer cell) one of its fields.
-bool record_of_type(unsigned obj, unsigned rtd);
+// The payload of an instance of rtd, or NULL if obj is not one.
+static inline vector_data *record_data(unsigned obj, unsigned rtd)
+{
+    if (!IS_RECORD(obj))
+        return NULL;
+    vector_data *vd = GET_VECTOR_PTR(obj);
+    return vector_data_well_formed(vd) && vd->len >= RECORD_FIELDS_START &&
+                   vd->data[RECORD_TYPE_SLOT] == rtd
+               ? vd
+               : NULL;
+}
+// Field index (a fixnum or integer cell) of rec. If rec is not an instance of
+// rtd or has no such field, reports the error, naming who, the accessor, and
+// returns NULL.
 unsigned *record_field_slot(unsigned rec, unsigned rtd, unsigned index,
                             unsigned who);
 

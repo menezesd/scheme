@@ -71,9 +71,9 @@
     X(STORE_S)          /* slot: pop into it */                                \
     X(STORE_L)          /* slot, slot to copy to it */                         \
     X(STORE_K)          /* slot, value */                                      \
-    X(LOOKUP)           /* variable */                                         \
-    X(LOOKUP_STEADY)    /* variable that is the same wherever this runs from,  \
-                           its cell, env_steady_epoch when that was noted */   \
+    X(LOOKUP)           /* variable, and two words that are not used */        \
+    X(LOOKUP_STEADY)    /* variable, its cell, env_steady_epoch when that was  \
+                           noted. Becomes LOOKUP if it cannot be noted. */     \
     X(SET)              /* symbol: pop, assign, push the old value */          \
     X(SET_VOID)         /* symbol: pop, assign */                              \
     X(DEFINE)           /* symbol: pop, bind in the innermost frame */         \
@@ -81,8 +81,15 @@
     X(CALL)             /* argc, next: the procedure is on top */              \
     X(TAILCALL)         /* argc, next */                                       \
     X(TAILCALL_TRMC)    /* argc, next */                                       \
-    X(CALL_VAR)         /* argc, next, variable, struct callee */              \
-    X(TAILCALL_VAR)     /* argc, next, variable, struct callee */              \
+    X(CALL_VAR)         /* argc, next, variable; the rest is not used */       \
+    X(CALL_VAR_STEADY)  /* argc, next, variable, struct callee. Becomes        \
+                           CALL_VAR if that cannot be noted, or else, if the   \
+                           procedure does no more than apply */                \
+    X(CALL_RECORDOF)    /* %record-of?, */                                     \
+    X(CALL_RECORDREF)   /* %record-ref */                                      \
+    X(CALL_RECORDSET)   /* or %record-set! to its arguments, one of these. */  \
+    X(TAILCALL_VAR)     /* as CALL_VAR */                                      \
+    X(TAILCALL_VAR_STEADY) /* as CALL_VAR_STEADY */                            \
     X(GUARD)            /* argc, next, variable, primitive: call what the      \
                            variable holds if it is not that primitive */       \
     X(TAILGUARD)        /* argc, next, variable, primitive */                  \
@@ -113,18 +120,19 @@
     X(VECTORSET)                                                               \
     X(RECORDREF)
 
-// What a call of a variable remembers of the procedure it called last, if
-// that is a closure with a translation, stack-local parameters, and as many
-// of them as the call has arguments. The cells are those numbers only until
-// the next collection.
+// What a call of a variable notes of the procedure it calls, if that is a
+// closure with a translation, stack-local parameters, and as many of them as
+// the call has arguments, and the variable is the same wherever the call is
+// made from. While env_steady_epoch is what it was then, there is no need to
+// look at the variable.
 struct callee {
     code_object *code;
-    unsigned closure;
     unsigned env;
-    uint32_t gc_epoch; // the low half of env_gc_epoch then
-    // env_steady_epoch then, if the variable is the same wherever the call is
-    // made from: while that lasts there is no need to look at it.
     uint32_t epoch;
+    // For the CALL_RECORD instructions: the record type, and the place of the
+    // field in the payload of its instances.
+    unsigned rtd;
+    unsigned field;
 } __attribute__((packed, aligned(sizeof(unsigned))));
 #define CALL_VAR_SIZE (7 + sizeof(struct callee) / sizeof(unsigned))
 
@@ -159,6 +167,14 @@ bool vm_translate(code_object *code);
 // they have to be dropped, before any of them runs on.
 bool vm_translations_are_stale(void);
 void vm_drop_translations(void);
+
+// A closure of code is being made.
+static inline void vm_count_closure(code_object *code)
+{
+    if (__builtin_expect(code->closures < 2, 0) && ++code->closures == 2 &&
+        code->fast)
+        env_steady_epoch++; // see vm_is_steady
+}
 
 // An ordinary primitive: vm_apply_special_primitive has nothing to say
 // about it.
@@ -257,6 +273,16 @@ struct vm_ic_entry {
     unsigned offset;     // position of the binding in frame, or IC_NO_OFFSET
 };
 _Static_assert(sizeof(struct vm_ic_entry) == 32, "two entries per cache line");
+
+// Is the variable that e, an entry of code, is for the same wherever code runs
+// from: is it top level, or does code always run in one environment? (The cell
+// it is in, that is, until another binding for the name is added; see
+// env_note_steady.)
+static inline bool vm_is_steady(const code_object *code,
+                                const struct vm_ic_entry *e)
+{
+    return e->outer || (code->fixed_env && code->closures == 1);
+}
 
 // The entry of the instruction whose first cache word is code->code[word],
 // made if it has none; NULL if out of memory.

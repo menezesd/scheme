@@ -261,6 +261,7 @@ void code_become(code_object *code, code_object *other)
     *code = *other;
     code->source = old.source;
     code->source_line = old.source_line;
+    code->closures = old.closures;
     old.source = other->source;
     // Each keeps its place in the registry.
     code->gc_next = old.gc_next;

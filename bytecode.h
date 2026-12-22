@@ -289,6 +289,12 @@ typedef struct code_object {
     unsigned max_stack;
     unsigned fast_argc;
     bool fast_rest;
+    // Whether it runs in the environment of its closure all through (known
+    // once there is a translation), and how many closures of it have been
+    // made, two standing for more: while there is one, that environment is
+    // always the same.
+    bool fixed_env;
+    unsigned char closures;
     bool has_rest;     // True if has rest parameter
     unsigned optional_max_plus_one; // 0 if unbounded or no optional formals
     bool use_locals;   // True if params are stack locals (not in env)

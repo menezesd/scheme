@@ -273,25 +273,16 @@ static unsigned prim_make_record(unsigned argc, unsigned *argv)
     return rec;
 }
 
-bool record_of_type(unsigned obj, unsigned rtd)
-{
-    if (!IS_RECORD(obj))
-        return false;
-    vector_data *vd = GET_VECTOR_PTR(obj);
-    return vector_data_well_formed(vd) && vd->len >= RECORD_FIELDS_START &&
-           vd->data[RECORD_TYPE_SLOT] == rtd;
-}
-
 unsigned *record_field_slot(unsigned rec, unsigned rtd, unsigned index,
                             unsigned who)
 {
-    if (!record_of_type(rec, rtd)) {
+    vector_data *vd = record_data(rec, rtd);
+    if (!vd) {
         show_not_a_record_of(rec, who, "record-accessor");
         return NULL;
     }
     // Only the record's own payload is touched, so checking its stored type
     // against rtd by identity and the index against its own length is enough.
-    vector_data *vd = GET_VECTOR_PTR(rec);
     int64_t i = -1;
     if (IS_FIXNUM(index))
         i = FIXNUM_VALUE(index);
@@ -356,7 +347,7 @@ unsigned apply_record_primitive(unsigned prim_id, unsigned argc,
                                     RECORD_TYPE_OPAQUE));
     }
     case PRECORDOFP:
-        return scheme_bool(record_of_type(argv[0], argv[1]));
+        return scheme_bool(record_data(argv[0], argv[1]) != NULL);
     case PRECORDTYPEDESCRIPTOR: {
         unsigned rtd = record_rtd(argv[0]);
         if (!rtd || (record_type_flags(rtd) & RECORD_TYPE_OPAQUE)) {
