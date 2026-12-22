@@ -4177,7 +4177,7 @@ unsigned primitive_arity_error(unsigned prim_id, unsigned argc)
     return TOK_ERROR;
 }
 
-unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
+unsigned apply_primitive_rooted(unsigned prim_id, unsigned argc, unsigned *argv)
 {
     if (argc > 0 && !argv) {
         show_error("primitive: null argv");
@@ -4193,18 +4193,22 @@ unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
         !(info->flags & (PRIM_OWN_ARITY | PRIM_SPECIAL)))
         return primitive_arity_error(prim_id, argc);
 
-    // Nothing can collect under a primitive that never allocates, so its
-    // arguments need no roots. The dispatch switch has this one call, so
-    // that it is inlined here.
-    GC_GUARD;
-    if (!(info->flags & PRIM_NO_ALLOC)) {
-        for (unsigned i = 0; i < argc; i++)
-            gc_protect(&argv[i]);
-    }
+    // The dispatch switch has this one call, so that it is inlined here.
     unsigned result = dispatch_primitive(prim_id, argc, argv);
     if ((info->flags & PRIM_UNSPECIFIC) && result != TOK_ERROR)
         return CELL_UNSPECIFIC;
     return result;
+}
+
+unsigned apply_primitive_argv(unsigned prim_id, unsigned argc, unsigned *argv)
+{
+    GC_GUARD;
+    // Nothing can collect under a primitive that never allocates.
+    if (argv && !primitive_has_flag(prim_id, PRIM_NO_ALLOC)) {
+        for (unsigned i = 0; i < argc; i++)
+            gc_protect(&argv[i]);
+    }
+    return apply_primitive_rooted(prim_id, argc, argv);
 }
 
 unsigned apply_primitive(unsigned prim_id, unsigned args)

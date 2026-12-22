@@ -288,6 +288,9 @@ static inline bool vm_is_steady(const code_object *code,
 // made if it has none; NULL if out of memory.
 struct vm_ic_entry *ic_entry_for(code_object *code, unsigned word);
 
+// Might looking symbol up in frame find a binding?
+bool ic_frame_may_bind(unsigned frame, int64_t symbol);
+
 // Every lookup but the commonest hit: a different environment, a binding
 // reached through a reference, or a miss.
 unsigned ic_lookup_slow(code_object *code, unsigned word, int64_t symbol,

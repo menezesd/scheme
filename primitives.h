@@ -7,6 +7,10 @@
 unsigned apply_primitive(unsigned prim_id, unsigned args);
 unsigned apply_primitive_argv(unsigned prim_id, unsigned argc,
                               unsigned *argv);
+// The same, for arguments that are rooted already, as those on the stack of
+// the running VM are.
+unsigned apply_primitive_rooted(unsigned prim_id, unsigned argc,
+                                unsigned *argv);
 // Report calling primitive prim with argc arguments, which its
 // primitive_table.c entry does not accept, in MIT's words: "The procedure
 // #[compiled-procedure 17 ("car") car] has been called with 2 arguments; it

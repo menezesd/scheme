@@ -555,14 +555,24 @@ void hash_table_register(hash_table_data *table)
                           "hash_table_register: malloc failed");
 }
 
+// The table last found registered, which the next operation is likely to be on.
+static const hash_table_data *recent_hash_table;
+
 void hash_table_unregister(hash_table_data *table)
 {
+    if (table == recent_hash_table)
+        recent_hash_table = NULL;
     ptr_registry_unregister(&hash_table_registry, table);
 }
 
 bool hash_table_is_registered(const hash_table_data *table)
 {
-    return ptr_registry_contains(&hash_table_registry, table);
+    if (table && table == recent_hash_table)
+        return true;
+    if (!ptr_registry_contains(&hash_table_registry, table))
+        return false;
+    recent_hash_table = table;
+    return true;
 }
 
 void bignum_register(bignum *bn)

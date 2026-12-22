@@ -531,7 +531,7 @@ static ic_frame_result ic_find_in_frame(unsigned frame, int64_t symbol,
 // Can frame bind symbol? False only when it certainly does not - which is
 // when the full lookup would pass over it too. Anything else, a binding or a
 // frame too malformed to be sure about, is left to the full lookup.
-static bool ic_frame_may_bind(unsigned frame, int64_t symbol)
+bool ic_frame_may_bind(unsigned frame, int64_t symbol)
 {
     if (!IS_PAIR(frame))
         return true;
@@ -2266,8 +2266,8 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
 static void vm_apply_regular_primitive(vm_state *vm, int64_t prim_id,
                                        unsigned argc, unsigned *argv)
 {
-    // Keep arguments rooted until the primitive returns.
-    unsigned result = apply_primitive_argv(prim_id, argc, argv);
+    // The stack keeps the arguments rooted until the primitive returns.
+    unsigned result = apply_primitive_rooted(prim_id, argc, argv);
     vm->sp -= argc;
     if (result == TOK_ERROR)
         vm_signal_error(vm, ctx.last_error[0] ? ctx.last_error

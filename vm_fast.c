@@ -511,12 +511,16 @@ static inline struct answer do_RECORDOF(unsigned obj, unsigned rtd)
 static inline unsigned frame_cell(struct vm_ic_entry *e, unsigned symbol,
                                   unsigned env)
 {
-    if (e->probe || e->offset == IC_NO_OFFSET)
+    if (e->offset == IC_NO_OFFSET)
         return 0;
     unsigned at = env;
-    for (unsigned d = e->depth; d; d--)
-        if (!do_CDR(at, &at))
+    for (unsigned d = e->depth; d; d--) {
+        unsigned between;
+        if (!do_CAR(at, &between) ||
+            (e->probe && ic_frame_may_bind(between, symbol)))
             return 0;
+        do_CDR(at, &at);
+    }
     unsigned frame, vars, vals;
     if (!do_CAR(at, &frame) || !do_CAR(frame, &vars) || !do_CDR(frame, &vals))
         return 0;
@@ -530,6 +534,8 @@ static inline unsigned frame_cell(struct vm_ic_entry *e, unsigned symbol,
     e->env = env;
     e->frame = frame;
     e->cell = vals;
+    if (e->probe)
+        env_note_binding_cached(symbol);
     return vals;
 }
 
@@ -554,6 +560,8 @@ static inline bool variable_value(unsigned held, unsigned *out)
         if (!IS_CELL(held) && held != 0)
             return false;
         int type = CELL_TYPE(held);
+        if (type == BT_BINDING_REF && is_pair(CELL_CAR(held)))
+            return variable_value(car(CELL_CAR(held)), out);
         if (type == BT_NUM)
             held = vm_unbox_fixnum_if_possible(held);
         else if (held == TOK_ERROR || type == BT_BINDING_REF ||
@@ -1272,7 +1280,7 @@ apply_primitive: {
         for (unsigned i = 0; i < prim_argc; i++)
             argv[i] = ensure_boxed(argv[i]);
     }
-    unsigned result = apply_primitive_argv(prim_id, prim_argc, argv);
+    unsigned result = apply_primitive_rooted(prim_id, prim_argc, argv);
     sp = argv;
     if (__builtin_expect(result == TOK_ERROR, 0)) {
         vm->sp = (unsigned)(sp - stack);
