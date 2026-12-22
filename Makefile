@@ -37,13 +37,14 @@ UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
 all: $(TARGET)
 
-# Generate stdlib_data.h from stdlib.scm
+# Generate stdlib_data.h from stdlib.scm. Starting up reads it, so lines that
+# are only a comment are left empty: a line of a string must not begin with ;.
 stdlib_data.h: stdlib.scm
 	@echo "Generating stdlib_data.h from stdlib.scm"
 	@{ \
 		echo "// Auto-generated from stdlib.scm - do not edit"; \
 		echo "static const char stdlib_scm[] ="; \
-		sed 's/\\/\\\\/g; s/"/\\"/g; s/^/    "/; s/$$/\\n"/' stdlib.scm; \
+		sed 's/^ *;.*//; s/\\/\\\\/g; s/"/\\"/g; s/^/    "/; s/$$/\\n"/' stdlib.scm; \
 		echo ";"; \
 		echo "static const size_t stdlib_scm_len = sizeof(stdlib_scm) - 1;"; \
 	} > $@

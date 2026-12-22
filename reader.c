@@ -43,39 +43,101 @@ static FILE *reader_port = NULL;
 
 // An in-memory source (a string port's remaining text) that reader_getchar
 // reads in place of a FILE while read_obj_from_memory runs.
-static const char *reader_mem_data = NULL;
-static size_t reader_mem_len = 0;
-static size_t reader_mem_pos = 0;
-static bool reader_mem_active = false;
+static struct {
+    bool active;
+    const char *data;
+    size_t len;
+    size_t pos;
+} reader_memory;
 
-// Source location tracking for error messages
-static int reader_line = 1;
-static int reader_col = 0;
 static const char *reader_filename = "<stdin>";
-static bool reader_fold_case = true;
 
+// How many characters can be put back.
 #define READER_PUSHBACK_CAP 16
-// Characters read, most recent last, for reader_ungetc to push back. Only the
-// last READER_PUSHBACK_CAP can ever be pushed back, but the buffer holds
-// twice that so it is shifted down once per READER_PUSHBACK_CAP characters
-// instead of on every one.
-#define READER_HISTORY_CAP (2 * READER_PUSHBACK_CAP)
+
+typedef struct {
+    int c;
+    // Where it was.
+    int line, col;
+} reader_char;
+
+// How far reading has got in a file, a string or the terminal.
+typedef struct {
+    int line, col;
+    bool fold_case;
+    // The last characters read: the first `next` of them, the others having
+    // been put back, to be read again. There is room for twice as many as can
+    // be put back, so that the older half need only be dropped once in
+    // READER_PUSHBACK_CAP characters.
+    int count, next;
+    reader_char recent[2 * READER_PUSHBACK_CAP];
+} input_state;
+
+#define INPUT_START ((input_state){.line = 1, .fold_case = true})
+
+// Of what is being read.
+static input_state reader = {.line = 1, .fold_case = true};
+
+static void input_advance(input_state *input, int c)
+{
+    if (c == '\n') {
+        input->line++;
+        input->col = 0;
+    } else {
+        input->col++;
+    }
+}
+
+static int input_pending(const input_state *input)
+{
+    return input->count - input->next;
+}
+
+// Read again the first of the characters put back.
+static int input_reread(input_state *input)
+{
+    int c = input->recent[input->next++].c;
+    input_advance(input, c);
+    return c;
+}
+
+// c has been read, and there were none put back.
+static void input_note(input_state *input, int c)
+{
+    if (input->next == 2 * READER_PUSHBACK_CAP) {
+        memmove(input->recent, input->recent + READER_PUSHBACK_CAP,
+                READER_PUSHBACK_CAP * sizeof(input->recent[0]));
+        input->next = READER_PUSHBACK_CAP;
+    }
+    input->recent[input->next++] =
+        (reader_char){c, input->line, input->col};
+    input->count = input->next;
+    input_advance(input, c);
+}
+
+// Put back the last character read. False if that is not c, or if there is
+// no room.
+static bool input_unread(input_state *input, int c)
+{
+    if (input->next == 0 || input_pending(input) == READER_PUSHBACK_CAP ||
+        input->recent[input->next - 1].c != c)
+        return false;
+    const reader_char *last = &input->recent[--input->next];
+    input->line = last->line;
+    input->col = last->col;
+    return true;
+}
+
+static void input_forget_recent(input_state *input)
+{
+    input->count = input->next = 0;
+}
+
 // As deep as write goes, so what write prints read reads back: write
 // recurses into at most WRITER_MAX_DEPTH (10000) pairs or vectors, and the
 // empty list or vector innermost in them is one more level here. The
 // compiler has its own stack guard for source this deep.
 #define READER_MAX_OBJECT_DEPTH 10001
-
-typedef struct {
-    int c;
-    int line_before;
-    int col_before;
-} reader_char_state;
-
-static reader_char_state reader_pushback[READER_PUSHBACK_CAP];
-static int reader_pushback_len = 0;
-static reader_char_state reader_history[READER_HISTORY_CAP];
-static int reader_history_len = 0;
 
 // Per-port reader state. Peeked characters are physically consumed from the
 // FILE* and restored here, so each port needs its own slot: a single shared
@@ -86,12 +148,7 @@ typedef struct port_reader_state {
     // with ftell once per read and otherwise advanced per byte fetched, since
     // ftell locks the FILE and costs an lseek on a pipe or tty.
     long pos;
-    int line, col;
-    reader_char_state pushback[READER_PUSHBACK_CAP];
-    int pushback_len;
-    reader_char_state history[READER_HISTORY_CAP];
-    int history_len;
-    bool fold_case;
+    input_state input;
     struct port_reader_state *next;
 } port_reader_state;
 
@@ -112,63 +169,27 @@ static port_reader_state *port_state_find(FILE *port)
     return state;
 }
 
-static void port_state_reset(port_reader_state *ps)
-{
-    ps->pos = -1;
-    ps->line = 1;
-    ps->col = 0;
-    ps->pushback_len = 0;
-    ps->history_len = 0;
-    ps->fold_case = true;
-}
-
 static port_reader_state *port_state_create(FILE *port)
 {
     port_reader_state *ps = malloc(sizeof(*ps));
     if (!ps)
         lisp_panic("reader: out of memory tracking port state");
     ps->port = port;
-    port_state_reset(ps);
     ps->pos = ftell(port);
+    ps->input = INPUT_START;
     ps->next = port_states;
     port_states = ps;
     return ps;
 }
 
-static void record_history(reader_char_state *history, int *len,
-                           reader_char_state state)
+// The state of a port: the reader's own, while it is reading from the port.
+// NULL if it has none yet.
+static input_state *port_input(FILE *port)
 {
-    if (*len == READER_HISTORY_CAP) {
-        memmove(history, history + READER_HISTORY_CAP - READER_PUSHBACK_CAP,
-                READER_PUSHBACK_CAP * sizeof(history[0]));
-        *len = READER_PUSHBACK_CAP;
-    }
-    history[(*len)++] = state;
-}
-
-static void reader_record_history(reader_char_state state)
-{
-    record_history(reader_history, &reader_history_len, state);
-}
-
-static void port_state_record_history(port_reader_state *ps,
-                                      reader_char_state state)
-{
-    record_history(ps->history, &ps->history_len, state);
-}
-
-// Copy the first LEN entries of a pushback or history buffer.
-#define COPY_CHAR_STATES(dst, src, len)                                        \
-    memcpy((dst), (src), (size_t)(len) * sizeof((dst)[0]))
-
-static void advance_position_for_char(int c, int *line, int *col)
-{
-    if (c == '\n') {
-        (*line)++;
-        *col = 0;
-    } else if (c != EOF) {
-        (*col)++;
-    }
+    if (reader_port == port)
+        return &reader;
+    port_reader_state *ps = port_state_find(port);
+    return ps ? &ps->input : NULL;
 }
 
 // ============================================================================
@@ -524,54 +545,27 @@ static void resolve_datum_label_placeholder(unsigned placeholder,
 
 static int reader_getchar(void)
 {
-    reader_char_state state;
+    if (input_pending(&reader))
+        return input_reread(&reader);
     int c;
-    if (reader_pushback_len > 0) {
-        state = reader_pushback[--reader_pushback_len];
-        c = state.c;
-        reader_line = state.line_before;
-        reader_col = state.col_before;
+    if (reader_memory.active) {
+        c = reader_memory.pos < reader_memory.len
+                ? (unsigned char)reader_memory.data[reader_memory.pos++]
+                : EOF;
     } else {
-        if (reader_mem_active) {
-            c = reader_mem_pos < reader_mem_len
-                    ? (unsigned char)reader_mem_data[reader_mem_pos++]
-                    : EOF;
-        } else {
-            // vesper is single-threaded, so the FILE lock fgetc takes per
-            // byte buys nothing.
-            c = getc_unlocked(reader_port ? reader_port : stdin);
-        }
-        state.c = c;
-        state.line_before = reader_line;
-        state.col_before = reader_col;
+        // vesper is single-threaded, so the FILE lock fgetc takes per byte
+        // buys nothing.
+        c = getc_unlocked(reader_port ? reader_port : stdin);
     }
-
-    advance_position_for_char(c, &reader_line, &reader_col);
     if (c != EOF)
-        reader_record_history(state);
+        input_note(&reader, c);
     return c;
 }
 
 static void reader_ungetc(int c)
 {
-    if (c == EOF)
-        return;
-
-    if (reader_pushback_len >= READER_PUSHBACK_CAP ||
-        reader_history_len == 0) {
-        show_error("reader: pushback buffer overflow");
-        return;
-    }
-
-    reader_char_state state = reader_history[reader_history_len - 1];
-    if (state.c != c) {
-        show_error("reader: pushback order mismatch");
-        return;
-    }
-    reader_history_len--;
-    reader_pushback[reader_pushback_len++] = state;
-    reader_line = state.line_before;
-    reader_col = state.col_before;
+    if (c != EOF && !input_unread(&reader, c))
+        show_error("reader: cannot put back a character");
 }
 
 // Reset line tracking (call when switching input sources). Per-port
@@ -579,22 +573,18 @@ static void reader_ungetc(int c)
 // their state via reader_forget_port when they close.
 void reader_reset_position(void)
 {
-    reader_line = 1;
-    reader_col = 0;
-    reader_pushback_len = 0;
-    reader_history_len = 0;
-    reader_fold_case = true;
+    reader = INPUT_START;
 }
 
 // Get current reader position for error messages
 int reader_get_line(void)
 {
-    return reader_line;
+    return reader.line;
 }
 
 int reader_get_col(void)
 {
-    return reader_col;
+    return reader.col;
 }
 
 const char *reader_get_filename(void)
@@ -655,7 +645,8 @@ static void sb_reserve_append(string_buffer *sb, size_t count)
 
 static void sb_append(string_buffer *sb, int ch)
 {
-    sb_reserve_append(sb, 1);
+    if (sb->cap - sb->len < 2)
+        sb_reserve_append(sb, 1);
     sb->data[sb->len++] = (char)ch;
     sb->data[sb->len] = '\0';
 }
@@ -760,7 +751,7 @@ static bool sb_valid_utf8(const string_buffer *sb)
 static void sb_append_token_char(string_buffer *sb, int c)
 {
     if (c < 0x80) {
-        if (reader_fold_case && c >= 'A' && c <= 'Z')
+        if (reader.fold_case && c >= 'A' && c <= 'Z')
             c = c - 'A' + 'a';
         sb_append(sb, c);
         return;
@@ -780,7 +771,7 @@ static void sb_append_token_char(string_buffer *sb, int c)
     size_t offset = 0;
     uint32_t code;
     const char *error_msg = NULL;
-    if (needed == 0 || !reader_fold_case ||
+    if (needed == 0 || !reader.fold_case ||
         !scheme_utf8_decode_next(bytes, have, &offset, &code, &error_msg) ||
         offset != have) {
         sb_append_bytes(sb, bytes, have);
@@ -842,12 +833,12 @@ static bool read_reader_directive(unsigned *datum)
         return true;
     }
     if (strcmp(sb.data, "fold-case") == 0) {
-        reader_fold_case = true;
+        reader.fold_case = true;
         sb_free(&sb);
         return true;
     }
     if (strcmp(sb.data, "no-fold-case") == 0) {
-        reader_fold_case = false;
+        reader.fold_case = false;
         sb_free(&sb);
         return true;
     }
@@ -2734,7 +2725,7 @@ unsigned read_list(void)
     unsigned head = 0, tail = 0;
     gc_protect(&head);
     gc_protect(&tail);
-    int start_line = reader_line;
+    int start_line = reader.line;
 
     for (;;) {
         unsigned item = read_obj();
@@ -2785,8 +2776,7 @@ unsigned read_list(void)
 void reader_reset_labels(void)
 {
     reset_datum_labels();
-    reader_pushback_len = 0;
-    reader_history_len = 0;
+    input_forget_recent(&reader);
 }
 
 void reader_recover_after_panic(void)
@@ -2801,42 +2791,25 @@ void reader_recover_after_panic(void)
         port_reader_state *ps = port_state_find(reader_port);
         if (ps) {
             ps->pos = ftell(reader_port);
-            ps->line = reader_line;
-            ps->col = reader_col;
-            COPY_CHAR_STATES(ps->pushback, reader_pushback,
-                             reader_pushback_len);
-            COPY_CHAR_STATES(ps->history, reader_history, reader_history_len);
-            ps->pushback_len = reader_pushback_len;
-            ps->history_len = reader_history_len;
-            ps->fold_case = reader_fold_case;
+            ps->input = reader;
         }
     }
     reader_port = NULL;
-    reader_mem_active = false;
-    reader_mem_data = NULL;
+    reader_memory.active = false;
     reader_obj_depth = 0;
     reset_datum_labels();
-    reader_pushback_len = 0;
-    reader_history_len = 0;
-    reader_fold_case = true;
+    input_forget_recent(&reader);
+    reader.fold_case = true;
 }
 
 static unsigned read_obj_from_port(FILE *port, bool keep_position,
                                    bool *no_fold_case)
 {
     FILE *old_port = reader_port;
-    int old_line = reader_line;
-    int old_col = reader_col;
-    reader_char_state old_pushback[READER_PUSHBACK_CAP];
-    reader_char_state old_history[READER_HISTORY_CAP];
-    int old_pushback_len = reader_pushback_len;
-    int old_history_len = reader_history_len;
-    bool old_fold_case = reader_fold_case;
-    COPY_CHAR_STATES(old_pushback, reader_pushback, old_pushback_len);
-    COPY_CHAR_STATES(old_history, reader_history, old_history_len);
+    input_state old = reader;
+    bool old_memory_active = reader_memory.active;
 
-    bool old_mem_active = reader_mem_active;
-    reader_mem_active = false;
+    reader_memory.active = false;
     reader_port = port;
     port_reader_state *ps = port_state_find(port);
     if (!ps)
@@ -2844,15 +2817,11 @@ static unsigned read_obj_from_port(FILE *port, bool keep_position,
     long port_pos = ftell(port);
     // If the underlying stream moved since the reader last touched it
     // (external read or seek), the saved pushback no longer applies
-    if (!(port_pos < 0 || ps->pos < 0 || port_pos == ps->pos))
-        port_state_reset(ps);
-    reader_line = ps->line;
-    reader_col = ps->col;
-    COPY_CHAR_STATES(reader_pushback, ps->pushback, ps->pushback_len);
-    COPY_CHAR_STATES(reader_history, ps->history, ps->history_len);
-    reader_pushback_len = ps->pushback_len;
-    reader_history_len = ps->history_len;
-    reader_fold_case = no_fold_case ? !*no_fold_case : ps->fold_case;
+    if (port_pos >= 0 && ps->pos >= 0 && port_pos != ps->pos)
+        ps->input = INPUT_START;
+    reader = ps->input;
+    if (no_fold_case)
+        reader.fold_case = !*no_fold_case;
     reset_datum_labels();
     unsigned result = read_obj();
     if (ferror(port)) {
@@ -2860,25 +2829,17 @@ static unsigned read_obj_from_port(FILE *port, bool keep_position,
         result = TOK_ERROR;
     }
     ps->pos = ftell(port);
-    ps->line = reader_line;
-    ps->col = reader_col;
-    COPY_CHAR_STATES(ps->pushback, reader_pushback, reader_pushback_len);
-    COPY_CHAR_STATES(ps->history, reader_history, reader_history_len);
-    ps->pushback_len = reader_pushback_len;
-    ps->history_len = reader_history_len;
-    ps->fold_case = reader_fold_case;
+    ps->input = reader;
     if (no_fold_case)
-        *no_fold_case = !reader_fold_case;
+        *no_fold_case = !reader.fold_case;
 
     reader_port = old_port;
-    reader_mem_active = old_mem_active;
-    reader_line = keep_position ? ps->line : old_line;
-    reader_col = keep_position ? ps->col : old_col;
-    reader_fold_case = old_fold_case;
-    COPY_CHAR_STATES(reader_pushback, old_pushback, old_pushback_len);
-    COPY_CHAR_STATES(reader_history, old_history, old_history_len);
-    reader_pushback_len = old_pushback_len;
-    reader_history_len = old_history_len;
+    reader_memory.active = old_memory_active;
+    reader = old;
+    if (keep_position) {
+        reader.line = ps->input.line;
+        reader.col = ps->input.col;
+    }
     return result;
 }
 
@@ -2891,48 +2852,25 @@ unsigned read_obj_from_memory(const char *data, size_t len, size_t *consumed,
                               bool *no_fold_case)
 {
     FILE *old_port = reader_port;
-    int old_line = reader_line;
-    int old_col = reader_col;
-    reader_char_state old_pushback[READER_PUSHBACK_CAP];
-    reader_char_state old_history[READER_HISTORY_CAP];
-    int old_pushback_len = reader_pushback_len;
-    int old_history_len = reader_history_len;
-    bool old_fold_case = reader_fold_case;
-    const char *old_mem_data = reader_mem_data;
-    size_t old_mem_len = reader_mem_len;
-    size_t old_mem_pos = reader_mem_pos;
-    bool old_mem_active = reader_mem_active;
-    COPY_CHAR_STATES(old_pushback, reader_pushback, old_pushback_len);
-    COPY_CHAR_STATES(old_history, reader_history, old_history_len);
+    input_state old = reader;
+    __typeof__(reader_memory) old_memory = reader_memory;
 
     reader_port = NULL;
-    reader_mem_data = data;
-    reader_mem_len = len;
-    reader_mem_pos = 0;
-    reader_mem_active = true;
-    reader_line = 1;
-    reader_col = 0;
-    reader_pushback_len = 0;
-    reader_history_len = 0;
-    reader_fold_case = !*no_fold_case;
+    reader_memory.active = true;
+    reader_memory.data = data;
+    reader_memory.len = len;
+    reader_memory.pos = 0;
+    reader = INPUT_START;
+    reader.fold_case = !*no_fold_case;
     reset_datum_labels();
     unsigned result = read_obj();
     // Bytes the reader peeked and pushed back were not consumed.
-    *consumed = reader_mem_pos - (size_t)reader_pushback_len;
-    *no_fold_case = !reader_fold_case;
+    *consumed = reader_memory.pos - (size_t)input_pending(&reader);
+    *no_fold_case = !reader.fold_case;
 
     reader_port = old_port;
-    reader_mem_data = old_mem_data;
-    reader_mem_len = old_mem_len;
-    reader_mem_pos = old_mem_pos;
-    reader_mem_active = old_mem_active;
-    reader_line = old_line;
-    reader_col = old_col;
-    reader_fold_case = old_fold_case;
-    COPY_CHAR_STATES(reader_pushback, old_pushback, old_pushback_len);
-    COPY_CHAR_STATES(reader_history, old_history, old_history_len);
-    reader_pushback_len = old_pushback_len;
-    reader_history_len = old_history_len;
+    reader_memory = old_memory;
+    reader = old;
     return result;
 }
 
@@ -2948,62 +2886,33 @@ unsigned read_obj_repl(FILE *port)
 
 size_t reader_port_pending_bytes(FILE *port)
 {
-    if (reader_port == port)
-        return (size_t)reader_pushback_len;
-    port_reader_state *ps = port_state_find(port);
-    return ps ? (size_t)ps->pushback_len : 0;
+    const input_state *input = port_input(port);
+    return input ? (size_t)input_pending(input) : 0;
 }
 
 int reader_port_getc(FILE *port)
 {
-    bool active = reader_port == port;
-    if (active && reader_pushback_len > 0) {
-        reader_char_state state = reader_pushback[--reader_pushback_len];
-        int c = state.c;
-        advance_position_for_char(c, &reader_line, &reader_col);
-        reader_record_history(state);
-        return c;
-    }
-    port_reader_state *ps = active ? NULL : port_state_find(port);
-    if (ps && ps->pushback_len > 0) {
-        reader_char_state state = ps->pushback[--ps->pushback_len];
-        int c = state.c;
-        advance_position_for_char(c, &ps->line, &ps->col);
-        port_state_record_history(ps, state);
-        return c;
-    }
+    input_state *input = port_input(port);
+    if (input && input_pending(input))
+        return input_reread(input);
     // Create the state before fetching, so its one ftell sees the stream
     // where it is now and the byte below can be counted on top of it.
-    if (!active && !ps)
-        ps = port_state_create(port);
+    if (!input)
+        input = &port_state_create(port)->input;
 
     int c = getc_unlocked(port);
-    if (c == EOF)
-        return EOF;
-
-    if (active) {
-        reader_char_state state = {c, reader_line, reader_col};
-        advance_position_for_char(c, &reader_line, &reader_col);
-        reader_record_history(state);
-        return c;
+    if (c != EOF) {
+        input_note(input, c);
+        reader_port_note_bytes_read(port, 1);
     }
-
-    reader_char_state state = {c, ps->line, ps->col};
-    advance_position_for_char(c, &ps->line, &ps->col);
-    port_state_record_history(ps, state);
-    if (ps->pos >= 0)
-        ps->pos++;
     return c;
 }
 
 int reader_port_peekc(FILE *port)
 {
-    bool active = reader_port == port;
-    if (active && reader_pushback_len > 0)
-        return reader_pushback[reader_pushback_len - 1].c;
-    port_reader_state *ps = active ? NULL : port_state_find(port);
-    if (ps && ps->pushback_len > 0)
-        return ps->pushback[ps->pushback_len - 1].c;
+    const input_state *input = port_input(port);
+    if (input && input_pending(input))
+        return input->recent[input->next].c;
 
     int c = getc_unlocked(port);
     if (c != EOF && ungetc(c, port) == EOF)
@@ -3024,65 +2933,25 @@ bool reader_port_ungetc(FILE *port, int c)
 {
     if (c == EOF)
         return true;
-
-    if (reader_port == port) {
-        if (reader_pushback_len >= READER_PUSHBACK_CAP ||
-            reader_history_len == 0)
-            return false;
-        reader_char_state state = reader_history[reader_history_len - 1];
-        if (state.c != c)
-            return false;
-        reader_history_len--;
-        reader_pushback[reader_pushback_len++] = state;
-        reader_line = state.line_before;
-        reader_col = state.col_before;
-        return true;
-    }
-
-    port_reader_state *ps = port_state_find(port);
-    if (!ps || ps->pushback_len >= READER_PUSHBACK_CAP ||
-        ps->history_len == 0)
-        return false;
-    reader_char_state state = ps->history[ps->history_len - 1];
-    if (state.c != c)
-        return false;
-    ps->history_len--;
-    ps->pushback[ps->pushback_len++] = state;
-    ps->line = state.line_before;
-    ps->col = state.col_before;
-    return true;
+    input_state *input = port_input(port);
+    return input && input_unread(input, c);
 }
 
 bool reader_port_unget_bytes(FILE *port, const char *bytes, size_t length)
 {
     if (length == 0)
         return true;
-    const reader_char_state *history;
-    int history_len, pushback_len;
-    if (reader_port == port) {
-        history = reader_history;
-        history_len = reader_history_len;
-        pushback_len = reader_pushback_len;
-    } else {
-        port_reader_state *ps = port_state_find(port);
-        if (!ps)
-            return false;
-        history = ps->history;
-        history_len = ps->history_len;
-        pushback_len = ps->pushback_len;
-    }
-    if (length > (size_t)history_len ||
-        length > (size_t)(READER_PUSHBACK_CAP - pushback_len))
+    input_state *input = port_input(port);
+    if (!input || length > (size_t)input->next ||
+        length > (size_t)(READER_PUSHBACK_CAP - input_pending(input)))
         return false;
+    const reader_char *last = &input->recent[(size_t)input->next - length];
     for (size_t i = 0; i < length; i++) {
-        if (history[(size_t)history_len - length + i].c !=
-            (unsigned char)bytes[i])
+        if (last[i].c != (unsigned char)bytes[i])
             return false;
     }
-    for (size_t i = length; i > 0; i--) {
-        if (!reader_port_ungetc(port, (unsigned char)bytes[i - 1]))
-            return false; // Preflight guarantees this cannot fail.
-    }
+    for (size_t i = length; i > 0; i--)
+        input_unread(input, (unsigned char)bytes[i - 1]);
     return true;
 }
 
@@ -3098,10 +2967,8 @@ void reader_forget_port(FILE *port)
         }
         link = &(*link)->next;
     }
-    if (reader_port == port) {
-        reader_pushback_len = 0;
-        reader_history_len = 0;
-    }
+    if (reader_port == port)
+        input_forget_recent(&reader);
 }
 
 // fopen(name, "r"), except that a directory counts as no file: MIT does not

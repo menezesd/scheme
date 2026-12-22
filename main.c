@@ -221,11 +221,8 @@ static bool load_from_port(FILE *f, unsigned *env, bool warn_on_error,
     }
 
     // Evaluate the final batch
-    if (ok) {
+    if (ok)
         ok = eval_pending_batch(&batch, &batch_tail, *env, warn_on_error);
-        if (ok)
-            *env = gc(*env);
-    }
     restore_reader_context(old_filename);
     return ok;
 }
