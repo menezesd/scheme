@@ -1307,6 +1307,31 @@ static void emit_pushenv(compile_ctx *cctx)
     cctx->env_depth++;
 }
 
+// Push a frame that binds names, a list of count identifiers, to the count
+// values on top of the stack, in the order they were pushed. Unlike a frame
+// that DEFINE adds names to, one that is complete from the start leaves what
+// is known about bindings (env_note_binding_cached) valid.
+static void emit_bindenv(compile_ctx *cctx, unsigned names, unsigned count)
+{
+    for (unsigned n = names; n; n = cdr(n))
+        note_binder(car(n));
+    emit3(cctx, OP_BINDENV, code_add_const(cctx->code, names), count);
+    cctx->env_depth++;
+}
+
+// The names in a list of (name value) bindings.
+static unsigned binding_names(unsigned bindings)
+{
+    GC_GUARD;
+    unsigned head = 0, tail = 0;
+    gc_protect(&bindings);
+    gc_protect(&head);
+    gc_protect(&tail);
+    for (; bindings; bindings = cdr(bindings))
+        list_append(&head, &tail, car(car(bindings)));
+    return head;
+}
+
 static void emit_popenv(compile_ctx *cctx)
 {
     code_emit(cctx->code, OP_POPENV);
@@ -3877,6 +3902,7 @@ static bool code_defines_outside_own_frames(const code_object *code,
             return true;
         switch (op) {
         case OP_PUSHENV:
+        case OP_BINDENV:
             depth++;
             break;
         case OP_POPENV:
@@ -4698,10 +4724,9 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     }
     gc_unprotect(1);
 
-    emit_pushenv(cctx);
     // Bound but unassigned until the SET below: the lambda is its init.
     emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNASSIGNED));
-    emit2(cctx, OP_DEFINE, CELL_ID(name));
+    emit_bindenv(cctx, alloc_cons(name, 0), 1);
 
     unsigned saved_env = cctx->env;
     gc_protect(&saved_env);
@@ -4763,31 +4788,7 @@ static compile_result compile_let(unsigned expr, compile_ctx *cctx)
     }
     gc_unprotect(1);
 
-    // Push new environment frame
-    emit_pushenv(cctx);
-
-    // Dynamically allocate variable array
-    unsigned *vars = NULL;
-    if (count > 0) {
-        vars = checked_malloc_array(count, sizeof(unsigned));
-        if (!vars) {
-            show_error("let: out of memory for bindings");
-            emit(cctx, OP_HALT);
-            return dynamic_result();
-        }
-    }
-
-    // Collect variables
-    unsigned i = 0;
-    FORLIST(b, bindings) { vars[i++] = CELL_ID(car(car(b))); }
-
-    // Define in reverse (pop from stack)
-    for (int j = (int)count - 1; j >= 0; j--) {
-        emit2(cctx, OP_DEFINE, vars[j]);
-    }
-
-    // Free the variable array
-    free(vars);
+    emit_bindenv(cctx, binding_names(bindings), count);
 
     // Extend compile-time environment for body compilation
     unsigned saved_env = cctx->env;
@@ -4849,31 +4850,33 @@ static compile_result compile_letstar(unsigned expr, compile_ctx *cctx)
     gc_protect(&bindings);
     gc_protect(&body);
 
-    // Push new environment frame
-    emit_pushenv(cctx);
-
     // Save original compile-time environment
     unsigned saved_env = cctx->env;
     gc_protect(&saved_env);
 
     unsigned tail = cctx->tail_levels;
 
-    // Compile and define each binding sequentially
-    // Each binding extends the compile-time environment for subsequent bindings
+    // Each binding has a frame of its own, for the bindings after it and the
+    // body to run in. Without any, the body has a frame for its definitions.
     cctx->tail_levels = 0;
+    unsigned frames = 0;
     unsigned b = bindings;
     gc_protect(&b);
-    for (; b; b = cdr(b)) {
+    for (; b; b = cdr(b), frames++) {
         unsigned binding = car(b);
         gc_protect(&binding);
         compile_expr_internal(cadr(binding), cctx);
-        emit2(cctx, OP_DEFINE, CELL_ID(car(binding)));
+        emit_bindenv(cctx, alloc_cons(car(binding), 0), 1);
 
         // Extend compile-time env with this binding for next iteration
         cctx->env = extend_compile_env_with_binding(cctx->env, car(binding));
         gc_unprotect(1);
     }
     gc_unprotect(1);
+    if (!frames) {
+        emit_pushenv(cctx);
+        frames++;
+    }
 
     // Compile body in the same tail context as the let* expression.
     cctx->tail_levels = tail;
@@ -4882,8 +4885,8 @@ static compile_result compile_letstar(unsigned expr, compile_ctx *cctx)
     // Restore compile-time environment
     cctx->env = saved_env;
 
-    // Pop environment frame
-    emit_popenv(cctx);
+    while (frames--)
+        emit_popenv(cctx);
 
     return dynamic_result();
 }
@@ -4920,25 +4923,26 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
     gc_protect(&bindings);
     gc_protect(&body);
 
-    // Count bindings
     unsigned binding_count = 0;
-    FORLIST(b, bindings) { binding_count++; }
-
-    // Push new environment frame
-    emit_pushenv(cctx);
-
-    // First pass: bind all variables, unassigned until their inits run, so
-    // reading one early reports "Unassigned variable" (see CELL_UNASSIGNED)
-    unsigned b = bindings;
-    gc_protect(&b);
-    for (; b; b = cdr(b)) {
-        unsigned binding = car(b);
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNASSIGNED));
-        emit2(cctx, OP_DEFINE, CELL_ID(car(binding)));
+    // Can code of the program's run, and capture a continuation, before all
+    // variables have their values?
+    bool inits_run = false;
+    FORLIST(b, bindings)
+    {
+        binding_count++;
+        inits_run = inits_run || !form_is_core(cadr(car(b)), ctx.kw_lambda,
+                                               cctx->env);
     }
 
+    // Bind all variables, unassigned until their inits run, so reading one
+    // early reports "Unassigned variable" (see CELL_UNASSIGNED).
+    for (unsigned i = 0; i < binding_count; i++)
+        emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNASSIGNED));
+    emit_bindenv(cctx, binding_names(bindings), binding_count);
+
     // Mark this frame as letrec for continuation save/restore
-    emit2(cctx, OP_LETREC_MARK, binding_count);
+    if (inits_run)
+        emit2(cctx, OP_LETREC_MARK, binding_count);
 
     // Extend compile-time environment with all bindings
     // (letrec bindings are mutually recursive, all visible during value compilation)
@@ -5012,7 +5016,8 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
     gc_protect(&cctx->loop_params);
     cctx->loop_arity = loop_arity;
     cctx->loop_pending = loop_var >= 0;
-    b = bindings;
+    unsigned b = bindings;
+    gc_protect(&b);
     for (; b; b = cdr(b)) {
         unsigned binding = car(b);
         gc_protect(&binding);
@@ -5022,14 +5027,15 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
         emit(cctx, OP_POP); // Discard set! result
         gc_unprotect(1);
     }
-    gc_unprotect(1);
+    gc_unprotect(2);
     cctx->loop_var_id = saved_loop_var;
     cctx->loop_params = saved_loop_params;
     cctx->loop_arity = saved_loop_arity;
     cctx->loop_pending = false;
 
     // End letrec initialization - continuations after this won't restore values
-    emit(cctx, OP_LETREC_DONE);
+    if (inits_run)
+        emit(cctx, OP_LETREC_DONE);
 
     // Compile body with correct tail position from enclosing context
     cctx->tail_levels = tail;
@@ -5976,13 +5982,31 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
 
     // Bind in reverse, popping the values just computed: the rest
     // parameter's list is on top.
-    if (needs_frame)
+    unsigned framed = 0;
+    while (framed < var_count && param_slots[framed] < 0)
+        framed++;
+    for (unsigned k = framed; k < var_count; k++)
+        if (param_slots[k] < 0)
+            framed = 0; // not all of those for the frame are the lowest
+    if (needs_frame && !framed)
         emit_pushenv(cctx);
-    for (unsigned k = var_count; k-- > 0;) {
+    for (unsigned k = var_count; k-- > framed;) {
         if (param_slots[k] >= 0)
             emit2(cctx, OP_LOCAL_SET_VOID, (unsigned)param_slots[k]);
         else
             emit2(cctx, OP_DEFINE, (unsigned)param_ids[k]);
+    }
+    if (framed) {
+        unsigned names = 0;
+        gc_protect(&names);
+        for (unsigned k = framed; k-- > 0;) {
+            unsigned name = alloc();
+            CELL_TYPE(name) = BT_ATOM;
+            CELL_ID(name) = param_ids[k];
+            names = alloc_cons(name, names);
+        }
+        gc_unprotect(1);
+        emit_bindenv(cctx, names, framed);
     }
 
     // Track lambda arguments for escape analysis inlining

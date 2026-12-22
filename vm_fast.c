@@ -983,6 +983,15 @@ PUSHENV:
     env = alloc_cons(alloc_cons(0, 0), env);
     ADVANCE(2);
 
+BINDENV: {
+    unsigned count = pc[3], values = 0;
+    SLOW_UNLESS(nursery_has_room((size_t)count + 2));
+    for (; count; count--)
+        values = alloc_cons(*--sp, values);
+    env = alloc_cons(alloc_cons(code->constants[pc[2]], values), env);
+    ADVANCE(4);
+}
+
 POPENV:
     SLOW_UNLESS(env && (vm->letrec_depth == 0 ||
                         vm->letrecs[vm->letrec_depth - 1].frame != env));

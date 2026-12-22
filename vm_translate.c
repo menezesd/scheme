@@ -156,6 +156,9 @@ static bool stack_effect(const code_object *code, const unsigned *instruction,
     case OP_GUARD_PRIMITIVE:
     case OP_HALT:
         return true;
+    case OP_BINDENV:
+        *pops = instruction[2];
+        return instruction[1] < code->const_len;
     case OP_DUP:
         *pops = 1;
         *pushes = 2;
@@ -345,7 +348,8 @@ static bool find_depths(struct translator *t)
             ok = false;
             break;
         }
-        t->fixed_env = t->fixed_env && op != OP_PUSHENV;
+        t->fixed_env =
+            t->fixed_env && op != OP_PUSHENV && op != OP_BINDENV;
         unsigned after = depth - pops + pushes;
         if (is_jump_opcode(op)) {
             unsigned target = instruction[1];
@@ -1058,6 +1062,10 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
     PLAIN(VECTORSET)
     PLAIN(RECORDREF)
 #undef PLAIN
+    case OP_BINDENV:
+        flush_but(t, 0);
+        emit2(t, FAST_BINDENV, ip, instruction[1], instruction[2]);
+        break;
     case OP_LETREC_MARK:
         flush_but(t, 0);
         emit1(t, FAST_LETREC_MARK, ip, instruction[1]);

@@ -44,6 +44,7 @@ const uint8_t opcode_shapes[OP_COUNT] = {
     [OP_RESERVE_LOCALS] = 1,
     [OP_CONST] = 1,
     [OP_DEFINE] = 1,
+    [OP_BINDENV] = 2,
     [OP_CLOSURE] = 1,
     [OP_CALL] = 1,
     [OP_TAILCALL] = 1,
@@ -633,6 +634,7 @@ static const char *opcode_names[] = {
     [OP_PUSHCONT] = "PUSHCONT",
     [OP_CALLCC] = "CALLCC",
     [OP_PUSHENV] = "PUSHENV",
+    [OP_BINDENV] = "BINDENV",
     [OP_POPENV] = "POPENV",
     [OP_CALLWITHVALUES] = "CALLWITHVALUES",
     [OP_CWV_FINISH] = "CWV_FINISH",
@@ -796,6 +798,10 @@ void disassemble(code_object *code, const char *name)
         case OP_RECURSE:
             printf(" %u argc=%u depth=%u", code->code[start + 1],
                    code->code[start + 2], code->code[start + 3]);
+            break;
+        case OP_BINDENV:
+            printf(" const[%u] %u", code->code[start + 1],
+                   code->code[start + 2]);
             break;
         case OP_TRMC_PUSH:
         case OP_CONST:

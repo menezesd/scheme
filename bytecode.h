@@ -77,6 +77,8 @@ enum opcode {
 
     // Environment
     OP_PUSHENV, // Push new empty frame onto environment
+    OP_BINDENV, // Push a frame that is complete: BINDENV names n -> pop n
+                // values, bind them to the names, a constant list
     OP_POPENV,  // Pop frame from environment (for let scope exit)
 
     // Multiple values

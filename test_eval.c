@@ -8047,6 +8047,7 @@ TEST(let_slots_hold_inlined_lambda_bindings)
     ASSERT(code_tree_has_opcode(loop, OP_LOCAL_SET_VOID));
     ASSERT(code_tree_has_opcode(loop, OP_RECURSE));
     ASSERT(!code_tree_has_opcode(loop, OP_PUSHENV));
+    ASSERT(!code_tree_has_opcode(loop, OP_BINDENV));
     ASSERT(!code_tree_has_opcode(loop, OP_DEFINE));
     ASSERT(compiled_eval_string(src, env) != TOK_ERROR);
     ASSERT(is_int(compiled_eval_string("((ls-sum) 10 0)", env), 430));
@@ -8078,6 +8079,7 @@ TEST(loops_compile_in_place)
     ASSERT(!code_tree_has_opcode(sum, OP_TAILCALL));
     ASSERT(!code_tree_has_opcode(sum, OP_RECURSE));
     ASSERT(!code_tree_has_opcode(sum, OP_PUSHENV));
+    ASSERT(!code_tree_has_opcode(sum, OP_BINDENV));
     ASSERT(compiled_eval_string(src, env) != TOK_ERROR);
     ASSERT(is_int(compiled_eval_string("(lp-sum 10)", env), 56));
     // One called where its result is still needed has to be a procedure.
@@ -8106,7 +8108,7 @@ TEST(let_slots_keep_captured_and_assigned_bindings_in_frames)
         "         (* i 10))))))"
         "    (loop 0 '()))))";
     code_object *code = trmc_compile(thunks, env);
-    ASSERT(code_tree_has_opcode(first_lambda(first_lambda(code)), OP_PUSHENV));
+    ASSERT(code_tree_has_opcode(first_lambda(first_lambda(code)), OP_BINDENV));
     ASSERT(compiled_eval_string(thunks, env) != TOK_ERROR);
     ASSERT(is_int(compiled_eval_string("((car (ls-thunks 3)))", env), 20));
     ASSERT(is_int(compiled_eval_string("((car (cdr (ls-thunks 3))))", env),
@@ -8115,7 +8117,7 @@ TEST(let_slots_keep_captured_and_assigned_bindings_in_frames)
     const char *assigned =
         "(define ls-set (lambda (n) ((lambda (x) (set! x (+ x n)) x) n)))";
     code = trmc_compile(assigned, env);
-    ASSERT(code_tree_has_opcode(first_lambda(code), OP_PUSHENV));
+    ASSERT(code_tree_has_opcode(first_lambda(code), OP_BINDENV));
     ASSERT(compiled_eval_string(assigned, env) != TOK_ERROR);
     ASSERT(is_int(compiled_eval_string("(ls-set 4)", env), 8));
     PASS();

@@ -108,6 +108,7 @@
     X(RETURN_TRMC)                                                             \
     X(JUMP)             /* how far to move pc */                               \
     X(PUSHENV)                                                                 \
+    X(BINDENV)          /* constant: names, count */                           \
     X(POPENV)                                                                  \
     X(LETREC_MARK)      /* number of bindings */                               \
     X(LETREC_DONE)                                                             \

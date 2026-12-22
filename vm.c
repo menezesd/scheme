@@ -3278,6 +3278,27 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
+        case OP_BINDENV: {
+            unsigned names = vm->code->code[vm->ip++];
+            unsigned count = vm->code->code[vm->ip++];
+            if (names >= vm->code->const_len) {
+                VM_ERROR(vm, "constant index out of bounds");
+                break;
+            }
+            if (count > vm->sp) {
+                VM_ERROR(vm, "stack underflow");
+                break;
+            }
+            unsigned frame =
+                make_list_from_argv(count, &vm->stack[vm->sp - count]);
+            frame = alloc_cons(vm->code->constants[names], frame);
+            gc_protect(&frame);
+            vm->env = alloc_cons(frame, vm->env);
+            gc_unprotect(1);
+            vm->sp -= count;
+            break;
+        }
+
         case OP_POPENV: {
             // Pop frame from environment
             unsigned old_env = vm->env;
