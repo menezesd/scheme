@@ -508,12 +508,21 @@ The VM expands imports before running any definitions in the same `begin`.
 
 User library imports support `only`, `except`, `prefix`, and `rename`.
 Imports and re-exports share the original binding, including after a
-`set!`. Exported macros retain access to private helpers. The
-`environment` procedure supports import modifiers for ordinary bindings from
-built-in R7RS libraries. Direct `import` also supports prefixed and renamed
+`set!`. Exported macros retain access to private helpers.
+
+For `eval`, the `environment` procedure applies import modifiers to core
+syntax as well as procedures. For example, the following environment
+provides a conditional named `choose` and excludes the original name `if`.
+
+```scheme
+(eval '(choose #t 42 (missing))
+      (environment '(rename (only (scheme base) if) (if choose)))) ; => 42
+```
+
+The evaluator supports a single default ellipsis name for `syntax-rules`.
+Renaming `_` is unsupported. Direct `import` also supports prefixed and renamed
 built-in procedures, derived macros, and several operator-position core forms.
-Renaming syntax markers such as `syntax-rules`, `...`, and `_` remains unsupported;
-an import that would rename one of them fails. Aliased derived
+Direct imports cannot rename `syntax-rules`, `...`, or `_`. Aliased derived
 macros and supported core forms preserve binding identity in `syntax-rules`
 literals.
 
@@ -700,6 +709,7 @@ Runs eight test suites:
 make bench
 bench/run.py --against ../old/vesper fib sort  # compare two builds
 bench/run.py --mit                             # and with MIT's interpreter
+bench/run.py --against ../old/vesper hash-pop unicode-scan vector-sort
 ```
 
 `bench/` holds small programs that each stress one part of the system.

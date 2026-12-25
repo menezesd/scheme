@@ -175,6 +175,12 @@ PROBES = [
     "(let ((tail (list 2 3)) (count 0)) (list= (lambda (a b) (set! count (+ count 1)) (= a b)) (cons 1 tail) (cons 1 tail)) count)",
     "(eval '(parameterize (((make-parameter 1) 2)) 3) (environment '(scheme base)))",
     '(eval \'(guard (e (#t 42)) (error "imported guard")) (environment \'(scheme base)))',
+    # Core syntax obeys the same import projections as procedures.
+    "(guard (e (#t 'excluded)) (eval '(if #t 1 2) (environment '(only (scheme base) +))))",
+    "(guard (e (#t 'excluded)) (eval '(if #t 1 2) (environment '(except (scheme base) if))))",
+    "(guard (e (#t 'excluded)) (eval '(begin 1 2) (environment '(only (scheme base) +))))",
+    "(eval '(custom-if #t 1 (missing)) (environment '(rename (scheme base) (if custom-if))))",
+    "(eval '(p:if #f (missing) 2) (environment '(prefix (only (scheme base) if) p:)))",
     # User identifiers resembling implementation names still obey hygiene.
     "(let-syntax ((m (syntax-rules () ((m) |##gensym##999999|)))) (let ((|##gensym##999999| 7)) (m)))",
     "(let ((|##gensym##999998| 42)) (let-syntax ((m (syntax-rules () ((m) |##gensym##999998|)))) (let ((|##gensym##999998| 7)) (m))))",

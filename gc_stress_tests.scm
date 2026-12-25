@@ -1359,6 +1359,11 @@
            (gc-live-step!)
            (list before after gc-live-imported))))
 
+(check "renamed conditional survives collection in a restricted environment" 42
+       (let ((env (environment '(rename (only (scheme base) if) (if choose)))))
+         (gc-flip)
+         (eval '(choose #t 42 (missing)) env)))
+
 (check "nested environment renames survive collection" '(2 1 #t)
        (let ((env (environment
                    '(rename (prefix (only (scheme base) car cdr) p:)

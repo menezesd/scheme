@@ -5924,6 +5924,18 @@ TEST(compiled_macro_hygiene_respects_shadowed_quote_in_templates)
     PASS();
 }
 
+// Keep the transformer keyword available under a second name so that
+// templates can refer to a lexical variable named syntax-rules.
+static unsigned install_rules_alias(unsigned env)
+{
+    GC_GUARD;
+    gc_protect(&env);
+    unsigned alias = atom_from_string("make-rules");
+    gc_protect(&alias);
+    unsigned binding = macros_core_import(atom_from_string("syntax-rules"), env);
+    return binding == TOK_ERROR ? TOK_ERROR : defvar(alias, binding, env);
+}
+
 TEST(eval_macro_hygiene_preserves_definition_site_keyword_bindings)
 {
     unsigned env = default_environment();
@@ -5950,10 +5962,16 @@ TEST(eval_macro_hygiene_preserves_definition_site_keyword_bindings)
     ASSERT(result == ctx.atom_true);
 
     result = eval_string(
+        "(let ((syntax-rules list)) "
+        "  (let-syntax ((m (syntax-rules () ((m) 1)))) (m)))", env);
+    ASSERT(result == TOK_ERROR);
+
+    ASSERT(install_rules_alias(env) != TOK_ERROR);
+    result = eval_string(
         "(equal? "
         "  (let ((syntax-rules list) (x 1)) "
         "    (let-syntax "
-        "        ((m (syntax-rules () ((m) (syntax-rules x))))) "
+        "        ((m (make-rules () ((m) (syntax-rules x))))) "
         "      (let ((syntax-rules (lambda args 'bad)) (x 2)) (m)))) "
         "  '(1))",
         env);
@@ -6027,10 +6045,16 @@ TEST(compiled_macro_hygiene_preserves_definition_site_keyword_bindings)
     ASSERT(result == ctx.atom_true);
 
     result = compiled_eval_string(
+        "(let ((syntax-rules list)) "
+        "  (let-syntax ((m (syntax-rules () ((m) 1)))) (m)))", env);
+    ASSERT(result == TOK_ERROR);
+
+    ASSERT(install_rules_alias(env) != TOK_ERROR);
+    result = compiled_eval_string(
         "(equal? "
         "  (let ((syntax-rules list) (x 1)) "
         "    (let-syntax "
-        "        ((m (syntax-rules () ((m) (syntax-rules x))))) "
+        "        ((m (make-rules () ((m) (syntax-rules x))))) "
         "      (let ((syntax-rules (lambda args 'bad)) (x 2)) (m)))) "
         "  '(1))",
         env);
