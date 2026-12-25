@@ -261,6 +261,27 @@ clips a string, the result is also a slice. The `string-padder` width is measure
 in Unicode 15.1 extended grapheme clusters, which may contain multiple scalar
 values.
 
+### Weak hash tables
+
+Each constructor accepts an optional initial size. The collector removes an
+entry when its weak side becomes unreachable.
+
+| Key comparison | Weak key | Ephemeral key | Weak datum |
+| --- | --- | --- | --- |
+| `eq?` | `make-key-weak-eq-hash-table` | `make-key-ephemeral-eq-hash-table` | `make-datum-weak-eq-hash-table` |
+| `eqv?` | `make-key-weak-eqv-hash-table` | `make-key-ephemeral-eqv-hash-table` | `make-datum-weak-eqv-hash-table` |
+
+A weak-key table holds its values strongly, so a value can keep its own key
+alive. An ephemeral-key table traces a value only after its key becomes
+reachable. Use it when cached values may refer back to their keys. A weak-datum
+table holds keys strongly and lets unreferenced values disappear.
+
+Liveness follows the stored object. An equal but separately allocated object
+doesn't keep it alive. Immediate fixnums and permanent constants survive every
+collection. Minor collections consider only nursery objects for removal.
+`(gc-flip)` requests a full collection. Both `hash-table-copy` and
+`hash-table-empty-copy` preserve the table's weakness.
+
 ### Higher-Order Functions
 
 ```scheme

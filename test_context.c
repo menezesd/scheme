@@ -874,6 +874,73 @@ TEST(string_slice_set_survives_an_exhausted_nursery)
     PASS();
 }
 
+TEST(weak_tables_prune_young_entries_on_dirty_cards)
+{
+    GC_GUARD;
+    unsigned keys = apply_primitive_argv(PMAKEKEYWEAKEQHASHTABLE, 0, NULL);
+    gc_protect(&keys);
+    unsigned data = apply_primitive_argv(PMAKEDATUMWEAKEQVHASHTABLE, 0, NULL);
+    gc_protect(&data);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(keys) && is_in_old_gen(data));
+
+    unsigned live = alloc_cons(MAKE_FIXNUM(1), 0);
+    gc_protect(&live);
+    unsigned dead = alloc_cons(MAKE_FIXNUM(2), 0);
+    ASSERT(is_in_nursery(live) && is_in_nursery(dead));
+    unsigned pairs[] = {keys, live, MAKE_FIXNUM(1), dead, MAKE_FIXNUM(2)};
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 5, pairs), CELL_UNSPECIFIC);
+    unsigned values[] = {data, MAKE_FIXNUM(1), live, MAKE_FIXNUM(2), dead};
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 5, values), CELL_UNSPECIFIC);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(live));
+    ASSERT_EQ(GET_HASHTABLE_PTR(keys)->size, 1);
+    ASSERT_EQ(GET_HASHTABLE_PTR(data)->size, 1);
+    unsigned key_ref[] = {keys, live};
+    unsigned data_ref[] = {data, MAKE_FIXNUM(1)};
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, key_ref), MAKE_FIXNUM(1));
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, data_ref), live);
+
+    live = 0;
+    minor_gc(0);
+    ASSERT_EQ(GET_HASHTABLE_PTR(keys)->size, 1);
+    ASSERT_EQ(GET_HASHTABLE_PTR(data)->size, 1);
+    gc(0);
+    ASSERT_EQ(GET_HASHTABLE_PTR(keys)->size, 0);
+    ASSERT_EQ(GET_HASHTABLE_PTR(data)->size, 0);
+    PASS();
+}
+
+TEST(ephemeral_tables_trace_young_chains_from_old_keys)
+{
+    GC_GUARD;
+    unsigned table = apply_primitive_argv(PMAKEKEYEPHEMERALEQHASHTABLE, 0, NULL);
+    gc_protect(&table);
+    unsigned root = alloc_cons(MAKE_FIXNUM(1), 0);
+    gc_protect(&root);
+    minor_gc(0);
+    ASSERT(is_in_old_gen(table) && is_in_old_gen(root));
+
+    unsigned middle = alloc_cons(MAKE_FIXNUM(2), 0);
+    unsigned link = alloc_cons(middle, 0);
+    unsigned back = alloc_cons(MAKE_FIXNUM(3), 0);
+    ASSERT(is_in_nursery(middle) && is_in_nursery(back));
+    unsigned pairs[] = {table, root, link, middle, MAKE_FIXNUM(42), back, back};
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 7, pairs), CELL_UNSPECIFIC);
+    minor_gc(0);
+    ASSERT_EQ(GET_HASHTABLE_PTR(table)->size, 2);
+    unsigned ref[] = {table, root};
+    unsigned promoted = apply_primitive_argv(PHASHTABLEREF, 2, ref);
+    ASSERT(IS_PAIR(promoted) && is_in_old_gen(promoted));
+    ref[1] = car(promoted);
+    ASSERT(IS_PAIR(ref[1]) && is_in_old_gen(ref[1]));
+    ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, ref), MAKE_FIXNUM(42));
+    root = 0;
+    gc(0);
+    ASSERT_EQ(GET_HASHTABLE_PTR(table)->size, 0);
+    PASS();
+}
+
 TEST(hash_table_enumeration_survives_gc_rehash)
 {
     enum { ENTRY_COUNT = 32 };
@@ -8988,6 +9055,8 @@ int main(void)
     RUN_TEST(string_fill_ascii_range_keeps_source_buffer_and_refreshes_views);
     RUN_TEST(string_fill_reuses_buffer_only_at_matching_utf8_widths);
     RUN_TEST(string_set_width_change_splices_and_keeps_cached_count);
+    RUN_TEST(weak_tables_prune_young_entries_on_dirty_cards);
+    RUN_TEST(ephemeral_tables_trace_young_chains_from_old_keys);
     RUN_TEST(hash_table_enumeration_survives_gc_rehash);
     RUN_TEST(error_rejects_malformed_string_message);
     RUN_TEST(string_port_rejects_malformed_source_string);

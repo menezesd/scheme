@@ -2988,7 +2988,8 @@ static hash_table_data *require_hash_table(unsigned value, const char *name)
     return ht;
 }
 
-static unsigned allocate_hash_table(hash_equiv equiv, uint64_t initial_size,
+static unsigned allocate_hash_table(hash_equiv equiv, hash_weakness weakness,
+                                    uint64_t initial_size,
                                     const char *name)
 {
     unsigned capacity = hash_table_capacity_for_size(initial_size);
@@ -3011,16 +3012,18 @@ static unsigned allocate_hash_table(hash_equiv equiv, uint64_t initial_size,
         return TOK_ERROR;
     }
     hash_table_register(ht);
+    ht->weakness = weakness;
     return make_pointer_cell(BT_HASHTABLE, ht);
 }
 
-static unsigned make_hash_table_value(hash_equiv equiv, unsigned argc,
-                                      unsigned *argv, const char *name)
+static unsigned make_hash_table_value(hash_equiv equiv, hash_weakness weakness,
+                                      unsigned argc, unsigned *argv,
+                                      const char *name)
 {
     uint64_t initial_size;
     if (!parse_hash_table_initial_size(argc, argv, name, &initial_size))
         return TOK_ERROR;
-    return allocate_hash_table(equiv, initial_size, name);
+    return allocate_hash_table(equiv, weakness, initial_size, name);
 }
 
 static hash_entry **hash_entry_slot_with_hash(hash_table_data *ht,
@@ -3298,7 +3301,7 @@ static unsigned hash_table_copy_value(unsigned argc, unsigned *argv,
     }
     GC_GUARD;
     gc_protect(&table_arg);
-    unsigned copy = allocate_hash_table(source->equiv,
+    unsigned copy = allocate_hash_table(source->equiv, source->weakness,
                                         source->size < 16 ? 0 : source->size,
                                         name);
     if (copy == TOK_ERROR || source->size == 0)
@@ -3636,29 +3639,51 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
     case PFEATURES:
         return make_features_list();
     case PMAKEHASHTABLE:
-        return make_hash_table_value(HASH_EQUAL, argc, argv,
-                                     "make-hash-table");
+        return make_hash_table_value(HASH_EQUAL, HASH_STRONG, argc, argv,
+                                     primitive_table[prim_id].name);
     case PMAKESTRONGEQHASHTABLE:
-        return make_hash_table_value(HASH_EQ, argc, argv,
-                                     "make-strong-eq-hash-table");
     case PMAKEEQHASHTABLE:
-        return make_hash_table_value(HASH_EQ, argc, argv,
-                                     "make-eq-hash-table");
+        return make_hash_table_value(HASH_EQ, HASH_STRONG, argc, argv,
+                                     primitive_table[prim_id].name);
     case PMAKESTRONGEQVHASHTABLE:
-        return make_hash_table_value(HASH_EQV, argc, argv,
-                                     "make-strong-eqv-hash-table");
     case PMAKEEQVHASHTABLE:
-        return make_hash_table_value(HASH_EQV, argc, argv,
-                                     "make-eqv-hash-table");
+        return make_hash_table_value(HASH_EQV, HASH_STRONG, argc, argv,
+                                     primitive_table[prim_id].name);
     case PMAKEEQUALHASHTABLE:
-        return make_hash_table_value(HASH_EQUAL, argc, argv,
-                                     "make-equal-hash-table");
+        return make_hash_table_value(HASH_EQUAL, HASH_STRONG, argc, argv,
+                                     primitive_table[prim_id].name);
     case PMAKESTRINGHASHTABLE:
-        return make_hash_table_value(HASH_STRING, argc, argv,
-                                     "make-string-hash-table");
+        return make_hash_table_value(HASH_STRING, HASH_STRONG, argc, argv,
+                                     primitive_table[prim_id].name);
     case PMAKESTRINGCIHASHTABLE:
-        return make_hash_table_value(HASH_STRING_CI, argc, argv,
-                                     "make-string-ci-hash-table");
+        return make_hash_table_value(HASH_STRING_CI, HASH_STRONG, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PMAKEKEYWEAKEQHASHTABLE:
+        return make_hash_table_value(HASH_EQ, HASH_WEAK_KEY, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PMAKEKEYWEAKEQVHASHTABLE:
+        return make_hash_table_value(HASH_EQV, HASH_WEAK_KEY, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PMAKEDATUMWEAKEQHASHTABLE:
+        return make_hash_table_value(HASH_EQ, HASH_WEAK_DATUM, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PMAKEDATUMWEAKEQVHASHTABLE:
+        return make_hash_table_value(HASH_EQV, HASH_WEAK_DATUM, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PMAKEKEYEPHEMERALEQHASHTABLE:
+        return make_hash_table_value(HASH_EQ, HASH_EPHEMERAL_KEY, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PMAKEKEYEPHEMERALEQVHASHTABLE:
+        return make_hash_table_value(HASH_EQV, HASH_EPHEMERAL_KEY, argc, argv,
+                                     primitive_table[prim_id].name);
+    case PHASHTABLEEMPTYCOPY: {
+        hash_table_data *ht =
+            require_hash_table(argv[0], "hash-table-empty-copy");
+        if (!ht)
+            return TOK_ERROR;
+        return allocate_hash_table(ht->equiv, ht->weakness, 0,
+                                   "hash-table-empty-copy");
+    }
     case PHASHTABLEP:
         return scheme_bool(IS_HASHTABLE(argv[0]));
     case PHASHTABLEREF:
@@ -4079,6 +4104,13 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PMAKEEQUALHASHTABLE:
     case PMAKESTRINGHASHTABLE:
     case PMAKESTRINGCIHASHTABLE:
+    case PMAKEKEYWEAKEQHASHTABLE:
+    case PMAKEKEYWEAKEQVHASHTABLE:
+    case PMAKEDATUMWEAKEQHASHTABLE:
+    case PMAKEDATUMWEAKEQVHASHTABLE:
+    case PMAKEKEYEPHEMERALEQHASHTABLE:
+    case PMAKEKEYEPHEMERALEQVHASHTABLE:
+    case PHASHTABLEEMPTYCOPY:
     case PHASHTABLEP:
     case PHASHTABLEREF:
     case PHASHTABLESET:

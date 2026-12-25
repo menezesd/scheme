@@ -270,6 +270,13 @@ typedef enum {
     HASH_STRING_CI, // string-ci=? on string keys; the original key is kept
 } hash_equiv;
 
+typedef enum {
+    HASH_STRONG,
+    HASH_WEAK_KEY,
+    HASH_WEAK_DATUM,
+    HASH_EPHEMERAL_KEY,
+} hash_weakness;
+
 // Hash table bucket entry. Keys and values are Scheme cell IDs.
 typedef struct hash_entry {
     unsigned key;
@@ -282,6 +289,8 @@ typedef struct hash_table_data {
     unsigned capacity;
     hash_equiv equiv;
     unsigned pop_limit; // Exclusive upper bound on occupied buckets
+    hash_weakness weakness;
+    struct hash_table_data *weak_next;
     hash_entry **buckets;
     struct hash_table_data *rehash_next;
     bool rehash_pending;
@@ -930,6 +939,13 @@ enum primitive_id {
     PMAKESTRINGHASHTABLE,
     PMAKESTRINGCIHASHTABLE,
     PDISCARDBACKTRACE, // %discard-backtrace: drop the pending backtrace
+    PMAKEKEYWEAKEQHASHTABLE,
+    PMAKEKEYWEAKEQVHASHTABLE,
+    PMAKEDATUMWEAKEQHASHTABLE,
+    PMAKEDATUMWEAKEQVHASHTABLE,
+    PMAKEKEYEPHEMERALEQHASHTABLE,
+    PMAKEKEYEPHEMERALEQVHASHTABLE,
+    PHASHTABLEEMPTYCOPY,
     PRIM_COUNT // Total number of primitives
 };
 

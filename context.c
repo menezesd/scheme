@@ -556,6 +556,8 @@ void hash_table_register(hash_table_data *table)
     if (!table)
         return;
     table->pop_limit = 0;
+    table->weakness = HASH_STRONG;
+    table->weak_next = NULL;
     table->rehash_next = NULL;
     table->rehash_pending = false;
     ptr_registry_register(&hash_table_registry, table, 0,
@@ -4203,7 +4205,8 @@ static inline unsigned forward_cell(unsigned x, unsigned dest)
 // Replace every reference held by cell with collector(reference). Called for
 // each cell a collection copies, and by a minor collection for each old cell
 // on a dirty card.
-static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned))
+static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned),
+                         hash_table_data **weak)
 {
     enum lisp_type t = CELL_TYPE(cell);
     if (cell_type_has_children(t)) {
@@ -4229,13 +4232,20 @@ static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned))
     }
     case BT_HASHTABLE: {
         hash_table_data *ht = (hash_table_data *)CELL_PTR(cell);
-        if (!hash_table_data_well_formed(ht))
+        if (!hash_table_data_well_formed(ht) || ht->rehash_pending)
             return;
+        hash_weakness mode = ht->weakness;
+        if (mode != HASH_STRONG) {
+            ht->weak_next = *weak;
+            *weak = ht;
+        }
         for (unsigned i = 0; i < ht->capacity; i++) {
             for (hash_entry *entry = ht->buckets[i]; entry;
                  entry = entry->next) {
-                entry->key = collector(entry->key);
-                entry->value = collector(entry->value);
+                if (mode == HASH_STRONG || mode == HASH_WEAK_DATUM)
+                    entry->key = collector(entry->key);
+                if (mode == HASH_STRONG || mode == HASH_WEAK_KEY)
+                    entry->value = collector(entry->value);
             }
         }
         // eq/eqv tables hash compound keys by cell index, so moved keys now
@@ -4260,6 +4270,62 @@ static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned))
         // port by update_all_string_port_sources. Other types hold no cell
         // references.
         return;
+    }
+}
+
+// Weak slots still contain their original IDs. Only cells in the generation
+// being reclaimed need a forwarding pointer to prove that they survived.
+static bool weak_slot_live(unsigned x, bool major)
+{
+    if (x < HEAP_RESERVED || !IS_CELL(x))
+        return true;
+    if (!major && (x < ctx.nursery_start || x >= ctx.nursery_ptr))
+        return true;
+    return CELL_TYPE(x) == BT_BROKENHEART;
+}
+
+static void gc_finish_scan(unsigned scan, unsigned (*collector)(unsigned),
+                           hash_table_data *weak, bool major)
+{
+    // An ephemeral datum becomes strong once its key is reachable. Tracing
+    // it can expose other keys or whole tables, so drain the copy queue and
+    // retry until no new cells are copied. Leave weak slots untouched until
+    // then so every pass tests the original forwarding pointers.
+    do {
+        while (scan != ctx.hptr)
+            gc_scan_cell(scan++, collector, &weak);
+        for (hash_table_data *ht = weak; ht; ht = ht->weak_next) {
+            if (ht->weakness != HASH_EPHEMERAL_KEY)
+                continue;
+            for (unsigned i = 0; i < ht->capacity; i++) {
+                for (hash_entry *e = ht->buckets[i]; e; e = e->next) {
+                    if (weak_slot_live(e->key, major))
+                        e->value = collector(e->value);
+                }
+            }
+        }
+    } while (scan != ctx.hptr);
+
+    while (weak) {
+        hash_table_data *ht = weak;
+        weak = ht->weak_next;
+        ht->weak_next = NULL;
+        for (unsigned i = 0; i < ht->capacity; i++) {
+            hash_entry **slot = &ht->buckets[i];
+            while (*slot) {
+                hash_entry *e = *slot;
+                unsigned *ref = ht->weakness == HASH_WEAK_DATUM
+                                    ? &e->value : &e->key;
+                if (weak_slot_live(*ref, major)) {
+                    *ref = collector(*ref);
+                    slot = &e->next;
+                } else {
+                    *slot = e->next;
+                    ht->size--;
+                    free(e);
+                }
+            }
+        }
     }
 }
 
@@ -4411,8 +4477,7 @@ unsigned gc(unsigned root)
     update_all_string_port_sources(collect);
     env_index_gc_update(collect);
 
-    while (scan != ctx.hptr)
-        gc_scan_cell(scan++, collect);
+    gc_finish_scan(scan, collect, NULL, true);
     weak_cell_maps_after_gc(true);
 
     unsigned tmp = ctx.nmin;
@@ -4609,6 +4674,7 @@ unsigned minor_gc(unsigned root)
     update_all_string_port_sources(collect_to_old);
     env_index_gc_update(collect_to_old);
 
+    hash_table_data *weak = NULL;
     // Scan dirty cards in old generation for nursery pointers
     // Skip if generational GC is disabled (no card table)
     if (ctx.card_table) {
@@ -4628,15 +4694,14 @@ unsigned minor_gc(unsigned root)
             if (cell_end > scan)
                 cell_end = scan; // Only scan cells that existed before this GC
             for (unsigned cell = cell_start; cell < cell_end; cell++)
-                gc_scan_cell(cell, collect_to_old);
+                gc_scan_cell(cell, collect_to_old, &weak);
             // Clear the card
             CARD_CLEAR(ctx.card_table, card);
         }
     } // end if (ctx.card_table)
 
     // Scan newly promoted objects in old gen
-    while (scan != ctx.hptr)
-        gc_scan_cell(scan++, collect_to_old);
+    gc_finish_scan(scan, collect_to_old, weak, false);
     weak_cell_maps_after_gc(false);
     hash_table_gc_rehash_pending();
 

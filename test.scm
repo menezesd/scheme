@@ -2760,6 +2760,59 @@
       ((hash-table-equivalence-function eqv-ht) 1000 1000))
 (test "hash-table-equivalence-function equal?" #t
       ((hash-table-equivalence-function equal-ht) '(x y) '(x y)))
+
+;; Weak hash tables. Allocate disposable objects inside helpers so their
+;; call frames are gone by the time gc-flip runs.
+(define (weak-key-sizes make)
+  (let ((h (make 2)) (live (list 1)))
+    (hash-table-set! h live (list 10) (list 2) 20 3 (list 30))
+    (gc-flip)
+    (gc-flip)
+    (list (hash-table-size h) (hash-table-ref h live) (hash-table-ref h 3))))
+(test "weak and ephemeral keys survive relocation only when live"
+      '((2 (10) (30)) (2 (10) (30)) (2 (10) (30)) (2 (10) (30)))
+      (map weak-key-sizes
+           (list make-key-weak-eq-hash-table make-key-weak-eqv-hash-table
+                 make-key-ephemeral-eq-hash-table make-key-ephemeral-eqv-hash-table)))
+
+(define (weak-back-reference make)
+  (let ((h (make)))
+    (let ((key (list 1)))
+      (hash-table-set! h key (vector key)))
+    h))
+(test "only weak keys can be kept alive by their own datum"
+      '(1 0)
+      (let ((w (weak-back-reference make-key-weak-eq-hash-table))
+            (e (weak-back-reference make-key-ephemeral-eq-hash-table)))
+        (gc-flip)
+        (list (hash-table-size w) (hash-table-size e))))
+
+(define (weak-datum-sizes make)
+  (let* ((h (make)) (live (vector 1)) (empty (hash-table-empty-copy h)))
+    (hash-table-set! h 1 live 2 (vector 2) 3 #f)
+    (hash-table-set! empty 4 (list 4))
+    (let ((copy (hash-table-copy h)))
+      (gc-flip)
+      (list (hash-table-size h) (hash-table-size copy) (hash-table-size empty)
+            (eq? live (hash-table-ref copy 1)) (hash-table-exists? h 2)))))
+(test "weak datum tables and copies drop unreachable values"
+      '((2 2 0 #t #f) (2 2 0 #t #f))
+      (map weak-datum-sizes
+           (list make-datum-weak-eq-hash-table make-datum-weak-eqv-hash-table)))
+
+(define (link-ephemeral-tables a b start)
+  (let ((middle (list 2)))
+    (hash-table-set! a start (vector middle))
+    (hash-table-set! b middle (list 3))))
+(test "ephemeral values expose further live keys across tables" '(3)
+      (let ((a (make-key-ephemeral-eq-hash-table))
+            (b (make-key-ephemeral-eqv-hash-table))
+            (start (list 1)))
+        (link-ephemeral-tables a b start)
+        (gc-flip)
+        (hash-table-ref b (vector-ref (hash-table-ref a start) 0))))
+;; End weak hash tables.
+
 (define equal-hash (hash-table-hash-function equal-ht))
 (test "hash-table-hash-function validates its table immediately" #t
       (guard (e (#t #t)) (hash-table-hash-function 42) #f))

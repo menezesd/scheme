@@ -490,6 +490,20 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PPROCARITY] = PRIM("procedure-arity", 1, 1, 0),
 
     [PFRESHLINE] = PRIM("fresh-line", 0, 1, UNSPEC),
+
+    [PMAKEKEYWEAKEQHASHTABLE] =
+        PRIM("make-key-weak-eq-hash-table", 0, 1, FIXNUM_ARGS),
+    [PMAKEKEYWEAKEQVHASHTABLE] =
+        PRIM("make-key-weak-eqv-hash-table", 0, 1, FIXNUM_ARGS),
+    [PMAKEDATUMWEAKEQHASHTABLE] =
+        PRIM("make-datum-weak-eq-hash-table", 0, 1, FIXNUM_ARGS),
+    [PMAKEDATUMWEAKEQVHASHTABLE] =
+        PRIM("make-datum-weak-eqv-hash-table", 0, 1, FIXNUM_ARGS),
+    [PMAKEKEYEPHEMERALEQHASHTABLE] =
+        PRIM("make-key-ephemeral-eq-hash-table", 0, 1, FIXNUM_ARGS),
+    [PMAKEKEYEPHEMERALEQVHASHTABLE] =
+        PRIM("make-key-ephemeral-eqv-hash-table", 0, 1, FIXNUM_ARGS),
+    [PHASHTABLEEMPTYCOPY] = PRIM("hash-table-empty-copy", 1, 1, FIXNUM_ARGS),
 };
 
 const primitive_alias primitive_aliases[] = {

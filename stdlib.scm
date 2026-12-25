@@ -5820,14 +5820,6 @@
 
 ;; SRFI 125 operations and constructors present in MIT 12.
 
-; Vesper has no weak or ephemeral references, so MIT's weak and ephemeral
-; tables are strong ones with the same equivalence.
-(define make-key-weak-eqv-hash-table make-strong-eqv-hash-table)
-(define make-key-weak-eq-hash-table make-strong-eq-hash-table)
-(define make-datum-weak-eqv-hash-table make-strong-eqv-hash-table)
-(define make-datum-weak-eq-hash-table make-strong-eq-hash-table)
-(define make-key-ephemeral-eqv-hash-table make-strong-eqv-hash-table)
-(define make-key-ephemeral-eq-hash-table make-strong-eq-hash-table)
 (define make-symbol-hash-table make-strong-eq-hash-table)
 
 ; (hash-table key=? key value ...). MIT also takes a comparator, which vesper
@@ -5846,10 +5838,6 @@
             (lambda (key value)
               (hash-table-set! table key value)
               (loop (successor seed))))))))
-
-(define (hash-table-empty-copy table)
-  ((%hash-table-maker 'hash-table-empty-copy
-                      (hash-table-equivalence-function table) '())))
 
 (define (hash-table-mutable? table)
   (if (not (hash-table? table))
