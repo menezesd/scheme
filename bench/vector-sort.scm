@@ -1,0 +1,11 @@
+; The built-in numeric comparator can work directly on vector storage.
+(define (run n)
+  (let ((input (make-vector n)))
+    (do ((i 0 (+ i 1))) ((= i n))
+      (vector-set! input i (modulo (* i 1031) 65521)))
+    (let ((sorted (sort input <)))
+      (do ((i 0 (+ i 1))
+           (s 0 (modulo (+ s (* i (vector-ref sorted i))) 1000003)))
+          ((= i n) s)))))
+(write (run 100000))
+(newline)
