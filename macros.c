@@ -4275,9 +4275,10 @@ static void rename_for_use_site(unsigned free_atom, unsigned closure_env,
             add_alist_entry(rename_map, free_atom, core_alias_cell(core));
         return;
     }
-    // Definition-time gensyms already have private bindings in the use
-    // environment (including imported ones).
-    if (generated_gensym_atom(free_atom))
+    // A compiled template's private alias may live only in the defining
+    // library. Carry it into a different namespace just like any free name.
+    if (generated_gensym_atom(free_atom) &&
+        (!def_cell || env_find_binding_cell(free_id, use_env)))
         return;
     bool bound = closure_val != TOK_ERROR;
     // An identifier that is unbound at the definition and bound only at the
@@ -4875,6 +4876,13 @@ unsigned macros_make_import_syntax_binding(unsigned form, unsigned env)
     gc_protect(&env);
     bool core = IS_ATOM(car(form)) &&
                 CELL_ID(car(form)) == intern("%import-core-syntax");
+    // A library import carries the resolved reference across namespaces.
+    if (!core && IS_PAIR(cdr(form)) && !cddr(form) &&
+        IS_BINDING_REF(cadr(form))) {
+        unsigned cell = CELL_CAR(cadr(form));
+        if (IS_PAIR(cell) && (IS_SYNTAX(car(cell)) || IS_MACRO(car(cell))))
+            return cadr(form);
+    }
     if (!IS_PAIR(cdr(form)) || !identifier_valid(cadr(form)) ||
         (core ? (!IS_PAIR(cddr(form)) || cdr(cddr(form)) != 0)
               : cddr(form) != 0)) {

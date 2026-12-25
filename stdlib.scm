@@ -7199,28 +7199,19 @@
           specs)
         (%r7rs-environment specs))))
 
-;; Libraries are not namespaced: a library's definitions go straight into the
-;; global environment. What import and export can still express is naming, so
-;; the exports of each define-library are recorded, and an import that renames
-;; or prefixes them defines the new names as aliases of the originals.
+;; User exports carry a reference to the original binding and its syntax
+;; flag. Built-in entries carry the source symbol. Import modifiers change
+;; only the external name, including when a library re-exports an import.
 (define *library-exports* '())
 
-(define (%register-library-exports! name specs)
-  (let ((externals (map (lambda (spec) (if (pair? spec) (caddr spec) spec))
-                        specs))
-        (existing (assoc name *library-exports*)))
-    (if existing
-        (set-cdr! existing (append (cdr existing) externals))
-        (set! *library-exports*
-              (cons (cons name externals) *library-exports*)))))
-
-; The (external-name . global-name) pairs an import set brings in, or #f if
-; it names an unknown library.
 (define (%import-set-bindings spec)
+  (%resolve-import-set spec #f))
+
+(define (%resolve-import-set spec resolve?)
   (if (and (pair? spec) (memq (car spec) '(only except prefix rename))
            (pair? (cdr spec))
            (or (not (eq? (car spec) 'prefix)) (pair? (cddr spec))))
-      (let ((inner (%import-set-bindings (cadr spec)))
+      (let ((inner (%resolve-import-set (cadr spec) resolve?))
             (args (cddr spec)))
         (and inner
              (begin
@@ -7268,18 +7259,12 @@
                       (error "import: conflicting renamed identifiers" spec))
                   renamed))))))
       (let ((entry (assoc spec *library-exports*)))
-        (cond (entry (map (lambda (n) (cons n n)) (cdr entry)))
+        (cond (entry (if resolve? (cdr entry)
+                         (map (lambda (b) (cons (car b) (car b))) (cdr entry))))
               ((member spec *supported-r7rs-environments*)
                (map (lambda (n) (cons n n))
                     (%r7rs-library-binding-names spec)))
               (else #f)))))
-
-(define (%builtin-import-set? spec)
-  (cond ((member spec *supported-r7rs-environments*) #t)
-        ((and (pair? spec) (memq (car spec) '(only except prefix rename))
-              (pair? (cdr spec)))
-         (%builtin-import-set? (cadr spec)))
-        (else #f)))
 
 ;; Core forms and the cond markers have binding-aware alias handling.
 ;; syntax-rules markers and quasiquote markers need separate support.
@@ -7287,86 +7272,99 @@
   '(quote lambda if define set! begin letrec cond and or cond-expand
     define-syntax let-syntax letrec-syntax else =>))
 
+(define (%import-definition binding rename)
+  (let ((name (car binding)) (source (cdr binding)))
+    (cond
+      ((pair? source)
+       (if (cdr source)
+           `(,(rename 'define-syntax) ,name (%import-syntax ,(car source)))
+           `(,(rename 'define) ,name (,(rename 'quote) ,(car source)))))
+      ;; The standard environment already supplies unmodified built-ins.
+      ((eq? name source) #f)
+      ((memq source %importable-core-forms)
+       (let ((rest (gensym)))
+         `(,(rename 'define-syntax) ,name
+           (%import-core-syntax ,source
+             (,(rename 'syntax-rules) ()
+               ((_ . ,rest) (,(rename source) . ,rest)))))))
+      (else
+       (%import-definition
+        (cons name (%library-reference source system-global-environment))
+        rename)))))
+
+;; Keep the reference inside a pair. Binding it directly to a Scheme
+;; variable would make that variable an alias and dereference it on read.
+(define (%library-reference source env)
+  (cons (%import-binding-reference source env)
+        (%syntax-transformer? (eval source env))))
+
 (define-syntax import
   (er-macro-transformer
    (lambda (form rename compare)
      (let ((defs '()))
        (for-each
         (lambda (spec)
-          (let ((bindings (%import-set-bindings spec)))
-            (if (and (not bindings) (not (supported-r7rs-environment? spec)))
+          (let ((bindings (%resolve-import-set spec #t)))
+            (if (not bindings)
                 (error "import: unknown or malformed library" spec))
-            (if bindings
-                (for-each
-                 (lambda (b)
-                   (if (not (eq? (car b) (cdr b)))
-                       (if (and (%builtin-import-set? spec)
-                                (memq (cdr b) %importable-core-forms))
-                           (let ((rest (gensym)))
-                             (set! defs
-                                   (cons `(,(rename 'define-syntax) ,(car b)
-                                            (%import-core-syntax ,(cdr b)
-                                              (,(rename 'syntax-rules) ()
-                                                ((_ . ,rest) (,(rename (cdr b)) . ,rest)))))
-                                         defs)))
-                       ;; A built-in library's binding is the stdlib's, in
-                       ;; system-global-environment, however the user has
-                       ;; shadowed its name; a define-library's lives in the
-                       ;; user environment.
-                       (let* ((builtin (%builtin-import-set? spec))
-                              (value (eval (cdr b)
-                                           (if builtin
-                                               system-global-environment
-                                               (interaction-environment)))))
-                         (set! defs
-                               (cons (if (%syntax-transformer? value)
-                                         `(,(rename 'define-syntax) ,(car b)
-                                            (%import-syntax ,(cdr b)))
-                                         `(,(rename 'define) ,(car b)
-                                           (,(rename '%import-binding-reference)
-                                            (,(rename 'quote) ,(cdr b))
-                                            ,@(if builtin
-                                                  (list (rename 'system-global-environment))
-                                                  '()))))
-                                     defs))))))
-                 bindings))))
+            (for-each
+             (lambda (binding)
+               (let ((def (%import-definition binding rename)))
+                 (if def (set! defs (cons def defs)))))
+             bindings)))
         (cdr form))
        (cons (rename 'begin) (reverse defs))))))
 
-(define-syntax %library-aliases
-  (er-macro-transformer
-   (lambda (form rename compare)
-     (cons (rename 'begin)
-           (map (lambda (spec)
-                  (let ((internal (cadr spec)) (external (caddr spec)))
-                    `(,(rename 'define) ,external
-                      (,(rename '%import-binding-reference)
-                       (,(rename 'quote) ,internal)))))
-                (filter (lambda (spec)
-                          (and (pair? spec) (eq? (car spec) 'rename)
-                               (not (eq? (cadr spec) (caddr spec)))))
-                        (cdr form)))))))
+(define (%library-export spec env)
+  (if (not (or (symbol? spec)
+               (and (pair? spec) (eq? (car spec) 'rename)
+                    (proper-list? spec) (= (length spec) 3)
+                    (symbol? (cadr spec)) (symbol? (caddr spec)))))
+      (error "define-library: invalid export" spec))
+  (let* ((source (if (symbol? spec) spec (cadr spec)))
+         (name (if (symbol? spec) spec (caddr spec))))
+    ;; Unshadowed core forms have no value cell. Keep their keyword so
+    ;; import can build the usual core alias under the external name.
+    (cons name (if (memq source %importable-core-forms)
+                   (guard (e (#t source)) (%library-reference source env))
+                   (%library-reference source env)))))
 
-; Exports are handled last, once the library body has defined everything:
-; an (export (rename a b)) defines b as an alias of a.
+(define (%define-library name clauses)
+  ;; Start with a fresh copy of the standard bindings, never the caller's
+  ;; frame. Evaluate forms separately so earlier syntax is available to the
+  ;; compiler of the next form. Publish only after all exports resolve.
+  (if (not (and (pair? name) (proper-list? name)
+                (every (lambda (part)
+                         (or (symbol? part)
+                             (and (integer? part) (exact? part) (>= part 0))))
+                       name)))
+      (error "define-library: invalid name" name))
+  (let ((env (%r7rs-environment)) (exports '()) (body '()))
+    (for-each
+     (lambda (clause)
+       (if (not (and (pair? clause) (proper-list? clause)))
+           (error "define-library: invalid declaration" clause))
+       (case (car clause)
+         ((import) (eval clause env))
+         ((export) (set! exports (append (cdr clause) exports)))
+         ((begin) (set! body (append (reverse (cdr clause)) body)))
+         ((include include-ci) (set! body (cons clause body)))
+         (else (error "define-library: unknown declaration" clause))))
+     clauses)
+    (for-each (lambda (form) (eval form env)) (reverse body))
+    (let ((bindings (map (lambda (spec) (%library-export spec env)) exports))
+          (entry (assoc name *library-exports*)))
+      (if (record-duplicates? (map car bindings))
+          (error "define-library: duplicate export" name))
+      (if entry
+          (set-cdr! entry bindings)
+          (set! *library-exports* (cons (cons name bindings) *library-exports*)))
+      (if #f #f))))
+
 (define-syntax define-library
-  (syntax-rules (export import begin include include-ci %export)
-    ((define-library name)
-     (begin))
-    ((define-library name (%export spec ...) clause ...)
-     (begin (%library-aliases spec ...)
-            (%register-library-exports! 'name '(spec ...))
-            (define-library name clause ...)))
-    ((define-library name (export export-spec ...) clause ...)
-     (define-library name clause ... (%export export-spec ...)))
-    ((define-library name (import import-spec ...) clause ...)
-     (begin (import import-spec ...) (define-library name clause ...)))
-    ((define-library name (begin body ...) clause ...)
-     (begin body ... (define-library name clause ...)))
-    ((define-library name (include filename ...) clause ...)
-     (begin (include filename ...) (define-library name clause ...)))
-    ((define-library name (include-ci filename ...) clause ...)
-     (begin (include-ci filename ...) (define-library name clause ...)))))
+  (syntax-rules ()
+    ((_ name clause ...)
+     (%define-library 'name '(clause ...)))))
 
 (define-syntax include
   (syntax-rules ()

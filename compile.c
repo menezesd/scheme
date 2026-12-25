@@ -48,7 +48,8 @@ static bool compile_stack_exhausted;
     } while (0)
 
 // Forward declaration for helper
-static void emit_gensym_definitions(compile_ctx *cctx, unsigned bindings);
+static void emit_gensym_definitions(compile_ctx *cctx, unsigned bindings,
+                                    unsigned definition_env);
 static void emit(compile_ctx *cctx, unsigned op);
 static void emit2(compile_ctx *cctx, unsigned op, unsigned arg);
 static void emit3(compile_ctx *cctx, unsigned op, unsigned arg1,
@@ -2360,9 +2361,11 @@ static void bind_gensym_transformer_at_compile_time(compile_ctx *cctx,
     defvar(gensym, transformer, cctx->env);
 }
 
-static void emit_gensym_definitions(compile_ctx *cctx, unsigned bindings)
+static void emit_gensym_definitions(compile_ctx *cctx, unsigned bindings,
+                                    unsigned definition_env)
 {
     GC_GUARD;
+    gc_protect(&definition_env);
     gc_protect(&bindings);
     unsigned b = bindings;
     gc_protect(&b);
@@ -2386,6 +2389,15 @@ static void emit_gensym_definitions(compile_ctx *cctx, unsigned bindings)
                 emit2(cctx, OP_DEFINE, gensym_id);
                 bind_gensym_transformer_at_compile_time(cctx, gensym,
                                                         target_val);
+                continue;
+            }
+
+            // Library top levels survive expansion too. Prefer their cells
+            // even when a use-site local or macro has the same spelling.
+            if (binding_cell_in_global_frame(definition_env,
+                                             CELL_ID(target_var), target_cell)) {
+                emit3(cctx, OP_DEFINE_ALIAS_REF, gensym_id,
+                      code_add_const(cctx->code, binding_ref));
                 continue;
             }
 
@@ -2441,7 +2453,8 @@ static compile_result emit_procedural_syntax_error(compile_ctx *cctx)
 // is defined instead, but what a procedural transformer will rename is not
 // known until it runs.) The interpreter, whose aliases bind the very cell,
 // has no such limit. Reported rather than compiled to the wrong variable.
-static bool procedural_aliases_reachable(compile_ctx *cctx, unsigned bindings)
+static bool procedural_aliases_reachable(compile_ctx *cctx, unsigned bindings,
+                                         unsigned definition_env)
 {
     for (unsigned b = bindings; IS_PAIR(b); b = cdr(b)) {
         unsigned target = IS_PAIR(car(b)) ? cdr(car(b)) : 0;
@@ -2451,6 +2464,7 @@ static bool procedural_aliases_reachable(compile_ctx *cctx, unsigned bindings)
         int64_t var_id = CELL_ID(cdr(target));
         if (IS_SYNTAX(car(cell)) || IS_MACRO(car(cell)) ||
             env_find_binding_cell(var_id, cctx->env) == cell ||
+            binding_cell_in_global_frame(definition_env, var_id, cell) ||
             binding_cell_is_stable_global(cctx, var_id, cell))
             continue;
         show_error("macro transformer: renamed local %s is shadowed where "
@@ -2523,34 +2537,35 @@ static bool compile_macro_binding(unsigned mac, unsigned expr,
     if (IS_SYNTAX(mac)) {
         unsigned bindings = 0;
         gc_protect(&bindings);
-        // Decided before the expansion, which can collect and move mac.
+        unsigned definition_env = cdr(mac);
+        gc_protect(&definition_env);
         bool procedural = macros_is_procedural_transformer(mac);
         unsigned expanded = apply_syntax(mac, expr, cctx->env, &bindings);
         if (procedural && expanded != TOK_ERROR &&
-            !procedural_aliases_reachable(cctx, bindings))
+            !procedural_aliases_reachable(cctx, bindings, definition_env))
             expanded = TOK_ERROR;
         if (expanded == TOK_ERROR && procedural) {
             // Raised, when the code runs, with the transformer's own message
             // (already reported) rather than a generic one.
             *result = emit_procedural_syntax_error(cctx);
             cctx->macro_expansion_depth--;
-            gc_unprotect(1);
+            gc_unprotect(2);
             return true;
         }
         if (expanded == TOK_ERROR) {
             show_error("macro expansion failed");
             *result = emit_syntax_error(cctx, "macro expansion failed");
             cctx->macro_expansion_depth--;
-            gc_unprotect(1);
+            gc_unprotect(2);
             return true;
         }
         // Expansion may be a large newly allocated tree.  The gensym setup
         // below allocates before compilation starts, so keep that tree rooted
         // across the setup rather than relying on incidental heap headroom.
         gc_protect(&expanded);
-        emit_gensym_definitions(cctx, bindings);
+        emit_gensym_definitions(cctx, bindings, definition_env);
         *result = compile_expr_internal(expanded, cctx);
-        gc_unprotect(2);
+        gc_unprotect(3);
         cctx->macro_expansion_depth--;
         return true;
     }

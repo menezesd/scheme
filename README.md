@@ -488,10 +488,27 @@ Slot defaults are evaluated when needed in the structure definition's lexical
 environment. Unsupported structure options, including alternative list or
 vector representations and custom printers, raise an error.
 
-`define-library` definitions currently share the user environment; they do
-not provide separate namespaces. Imports of user-defined libraries support
-`only`, `except`, `prefix`, and `rename`, including macro aliases. Renamed
-value imports and exports follow the original binding when it changes. The
+`define-library` evaluates each library in a fresh copy of the standard
+environment. User definitions are invisible there. The full standard
+bindings remain available even with no imports or a restricted built-in
+import. Only an explicit `import` makes the library's exports visible to
+the caller. Private definitions and imports stay local to the library.
+Use separate top-level forms for `define-library` and its first `import`.
+The VM expands imports before running any definitions in the same `begin`.
+
+```scheme
+(define-library (example counter)
+  (export next)
+  (begin
+    (define count 0)
+    (define (next) (set! count (+ count 1)) count)))
+(import (prefix (example counter) counter:))
+(counter:next) ; => 1
+```
+
+User library imports support `only`, `except`, `prefix`, and `rename`.
+Imports and re-exports share the original binding, including after a
+`set!`. Exported macros retain access to private helpers. The
 `environment` procedure supports import modifiers for ordinary bindings from
 built-in R7RS libraries. Direct `import` also supports prefixed and renamed
 built-in procedures, derived macros, and several operator-position core forms.

@@ -4753,6 +4753,7 @@
   (import (scheme base))
   (begin
     (define define-library-value 91)))
+(import (compat smoke))
 (test "define-library begin" 91 define-library-value)
 (test "error object guard"
       '("boom" (1 2))
@@ -8574,6 +8575,7 @@
   (import (prefix (test-lib renames) imported:))
   (export imported-result)
   (begin (define imported-result (+ (imported:f 2) (imported:h 2)))))
+(import (test-lib importing))
 (test "define-library imports before its body" 7 imported-result)
 
 (import (prefix (except (test-lib renames)) unfiltered:))
@@ -8713,6 +8715,7 @@
                   (char-upcase library-upcase)))
   (export builtin-consumer-result)
   (begin (define builtin-consumer-result (library-upcase #\b))))
+(import (test-lib builtin-consumer))
 (test "define-library imports renamed built-in procedures" #\B
       builtin-consumer-result)
 (import (prefix (only (scheme base) if lambda define set! begin quote) core:))
@@ -8789,6 +8792,7 @@
     (define-syntax twice-macro
       (syntax-rules () ((_ value) (+ value value))))
     (define macro-value 7)))
+(import (test-lib macros))
 (import (prefix (test-lib macros) prefixed:))
 (define-syntax twice-macro-literal?
   (syntax-rules (twice-macro) ((_ twice-macro) 'same) ((_ other) 'different)))
@@ -8800,13 +8804,16 @@
   (import (rename (test-lib macros) (twice-macro consumer-twice)))
   (export macro-consumer-value)
   (begin (define macro-consumer-value (consumer-twice 6))))
+(import (test-lib macro-consumer))
 (test "define-library can use an imported macro" 12 macro-consumer-value)
 (define-library (test-lib live-syntax)
   (export live-syntax-source)
   (begin (define-syntax live-syntax-source (syntax-rules () ((_) 1)))))
+(import (test-lib live-syntax))
 (import (rename (test-lib live-syntax) (live-syntax-source live-syntax-alias)))
 (define live-syntax-before (live-syntax-alias))
-(define-syntax live-syntax-source (syntax-rules () ((_) 2)))
+(define-syntax live-syntax-replacement (syntax-rules () ((_) 2)))
+(set! live-syntax-source (eval 'live-syntax-replacement (interaction-environment)))
 (test "imported syntax follows the original binding" '(1 2)
       (list live-syntax-before (live-syntax-alias)))
 
@@ -8996,8 +9003,10 @@
   (begin (define self-alias-value 42)
          (define (self-alias-increment!)
            (set! self-alias-value (+ self-alias-value 1)))))
+(import (test-lib self-alias-source))
 (import (rename (test-lib self-alias-source) (self-alias-value self-alias-intermediate)))
 (define-library (test-lib self-alias-reexport)
+  (import (rename (test-lib self-alias-source) (self-alias-value self-alias-intermediate)))
   (export (rename self-alias-intermediate self-alias-value)))
 (import (prefix (test-lib self-alias-reexport) forwarded:))
 (test "re-export to original name preserves binding" '(42 43 43 43)
@@ -9007,6 +9016,63 @@
         (list before self-alias-value self-alias-intermediate
               forwarded:self-alias-value)))
 
+
+;;; Library namespaces
+(define ns-user-only 42)
+(define ns-helper 'user)
+(define ns-state 'user)
+(define-library (ns left)
+  (export ns-state (rename ns-read ns-get))
+  (begin
+    (define ns-state 10)
+    (define (ns-helper x) (+ ns-state x))
+    (define-syntax ns-private
+      (syntax-rules () ((_ x) (ns-helper x))))
+    (define-syntax ns-read
+      (syntax-rules () ((_ x) (ns-private x)))))
+  (export ns-step! ns-er)
+  (begin
+    (define (ns-step!) (set! ns-state (+ ns-state 1)))
+    (define-syntax ns-er
+      (er-macro-transformer
+       (lambda (form rename compare)
+         (list (rename 'ns-helper) (cadr form)))))))
+(define-library (ns right)
+  (export ns-state ns-get (rename if ns-if))
+  (begin
+    (define ns-state 100)
+    (define (ns-helper x) (- ns-state x))
+    (define-syntax ns-get (syntax-rules () ((_ x) (ns-helper x))))))
+(define (ns-unbound? name)
+  (guard (e (#t #t)) (eval name (interaction-environment)) #f))
+(test "library declarations leave user bindings and private syntax alone"
+      '(user user #t #t #t)
+      (list ns-helper ns-state (ns-unbound? 'ns-get)
+            (ns-unbound? 'ns-private) (ns-unbound? 'ns-step!)))
+(define-library (ns forwarding)
+  (import (prefix (ns left) inner:))
+  (export (rename inner:ns-get ns-indirect) ns-result)
+  (begin (define ns-result (inner:ns-get 2))))
+(import (prefix (ns left) left:) (prefix (ns right) right:) (ns forwarding))
+(gc-flip)
+(left:ns-step!)
+(test "libraries with overlapping names keep private macro and value bindings"
+      '(11 100 14 97 14 14 12 #t)
+      (let ((ns-helper #f) (ns-state #f))
+        (list left:ns-state right:ns-state (left:ns-get 3)
+              (right:ns-if #t (right:ns-get 3) (error "wrong branch"))
+              (ns-indirect 3) (left:ns-er 3) ns-result (ns-unbound? 'inner:ns-get))))
+(test "a library cannot read or re-export user bindings"
+      '(#t #t #t)
+      (list (guard (e (#t #t))
+              (eval '(define-library (ns invalid)
+                       (begin (define ns-copy ns-user-only)))
+                    (interaction-environment)) #f)
+            (guard (e (#t #t))
+              (eval '(define-library (ns invalid) (export ns-user-only))
+                    (interaction-environment)) #f)
+            (guard (e (#t #t))
+              (eval '(import (ns invalid)) (interaction-environment)) #f)))
 
 ;;; MIT #!optional / #!rest lambda lists and default-object?
 (define (opt-test a #!optional b c #!rest r)

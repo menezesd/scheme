@@ -1114,6 +1114,10 @@ unsigned defvar_alias(unsigned var, unsigned target_var, unsigned target_val_cel
     gc_protect(&target_var);
     gc_protect(&target_val_cell);
     gc_protect(&env);
+    // A macro imported from a library may itself reference a private
+    // alias. Lookups follow one reference, so reuse the resolved alias.
+    if (IS_PAIR(target_val_cell) && IS_BINDING_REF(car(target_val_cell)))
+        return defvar(var, car(target_val_cell), env);
     unsigned ref = make_binding_ref_cell(target_var, target_val_cell);
     return defvar(var, ref, env);
 }
