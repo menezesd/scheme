@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agent": {
+    "explore": {
+      "model": "opencode/x-preview-f-free"
+    },
+    "general": {
+      "model": "opencode/x-preview-f-free"
+    },
+    "librarian": {
+      "model": "opencode/x-preview-f-free"
+    },
+    "oracle": {
+      "model": "opencode/x-preview-f-free"
+    },
+    "metis": {
+      "model": "opencode/x-preview-f-free"
+    },
+    "momus": {
+      "model": "opencode/x-preview-f-free"
+    }
+  }
+}
