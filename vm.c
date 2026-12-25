@@ -3359,8 +3359,7 @@ static unsigned vm_dispatch(vm_state *vm)
                 macros_is_procedural_transformer(transformer_form);
             bool imported = macros_import_syntax_form(transformer_form);
             if (!imported && !procedural &&
-                !syntax_rules_valid(transformer_form,
-                                    syntax_default_ellipsis_id(vm->env),
+                !syntax_rules_valid(transformer_form, vm->env,
                                     "define-syntax")) {
                 VM_ERROR(vm, "define-syntax: invalid syntax-rules");
                 break;

@@ -7219,18 +7219,12 @@
     (else #f)))
 
 (define (environment . specs)
-  ;; R7RS constructs the result from an empty environment before importing
-  ;; the requested libraries.  With no import sets, do not leak the mutable
-  ;; interaction environment into eval.
-  (if (null? specs)
-      (null-environment 5)
-      (begin
-        (for-each
-          (lambda (spec)
-            (if (not (supported-r7rs-environment? spec))
-                (error "environment: unsupported library specifier" spec)))
-          specs)
-        (%r7rs-environment specs))))
+  (for-each
+    (lambda (spec)
+      (if (not (supported-r7rs-environment? spec))
+          (error "environment: unsupported library specifier" spec)))
+    specs)
+  (%r7rs-environment specs))
 
 ;; User exports carry a reference to the original binding and its syntax
 ;; flag. Built-in entries carry the source symbol. Import modifiers change

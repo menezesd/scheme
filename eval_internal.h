@@ -27,22 +27,9 @@ typedef bool (*special_form_handler)(unsigned id, unsigned env, unsigned cont);
 // Helper Functions
 // ============================================================================
 
-// Check if transformer_form starts with (syntax-rules ...)
-static inline bool is_syntax_rules(unsigned transformer_form)
-{
-    return IS_PAIR(transformer_form) &&
-           IS_KEYWORD(car(transformer_form), ctx.kw_syntax_rules);
-}
-
 static inline bool syntax_ellipsis_atom(unsigned x, int64_t ellipsis_id)
 {
     return ellipsis_id != 0 && IS_ATOM(x) && CELL_ID(x) == ellipsis_id;
-}
-
-static inline int64_t syntax_default_ellipsis_id(unsigned env)
-{
-    return lookup_silent(ctx.kw_ellipsis, env) == TOK_ERROR ? ctx.kw_ellipsis
-                                                            : 0;
 }
 
 static inline void syntax_rules_parts(unsigned transformer_form,
@@ -471,11 +458,12 @@ static inline bool syntax_template_valid(unsigned tmpl, unsigned pattern,
                                     context, 0, 0);
 }
 
-static inline bool syntax_rules_valid(unsigned transformer_form,
-                                      int64_t default_ellipsis_id,
+static inline bool syntax_rules_valid(unsigned transformer_form, unsigned env,
                                       const char *context)
 {
-    if (!is_syntax_rules(transformer_form)) {
+    int64_t default_ellipsis_id = syntax_default_ellipsis_id(env);
+    if (!IS_PAIR(transformer_form) ||
+        macros_resolve_core(car(transformer_form), env) != CF_SYNTAX_RULES) {
         show_error("%s: expected syntax-rules", context);
         return false;
     }
@@ -693,7 +681,7 @@ static inline unsigned make_syntax_transformer(unsigned transformer_form,
 }
 
 // Bind syntax transformers from a list of bindings
-// Returns true on success, false on error (after calling tramp_error)
+// Returns false on error so the caller can signal it to the current handler.
 static inline bool bind_syntax_rules(unsigned bindings, unsigned def_env,
                                      unsigned closure_env, const char *context)
 {
@@ -713,10 +701,7 @@ static inline bool bind_syntax_rules(unsigned bindings, unsigned def_env,
         unsigned transformer_form = cadr(binding);
         bool procedural = macros_procedural_transformer_form(transformer_form);
         if (!procedural &&
-            !syntax_rules_valid(transformer_form,
-                                syntax_default_ellipsis_id(closure_env),
-                                context)) {
-            tramp_error();
+            !syntax_rules_valid(transformer_form, closure_env, context)) {
             return false;
         }
         gc_protect(&name);
@@ -725,12 +710,10 @@ static inline bool bind_syntax_rules(unsigned bindings, unsigned def_env,
                                 : make_syntax_transformer(transformer_form,
                                                           closure_env);
         if (p == TOK_ERROR) {
-            tramp_error();
             return false;
         }
         gc_protect(&p);
         if (defvar(name, p, def_env) == TOK_ERROR) {
-            tramp_error();
             return false;
         }
         gc_unprotect(2); // p, name
@@ -827,11 +810,18 @@ extern const cont_handler_t cont_handlers[CONT_COUNT];
 // Quasiquote Expansion
 // ============================================================================
 
+// A dotted tail such as (a . ,b) reads as (a unquote b).
+static inline bool qq_spine_tail_unquote(unsigned l, unsigned env)
+{
+    int form = macros_resolve_core(car(l), env);
+    return form == CF_UNQUOTE || form == CF_UNQUOTE_SPLICING ||
+           form == CF_QUASIQUOTE;
+}
+
 static inline bool qq_is_splice(unsigned elem, unsigned env, int depth)
 {
     return depth == 1 && IS_PAIR(elem) &&
-           IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-           !is_keyword_shadowed(CELL_ID(car(elem)), env);
+           macros_resolve_core(car(elem), env) == CF_UNQUOTE_SPLICING;
 }
 
 // Expand a template the compiler has validated and found to be constant.

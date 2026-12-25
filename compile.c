@@ -2982,7 +2982,7 @@ static compile_result compile_define_syntax(unsigned expr, compile_ctx *cctx)
         return compile_procedural_define_syntax(name, transformer_form, cctx);
     int64_t default_ellipsis_id = syntax_default_ellipsis_id(cctx->env);
     if (!identifier_valid(name) ||
-        !syntax_rules_valid(transformer_form, default_ellipsis_id,
+        !syntax_rules_valid(transformer_form, cctx->env,
                             "define-syntax"))
         return emit_syntax_error(cctx, "define-syntax: invalid syntax");
 
@@ -3077,7 +3077,7 @@ static compile_result compile_let_syntax(unsigned expr, compile_ctx *cctx,
             continue; // No template: made in the second pass.
         int64_t default_ellipsis_id =
             syntax_default_ellipsis_id(transformer_env);
-        if (!syntax_rules_valid(transformer_form, default_ellipsis_id,
+        if (!syntax_rules_valid(transformer_form, transformer_env,
                                 form_name))
             return emit_syntax_error(cctx, "syntax binding: invalid syntax");
 
@@ -5418,7 +5418,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
             return emit_syntax_error(cctx, "define: invalid syntax");
 
         // Build lambda expression
-        unsigned lambda_atom = atom_from_string("lambda");
+        unsigned lambda_atom = core_alias_cell(CF_LAMBDA);
         gc_protect(&lambda_atom);
         unsigned lambda_args = alloc_cons(params, body);
         gc_protect(&lambda_args);
@@ -6430,19 +6430,6 @@ static compile_result compile_validated_call(unsigned expr, unsigned argc,
     return compile_general_call(fn_expr, args, argc, cctx);
 }
 
-// True when the rest of a template spine is an unquote/unquote-splicing/
-// quasiquote tail form, e.g. `(a . ,b) which reads as (a unquote b)
-static bool qq_compile_spine_tail_unquote(unsigned l, compile_ctx *cctx)
-{
-    unsigned h = car(l);
-    return (IS_KEYWORD(h, ctx.kw_unquote) &&
-            !is_keyword_shadowed(CELL_ID(h), cctx->env)) ||
-           (IS_KEYWORD(h, ctx.kw_unquote_splicing) &&
-            !is_keyword_shadowed(CELL_ID(h), cctx->env)) ||
-           (IS_KEYWORD(h, ctx.kw_quasiquote) &&
-            !is_keyword_shadowed(CELL_ID(h), cctx->env));
-}
-
 // Validate the whole template even after finding an active unquote.
 static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
                                 unsigned structural_depth, bool *has_unquote)
@@ -6468,8 +6455,8 @@ static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
         return false;
 
     unsigned head = car(x);
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
+    int form = macros_resolve_core(head, cctx->env);
+    if (form == CF_UNQUOTE) {
         if (!syntax_arity_checked(x, 1, 1, "unquote"))
             return false;
         if (depth == 1) {
@@ -6479,8 +6466,7 @@ static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
         return qq_analyze_template(cadr(x), cctx, depth - 1,
                                structural_depth + 1, has_unquote);
     }
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
+    if (form == CF_UNQUOTE_SPLICING) {
         if (!syntax_arity_checked(x, 1, 1, "unquote-splicing"))
             return false;
         if (depth == 1) {
@@ -6490,8 +6476,7 @@ static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
         return qq_analyze_template(cadr(x), cctx, depth - 1,
                                structural_depth + 1, has_unquote);
     }
-    if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
+    if (form == CF_QUASIQUOTE) {
         return syntax_arity_checked(x, 1, 1, "quasiquote") &&
                qq_analyze_template(cadr(x), cctx, depth + 1,
                                structural_depth + 1, has_unquote);
@@ -6501,7 +6486,7 @@ static bool qq_analyze_template(unsigned x, compile_ctx *cctx, int depth,
     for (; IS_PAIR(l); l = cdr(l)) {
         // (... . ,tail) reads as (... unquote tail): the rest of the spine
         // is an unquote form, not further elements
-        if (l != x && qq_compile_spine_tail_unquote(l, cctx))
+        if (l != x && qq_spine_tail_unquote(l, cctx->env))
             return qq_analyze_template(l, cctx, depth, structural_depth + 1,
                                        has_unquote);
         if (!qq_analyze_template(car(l), cctx, depth, structural_depth + 1,
@@ -6594,44 +6579,43 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
     }
 
     unsigned head = car(x);
+    int form = macros_resolve_core(head, cctx->env);
 
     // (unquote expr) at depth 1: compile the expression
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env) && depth == 1) {
+    if (form == CF_UNQUOTE && depth == 1) {
         compile_expr_internal(cadr(x), cctx);
         return;
     }
 
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env) &&
+    if (form == CF_UNQUOTE_SPLICING &&
         depth == 1) {
         compile_qq_error(cctx, "unquote-splicing not inside list");
         return;
     }
 
     // (unquote expr) at depth > 1: decrement depth and wrap result
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env) && depth > 1) {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, ctx.atom_unquote));
+    if (form == CF_UNQUOTE && depth > 1) {
+        emit2(cctx, OP_CONST,
+              code_add_const(cctx->code, macros_strip_core_aliases(head)));
         compile_qq_rec(cadr(x), cctx, depth - 1);
         emit(cctx, OP_LIST2);
         return;
     }
 
     // (unquote-splicing expr) at depth > 1: decrement depth and wrap result
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env) &&
+    if (form == CF_UNQUOTE_SPLICING &&
         depth > 1) {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, ctx.atom_unquote_splicing));
+        emit2(cctx, OP_CONST,
+              code_add_const(cctx->code, macros_strip_core_aliases(head)));
         compile_qq_rec(cadr(x), cctx, depth - 1);
         emit(cctx, OP_LIST2);
         return;
     }
 
     // Nested quasiquote: keep structure but recurse with depth+1
-    if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
-        !is_keyword_shadowed(CELL_ID(head), cctx->env)) {
-        emit2(cctx, OP_CONST, code_add_const(cctx->code, ctx.atom_quasiquote));
+    if (form == CF_QUASIQUOTE) {
+        emit2(cctx, OP_CONST,
+              code_add_const(cctx->code, macros_strip_core_aliases(head)));
         compile_qq_rec(cadr(x), cctx, depth + 1);
         emit(cctx, OP_LIST2);
         return;
@@ -6639,14 +6623,14 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
 
     unsigned last_splice = 0;
     for (unsigned l = x; depth == 1 && IS_PAIR(l); l = cdr(l)) {
-        if (!last_splice && l != x && qq_compile_spine_tail_unquote(l, cctx))
+        if (!last_splice && l != x && qq_spine_tail_unquote(l, cctx->env))
             break;
         unsigned elem = car(l);
         // Once segment assembly is required, keep potentially shadowed
         // splices in that prefix. An earlier expression may affect scope.
-        if (last_splice ? IS_PAIR(elem) &&
-                              IS_KEYWORD(car(elem), ctx.kw_unquote_splicing)
-                        : qq_is_splice(elem, cctx->env, depth))
+        if ((last_splice && IS_PAIR(elem) &&
+             IS_KEYWORD(car(elem), ctx.kw_unquote_splicing)) ||
+            qq_is_splice(elem, cctx->env, depth))
             last_splice = l;
     }
     gc_protect(&last_splice);
@@ -6655,7 +6639,7 @@ static void compile_qq_rec(unsigned x, compile_ctx *cctx, int depth)
     gc_protect(&cursor);
     unsigned segments = 0, suffix = 0;
     for (; IS_PAIR(cursor); cursor = cdr(cursor)) {
-        if (cursor != x && qq_compile_spine_tail_unquote(cursor, cctx))
+        if (cursor != x && qq_spine_tail_unquote(cursor, cctx->env))
             break;
         if (last_splice) {
             compile_qq_segment(car(cursor), cctx, depth);

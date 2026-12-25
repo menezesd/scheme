@@ -75,6 +75,7 @@ int64_t macros_toplevel_defines_marker_id(void);
 bool macros_same_binding(int64_t id, unsigned env_a, unsigned env_b);
 bool macros_same_bound_identifiers(int64_t id_a, unsigned env_a,
                                    int64_t id_b, unsigned env_b);
+int macros_resolve_core(unsigned atom, unsigned env);
 bool macros_identifier_is_core(unsigned atom, unsigned env, int core_form);
 
 // True if id has no binding in env (a top-level placeholder counting as the
@@ -102,6 +103,7 @@ unsigned macros_freeze_core_keywords(unsigned transformer_form,
 // result is a BT_SYNTAX object that apply_syntax applies like any macro.
 bool macros_procedural_transformer_form(unsigned transformer_form);
 bool macros_import_syntax_form(unsigned transformer_form);
+unsigned macros_core_import(unsigned name, unsigned env);
 unsigned macros_make_import_syntax_binding(unsigned transformer_form,
                                            unsigned env);
 // TOK_ERROR, with the error shown, when proc does not evaluate to a

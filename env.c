@@ -1644,6 +1644,12 @@ static unsigned lookup_internal(int64_t var, unsigned env)
 // is a gensym.
 static void show_unassigned_variable(int64_t var, unsigned env)
 {
+    // A hidden core keyword in an import environment has no binding
+    // from the program's perspective.
+    if (atom_core_form(var) && env_binding_is_immutable(var, env)) {
+        show_variable_error("Unbound variable", var);
+        return;
+    }
     unsigned cell = env_find_binding_cell(var, env);
     if (IS_PAIR(cell) && IS_BINDING_REF(car(cell)) &&
         IS_ATOM(CELL_CDR(car(cell))))
@@ -2218,30 +2224,35 @@ done:
     return selected;
 }
 
+// Core syntax normally has no value cell. Project it through the same
+// modifiers as ordinary bindings, including when validating an outer set.
 static bool r7rs_import_set_has_name(unsigned source, unsigned spec,
-                                     unsigned wanted, bool allow_core)
+                                     unsigned wanted)
 {
     GC_GUARD;
     gc_protect(&source);
     gc_protect(&spec);
     gc_protect(&wanted);
-    unsigned env = 0;
-    unsigned vars = 0;
+    unsigned env = 0, vars = 0, var = 0;
     gc_protect(&env);
     gc_protect(&vars);
-    // Core forms and the syntax-rules markers are recognized by the
-    // evaluator or expander rather than stored as ordinary bindings.  They
-    // are still exported by (scheme base).  Only accept unchanged names here:
-    // renamed syntax requires a binding this builder cannot yet install.
-    const char *wanted_name = valid_atom_name(wanted);
-    if (allow_core && wanted_name &&
-        (atom_core_form(CELL_ID(wanted)) ||
-         strcmp(wanted_name, "...") == 0 || strcmp(wanted_name, "_") == 0)) {
+    gc_protect(&var);
+    for (int form = CF_NONE + 1; form < CF_COUNT; form++) {
+        var = atom_from_string(atom_name(core_form_keywords[form]));
         unsigned target = 0;
-        if (r7rs_import_name(wanted, spec, &target) &&
+        if (r7rs_import_name(var, spec, &target) &&
             CELL_ID(target) == CELL_ID(wanted))
             return true;
     }
+    var = atom_from_string("...");
+    unsigned marker = 0;
+    if (r7rs_import_name(var, spec, &marker) &&
+        CELL_ID(marker) == CELL_ID(wanted))
+        return true;
+    if (CELL_ID(wanted) == ctx.kw_underscore &&
+        r7rs_import_name(wanted, spec, &marker) &&
+        CELL_ID(marker) == CELL_ID(wanted))
+        return true;
     for (env = source; IS_PAIR(env); env = cdr(env)) {
         unsigned frame = car(env);
         if (!IS_PAIR(frame))
@@ -2282,7 +2293,7 @@ static bool r7rs_import_references_valid(unsigned source, unsigned spec)
 
     if (strcmp(form, "only") == 0 || strcmp(form, "except") == 0) {
         for (items = cdr(args); IS_PAIR(items); items = cdr(items))
-            if (!r7rs_import_set_has_name(source, inner, car(items), true))
+            if (!r7rs_import_set_has_name(source, inner, car(items)))
                 return false;
         return true;
     }
@@ -2295,7 +2306,8 @@ static bool r7rs_import_references_valid(unsigned source, unsigned spec)
         gc_protect(&target);
         for (items = cdr(args); IS_PAIR(items); items = cdr(items)) {
             pair = car(items);
-            if (!r7rs_import_set_has_name(source, inner, car(pair), false))
+            if (CELL_ID(car(pair)) == ctx.kw_underscore ||
+                !r7rs_import_set_has_name(source, inner, car(pair)))
                 return false;
             target = cadr(pair);
             bool target_is_renamed = false;
@@ -2311,12 +2323,87 @@ static bool r7rs_import_references_valid(unsigned source, unsigned spec)
             // A name already present in the inner set is available only if
             // that binding is renamed away by this same modifier.
             if (!target_is_renamed &&
-                r7rs_import_set_has_name(source, inner, target, true))
+                r7rs_import_set_has_name(source, inner, target))
                 return false;
         }
         return true;
     }
     return false;
+}
+
+// Ordinary bindings (including let and let*) have already been copied.
+// Leave the implicit keyword visible only if imported under its own name.
+// An unassigned binding shadows fallback dispatch without supplying a value.
+// A renamed binding can replace a mask, and is never masked itself.
+static bool import_core_syntax(unsigned source, unsigned specs, unsigned result)
+{
+    GC_GUARD;
+    gc_protect(&source);
+    gc_protect(&specs);
+    gc_protect(&result);
+    unsigned var = 0, sets = 0, target = 0;
+    gc_protect(&var);
+    gc_protect(&sets);
+    gc_protect(&target);
+    for (int form = CF_NONE + 1; form < CF_COUNT; form++) {
+        int64_t id = core_form_keywords[form];
+        var = atom_from_string(atom_name(id));
+        bool plain = false;
+        for (sets = specs; IS_PAIR(sets); sets = cdr(sets)) {
+            if (!r7rs_import_name(var, car(sets), &target))
+                continue;
+            if (CELL_ID(target) == id) {
+                plain = true;
+            } else if (!env_find_binding_cell(id, source)) {
+                unsigned binding = macros_core_import(var, source);
+                if (binding == TOK_ERROR ||
+                    define_variable(target, binding, result, true) == TOK_ERROR)
+                    return false;
+            }
+        }
+        if (!plain && !env_find_binding_cell(id, result) &&
+            define_variable(var, CELL_UNASSIGNED, result, true) == TOK_ERROR)
+            return false;
+    }
+
+    // syntax-rules uses one default ellipsis identifier. When renamed,
+    // point the mask at its new name so a lexical binding of that name
+    // can still disable repetition.
+    var = atom_from_string("...");
+    unsigned renamed = 0;
+    gc_protect(&renamed);
+    for (sets = specs; IS_PAIR(sets); sets = cdr(sets)) {
+        if (!r7rs_import_name(var, car(sets), &target))
+            continue;
+        if (CELL_ID(target) == ctx.kw_ellipsis)
+            return true;
+        renamed = target;
+    }
+    if (env_find_binding_cell(ctx.kw_ellipsis, result))
+        return true;
+    unsigned mask = CELL_UNASSIGNED;
+    if (renamed && !env_find_binding_cell(CELL_ID(renamed), result)) {
+        if (define_variable(renamed, CELL_UNASSIGNED, result, true) == TOK_ERROR)
+            return false;
+        unsigned cell = env_find_binding_cell(CELL_ID(renamed), result);
+        mask = make_binding_ref_cell(renamed, cell);
+    }
+    return define_variable(var, mask, result, true) != TOK_ERROR;
+}
+
+int64_t syntax_default_ellipsis_id(unsigned env)
+{
+    unsigned cell = env_find_binding_cell(ctx.kw_ellipsis, env);
+    if (!cell)
+        return ctx.kw_ellipsis;
+    unsigned ref = car(cell);
+    if (IS_BINDING_REF(ref) && IS_ATOM(CELL_CDR(ref)) &&
+        IS_PAIR(CELL_CAR(ref)) && car(CELL_CAR(ref)) == CELL_UNASSIGNED) {
+        int64_t id = CELL_ID(CELL_CDR(ref));
+        if (env_find_binding_cell(id, env) == CELL_CAR(ref))
+            return id;
+    }
+    return 0;
 }
 
 unsigned environment_with_imports(unsigned source, unsigned specs)
@@ -2458,6 +2545,8 @@ unsigned environment_with_imports(unsigned source, unsigned specs)
             return TOK_ERROR;
         }
     }
+    if (!import_core_syntax(source, specs, result))
+        return TOK_ERROR;
     mark_immutable_environment(result);
     gc_unprotect(4);
     return result;

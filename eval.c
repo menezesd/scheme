@@ -84,8 +84,6 @@ void eval_macro_expansion_depth_set(unsigned depth)
 // Quasiquote Expansion
 // ============================================================================
 
-static bool qq_spine_tail_unquote(unsigned l, unsigned env);
-
 static bool qq_syntax_valid(unsigned x, unsigned env, int depth,
                             unsigned structural_depth)
 {
@@ -111,8 +109,8 @@ static bool qq_syntax_valid(unsigned x, unsigned env, int depth,
     }
 
     unsigned head = car(x);
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    int form = macros_resolve_core(head, env);
+    if (form == CF_UNQUOTE) {
         if (!syntax_arity_checked(x, 1, 1, "unquote"))
             return false;
         if (depth == 1)
@@ -120,8 +118,7 @@ static bool qq_syntax_valid(unsigned x, unsigned env, int depth,
         return qq_syntax_valid(cadr(x), env, depth - 1,
                                structural_depth + 1);
     }
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_UNQUOTE_SPLICING) {
         if (!syntax_arity_checked(x, 1, 1, "unquote-splicing"))
             return false;
         if (depth == 1)
@@ -129,8 +126,7 @@ static bool qq_syntax_valid(unsigned x, unsigned env, int depth,
         return qq_syntax_valid(cadr(x), env, depth - 1,
                                structural_depth + 1);
     }
-    if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_QUASIQUOTE) {
         return syntax_arity_checked(x, 1, 1, "quasiquote") &&
                qq_syntax_valid(cadr(x), env, depth + 1,
                                structural_depth + 1);
@@ -179,13 +175,13 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
 
     GC_GUARD;
     unsigned head = car(x);
+    int form = macros_resolve_core(head, env);
     gc_protect(&x);
     gc_protect(&env);
     gc_protect(&head);
 
     // Check for (unquote expr) - only if unquote is not shadowed
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_UNQUOTE) {
         if (depth == 1) {
             // Evaluate the unquote
             return eval_cps(cadr(x), env);
@@ -203,8 +199,7 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
     }
 
     // Check for (unquote-splicing expr) - only if not shadowed
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_UNQUOTE_SPLICING) {
         if (depth == 1) {
             show_error("unquote-splicing not inside list");
             return TOK_ERROR;
@@ -222,8 +217,7 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
     }
 
     // Check for nested (quasiquote expr) - only if not shadowed
-    if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_QUASIQUOTE) {
         unsigned inner = qq_expand_depth(cadr(x), env, depth + 1);
         if (inner == TOK_ERROR)
             return TOK_ERROR;
@@ -248,8 +242,7 @@ static unsigned qq_expand_depth(unsigned x, unsigned env, int depth)
         unsigned elem = car(l);
 
         // Check if element is (unquote-splicing expr) - only if not shadowed
-        if (IS_PAIR(elem) && IS_KEYWORD(car(elem), ctx.kw_unquote_splicing) &&
-            !is_keyword_shadowed(CELL_ID(car(elem)), env)) {
+        if (IS_PAIR(elem) && macros_resolve_core(car(elem), env) == CF_UNQUOTE_SPLICING) {
             if (depth == 1) {
                 // Evaluate and splice
                 unsigned spliced = eval_cps(cadr(elem), env);
@@ -313,7 +306,7 @@ unsigned qq_expand_validated(unsigned x, unsigned env)
 static unsigned qq_quote_expr(unsigned x)
 {
     unsigned tail = alloc_cons(x, 0);
-    return alloc_cons(ctx.atom_quote, tail);
+    return alloc_cons(core_alias_cell(CF_QUOTE), tail);
 }
 
 static unsigned qq_call_args(int64_t prim, unsigned args)
@@ -341,19 +334,6 @@ static unsigned qq_keyword_pair_expr(unsigned sym_atom, unsigned inner_expr)
     gc_protect(&inner_expr);
     unsigned sym_expr = qq_quote_expr(sym_atom);
     return qq_call2(PLIST, sym_expr, inner_expr);
-}
-
-// True when the rest of a template spine is an unquote/unquote-splicing/
-// quasiquote tail form, e.g. `(a . ,b) which reads as (a unquote b)
-static bool qq_spine_tail_unquote(unsigned l, unsigned env)
-{
-    unsigned h = car(l);
-    return (IS_KEYWORD(h, ctx.kw_unquote) &&
-            !is_keyword_shadowed(CELL_ID(h), env)) ||
-           (IS_KEYWORD(h, ctx.kw_unquote_splicing) &&
-            !is_keyword_shadowed(CELL_ID(h), env)) ||
-           (IS_KEYWORD(h, ctx.kw_quasiquote) &&
-            !is_keyword_shadowed(CELL_ID(h), env));
 }
 
 static unsigned qq_transform(unsigned x, unsigned env, int depth);
@@ -416,10 +396,10 @@ static unsigned qq_transform(unsigned x, unsigned env, int depth)
     gc_protect(&x);
     gc_protect(&env);
     unsigned head = car(x);
+    int form = macros_resolve_core(head, env);
     gc_protect(&head);
 
-    if (IS_KEYWORD(head, ctx.kw_unquote) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_UNQUOTE) {
         if (depth == 1)
             return cadr(x);
         unsigned inner = qq_transform(cadr(x), env, depth - 1);
@@ -427,8 +407,7 @@ static unsigned qq_transform(unsigned x, unsigned env, int depth)
             return TOK_ERROR;
         return qq_keyword_pair_expr(head, inner);
     }
-    if (IS_KEYWORD(head, ctx.kw_unquote_splicing) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_UNQUOTE_SPLICING) {
         if (depth == 1) {
             show_error("unquote-splicing not inside list");
             return TOK_ERROR;
@@ -438,8 +417,7 @@ static unsigned qq_transform(unsigned x, unsigned env, int depth)
             return TOK_ERROR;
         return qq_keyword_pair_expr(head, inner);
     }
-    if (IS_KEYWORD(head, ctx.kw_quasiquote) &&
-        !is_keyword_shadowed(CELL_ID(head), env)) {
+    if (form == CF_QUASIQUOTE) {
         unsigned inner = qq_transform(cadr(x), env, depth + 1);
         if (inner == TOK_ERROR)
             return TOK_ERROR;

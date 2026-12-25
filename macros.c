@@ -261,17 +261,13 @@ static unsigned expand_let_syntax(unsigned form, unsigned syn_env,
 
     unsigned expanded_env = extend_env_empty(syn_env);
     gc_protect(&expanded_env);
-    int64_t ellipsis_id =
-        syntax_default_ellipsis_id(is_let_syntax ? syn_env : expanded_env);
 
     unsigned b = bindings;
     gc_protect(&b);
     while (b) {
         unsigned binding = car(b);
         if (!IS_PAIR(binding) || !identifier_valid(car(binding)) ||
-            !IS_PAIR(cdr(binding)) ||
-            (!is_syntax_rules(cadr(binding)) &&
-             !macros_procedural_transformer_form(cadr(binding)))) {
+            !IS_PAIR(cdr(binding))) {
             return TOK_ERROR;
         }
 
@@ -281,7 +277,8 @@ static unsigned expand_let_syntax(unsigned form, unsigned syn_env,
         unsigned transformer_form = cadr(binding);
         bool procedural = macros_procedural_transformer_form(transformer_form);
         if (!procedural &&
-            !syntax_rules_valid(transformer_form, ellipsis_id, syn_arity))
+            !syntax_rules_valid(transformer_form,
+                                is_let_syntax ? syn_env : expanded_env, syn_arity))
             return TOK_ERROR;
 
         unsigned p =
@@ -1033,9 +1030,7 @@ static unsigned expand_form_inner(unsigned expr, unsigned syn_env,
         bool imported = macros_import_syntax_form(transformer_form);
         bool procedural = macros_procedural_transformer_form(transformer_form);
         if (!imported && !procedural &&
-            !syntax_rules_valid(transformer_form,
-                               syntax_default_ellipsis_id(syn_env),
-                               "define-syntax")) {
+            !syntax_rules_valid(transformer_form, syn_env, "define-syntax")) {
             return TOK_ERROR;
         }
 
@@ -1735,6 +1730,17 @@ static int hygiene_core_identity(int64_t id, unsigned cell)
         atom_is_core_alias(CELL_ID(cdr(cell))))
         return atom_core_form(CELL_ID(cdr(cell)));
     return CF_NONE;
+}
+
+// Resolve a keyword in syntax position, where even top-level value
+// bindings shadow it. Imported core syntax carries its original identity.
+int macros_resolve_core(unsigned atom, unsigned env)
+{
+    if (!IS_ATOM(atom))
+        return CF_NONE;
+    int64_t id = CELL_ID(atom);
+    unsigned cell = env_find_binding_cell(id, env);
+    return hygiene_core_identity(id, hygiene_import_target(cell));
 }
 
 bool macros_identifier_is_core(unsigned atom, unsigned env, int core_form)
@@ -4869,6 +4875,31 @@ bool macros_import_syntax_form(unsigned form)
            (CELL_ID(car(form)) == marker || CELL_ID(car(form)) == core_marker);
 }
 
+// The same forwarding syntax as %import-core-syntax, built directly for
+// eval environments. The template's private head survives use-site shadowing.
+unsigned macros_core_import(unsigned name, unsigned env)
+{
+    GC_GUARD;
+    gc_protect(&name);
+    gc_protect(&env);
+    unsigned alias = core_alias_cell(atom_core_form(CELL_ID(name)));
+    unsigned rest = atom_from_string("%operands");
+    gc_protect(&rest);
+    unsigned pattern = alloc_cons(name, rest);
+    gc_protect(&pattern);
+    unsigned tmpl = alloc_cons(alias, rest);
+    unsigned rule = alloc_cons(tmpl, 0);
+    rule = alloc_cons(pattern, rule);
+    unsigned rules = alloc_cons(rule, 0);
+    rules = alloc_cons(0, rules);
+    rules = alloc_cons(core_alias_cell(CF_SYNTAX_RULES), rules);
+    unsigned transformer = make_syntax_transformer(rules, env);
+    if (transformer == TOK_ERROR)
+        return TOK_ERROR;
+    unsigned cell = alloc_cons(transformer, alias);
+    return make_binding_ref_cell(name, cell);
+}
+
 unsigned macros_make_import_syntax_binding(unsigned form, unsigned env)
 {
     GC_GUARD;
@@ -4896,8 +4927,7 @@ unsigned macros_make_import_syntax_binding(unsigned form, unsigned env)
         unsigned rules = caddr(form);
         gc_protect(&rules);
         if (core_form == CF_NONE ||
-            !syntax_rules_valid(rules, syntax_default_ellipsis_id(env),
-                                "import")) {
+            !syntax_rules_valid(rules, env, "import")) {
             show_error("import: invalid core syntax binding");
             return TOK_ERROR;
         }

@@ -798,8 +798,7 @@ bool handle_define_syntax(unsigned id, unsigned env, unsigned cont)
         p = macros_make_procedural_transformer(transformer_form, env,
                                                "define-syntax");
     } else {
-        if (!syntax_rules_valid(transformer_form,
-                                syntax_default_ellipsis_id(env),
+        if (!syntax_rules_valid(transformer_form, env,
                                 "define-syntax")) {
             cps_signal_current_error(env, cont);
             return true;
@@ -846,8 +845,10 @@ bool handle_let_syntax(unsigned id, unsigned env, unsigned cont)
     unsigned new_env = extend_env_empty(env);
     gc_protect(&new_env);
     // Use outer env for closure (let-syntax semantics)
-    if (!bind_syntax_rules(bindings, new_env, env, "let-syntax"))
+    if (!bind_syntax_rules(bindings, new_env, env, "let-syntax")) {
+        cps_signal_current_error(env, cont);
         return true;
+    }
     eval_body(body, new_env, cont);
     return true;
 }
@@ -879,8 +880,10 @@ bool handle_letrec_syntax(unsigned id, unsigned env, unsigned cont)
     unsigned new_env = extend_env_empty(env);
     gc_protect(&new_env);
     // Use new_env for closure (letrec-syntax semantics)
-    if (!bind_syntax_rules(bindings, new_env, new_env, "letrec-syntax"))
+    if (!bind_syntax_rules(bindings, new_env, new_env, "letrec-syntax")) {
+        cps_signal_current_error(env, cont);
         return true;
+    }
     eval_body(body, new_env, cont);
     return true;
 }
