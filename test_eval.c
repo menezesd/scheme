@@ -8813,19 +8813,25 @@ static unsigned compiled_op_count(const char *src, unsigned op)
     return count;
 }
 
-// The names a body defines are bound together, in a frame of their own, and
-// its definitions assign them.
-TEST(compiled_internal_defines_share_a_frame)
+// Definitions that can be read early need a frame. Independent names
+// in the same body can still use slots. A spliced begin is conservative.
+TEST(compiled_internal_definition_storage)
 {
-    static const char *const bodies[] = {
-        "(lambda () (define x 1) (define y z) (define z 3) (list x y z))",
-        "(lambda (n) (define (sq x) (* x x)) (define k (+ n 1)) (sq k))",
-        "(lambda () (begin (define a 1) (define b c)) (define c 3) (f a))",
-        "(lambda () (define a 1) (define a 2) a)",
+    static const struct {
+        const char *src;
+        unsigned slots, inits;
+    } bodies[] = {
+        {"(lambda () (define x 1) (define y z) (define z 3) (list x y z))", 2, 1},
+        {"(lambda (n) (define (sq x) (* x x)) (define k (+ n 1)) (sq k))", 2, 0},
+        {"(lambda () (begin (define a 1) (define b c)) (define c 3) (f a))", 0, 3},
+        {"(lambda () (define a 1) (define a 2) a)", 2, 0},
     };
     for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
-        ASSERT_EQ(compiled_op_count(bodies[i], OP_DEFINE), 0);
-        ASSERT_EQ(compiled_op_count(bodies[i], OP_BINDENV), 1);
+        const char *src = bodies[i].src;
+        ASSERT_EQ(compiled_op_count(src, OP_DEFINE), 0);
+        ASSERT_EQ(compiled_op_count(src, OP_BINDENV), bodies[i].inits != 0);
+        ASSERT_EQ(compiled_op_count(src, OP_INIT), bodies[i].inits);
+        ASSERT_EQ(compiled_op_count(src, OP_LOCAL_SET_VOID), bodies[i].slots);
     }
     // One after an expression is added to the frame there is.
     ASSERT_EQ(compiled_op_count("(lambda () (define a 1) (car a)"
@@ -9512,7 +9518,7 @@ int main(void)
     RUN_TEST(eval_unassigned_variable_read_is_an_error);
     RUN_TEST(compiled_unassigned_variable_read_is_an_error);
     RUN_TEST(eval_and_compiled_assign_unassigned_variables);
-    RUN_TEST(compiled_internal_defines_share_a_frame);
+    RUN_TEST(compiled_internal_definition_storage);
 
     TEST_SUMMARY("evaluator");
 }
