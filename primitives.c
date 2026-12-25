@@ -3255,9 +3255,9 @@ static unsigned hash_table_enumerate(unsigned table_arg, const char *name,
             if (n >= count * stride)
                 goto malformed;
             if (mode != HT_VALUES)
-                data[n++] = entry->key;
+                vector_set_elem(snapshot, n++, entry->key);
             if (mode != HT_KEYS)
-                data[n++] = entry->value;
+                vector_set_elem(snapshot, n++, entry->value);
         }
     }
     if (n != count * stride)

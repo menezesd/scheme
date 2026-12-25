@@ -296,7 +296,7 @@ static unsigned sort_string_vector(unsigned vec, bool descending)
     }
     merge_sort_strings(items, items + n, n, descending);
     for (unsigned i = 0; i < n; i++)
-        data[i] = items[i].cell;
+        vector_set_elem(result, i, items[i].cell);
     free(items);
     return result;
 }
