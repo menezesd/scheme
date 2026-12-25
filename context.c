@@ -95,8 +95,11 @@ bool core_alias_bound = false;
 // O(n), i.e. O(n^2) total for a loop that touches n objects.
 typedef struct ptr_registry_node {
     void *ptr;
-    unsigned len; // unused (0) for registries that don't need a size
     struct ptr_registry_node *next;
+    union {
+        unsigned len;
+        string_utf8_cache utf8;
+    };
     uint64_t generation;
 } ptr_registry_node;
 
@@ -207,7 +210,10 @@ static void ptr_registry_register(ptr_registry *registry, void *ptr,
         LISP_ASSERT_MSG(node != NULL, malloc_error);
     }
     node->ptr = ptr;
-    node->len = len;
+    if (registry == &string_registry)
+        node->utf8 = (string_utf8_cache){0};
+    else
+        node->len = len;
     node->generation = string_buffer_epoch;
     size_t idx = ptr_registry_hash(ptr, registry->bucket_count);
     node->next = registry->buckets[idx];
@@ -650,15 +656,10 @@ bool string_buffer_generation(const char *string, uint64_t *generation)
     return true;
 }
 
-unsigned *string_buffer_info_slot(const char *string, uint64_t *generation)
+string_utf8_cache *string_buffer_cache(const char *string)
 {
-    // The registry node's len field is otherwise unused for strings. A node
-    // lives exactly as long as its buffer is registered. In-place edits
-    // preserve the character count and whether the buffer is ASCII.
     ptr_registry_node *node = string_node(string);
-    if (node && generation)
-        *generation = node->generation;
-    return node ? &node->len : NULL;
+    return node ? &node->utf8 : NULL;
 }
 
 char *string_buffer_splice(char *string, size_t byte_len, size_t at,
@@ -688,11 +689,12 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
         memmove(result + at + inserted, result + at + removed, tail);
     }
     memcpy(result + at, bytes, inserted);
-    // Ports borrowing the buffer and cached index cursors are keyed by
-    // address and generation; both must see that byte offsets moved.
+    // Invalidate borrowed ports and the cursor even if realloc stayed put.
     string_buffer_epoch++;
     if (node) {
         node->ptr = result;
+        node->utf8.index = 0;
+        node->utf8.offset = 0;
         node->generation = string_buffer_epoch;
         ptr_registry_attach(&string_registry, node);
     } else {

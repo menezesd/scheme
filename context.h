@@ -719,16 +719,21 @@ bool string_buffer_generation(const char *string, uint64_t *generation);
 void string_register(char *string);
 void string_unregister(char *string);
 bool string_is_registered(const char *string);
-// Per-buffer cache slot used by utf8.c to remember a string's character count
-// and whether it is all ASCII. NULL unless string is the start of a
-// registered string buffer. Zero means nothing is cached yet.
-unsigned *string_buffer_info_slot(const char *string, uint64_t *generation);
+// UTF-8 metadata lives as long as the buffer registration. The packed count
+// bounds the cursor index, but byte offsets may exceed 32 bits.
+typedef struct {
+    unsigned info; // zero until the character count and ASCII flag are known
+    unsigned index;
+    size_t offset;
+} string_utf8_cache;
+
+string_utf8_cache *string_buffer_cache(const char *string);
 // Replace bytes [at, at + removed) of the registered, mutable string buffer
 // string (byte_len bytes long) with inserted bytes, resizing it with realloc
 // rather than copying it. Returns the buffer, which may have moved, or NULL
 // (leaving string unchanged) if memory is exhausted. The buffer keeps its
-// registry node, and so its info slot, which the caller must keep accurate,
-// but gets a new generation.
+// registry node and cached count, but resets the cursor and generation.
+// The caller must keep the count and ASCII flag accurate.
 char *string_buffer_splice(char *string, size_t byte_len, size_t at,
                            size_t removed, const char *bytes,
                            size_t inserted);

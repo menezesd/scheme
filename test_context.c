@@ -505,6 +505,37 @@ TEST(equivalent_procedure_cells_work_as_hash_keys)
     PASS();
 }
 
+TEST(utf8_cursors_survive_interleaved_scans)
+{
+    char buffers[][11] = {"aλ中𝄞", "λ中𝄞a", "中𝄞aλ", "𝄞aλ中"};
+    const size_t offsets[][5] = {
+        {0, 1, 3, 6, 10}, {0, 2, 5, 9, 10},
+        {0, 3, 7, 8, 10}, {0, 4, 5, 7, 10}
+    };
+    for (int j = 0; j < 4; j++)
+        string_register(buffers[j]);
+
+    for (int step = 0; step <= 8; step++) {
+        size_t index = step <= 4 ? step : 8 - step;
+        for (int j = 0; j < 4; j++) {
+            size_t offset;
+            ASSERT(scheme_utf8_byte_offset_for_index(buffers[j], index, true,
+                                                    &offset, NULL));
+            ASSERT_EQ(offset, offsets[j][index]);
+        }
+        // Check retention directly, without a timing threshold.
+        for (int j = 0; j < 4; j++) {
+            string_utf8_cache *cache = string_buffer_cache(buffers[j]);
+            ASSERT(cache != NULL);
+            ASSERT_EQ(cache->index, index);
+            ASSERT_EQ(cache->offset, offsets[j][index]);
+        }
+    }
+    for (int j = 0; j < 4; j++)
+        string_unregister(buffers[j]);
+    PASS();
+}
+
 TEST(utf8_cursor_distinguishes_reused_buffer_addresses)
 {
     char *buffer = checked_string_copy_len("a𝄞b", sizeof("a𝄞b") - 1);
@@ -780,9 +811,9 @@ TEST(string_set_width_change_splices_and_keeps_cached_count)
     ASSERT(string_buffer_generation(buffer, &after));
     ASSERT(after != generation);
     // The count survives the splice; the buffer is no longer ASCII.
-    unsigned *slot = string_buffer_info_slot(buffer, NULL);
-    ASSERT(slot != NULL);
-    ASSERT_EQ(*slot, 5);
+    string_utf8_cache *cache = string_buffer_cache(buffer);
+    ASSERT(cache != NULL);
+    ASSERT_EQ(cache->info, 5);
     ASSERT(!scheme_utf8_is_ascii(buffer));
     size_t offset;
     ASSERT(scheme_utf8_byte_offset_for_index(buffer, 3, false, &offset,
@@ -8948,6 +8979,7 @@ int main(void)
     RUN_TEST(string_slice_set_survives_an_exhausted_nursery);
     RUN_TEST(string_set_of_existing_scalar_keeps_buffers_registered);
     RUN_TEST(string_port_sync_distinguishes_reused_buffer_addresses);
+    RUN_TEST(utf8_cursors_survive_interleaved_scans);
     RUN_TEST(utf8_cursor_distinguishes_reused_buffer_addresses);
     RUN_TEST(string_copy_of_existing_range_keeps_buffers_registered);
     RUN_TEST(string_copy_ascii_overlap_keeps_source_buffer_and_updates_view);

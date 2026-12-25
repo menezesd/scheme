@@ -125,20 +125,20 @@ bool scheme_utf8_count_range(const char *s, size_t byte_len, size_t *chars,
 
 size_t scheme_utf8_byte_length(const char *s)
 {
-    unsigned *slot = string_buffer_info_slot(s, NULL);
-    if (slot && (*slot & STRING_INFO_ASCII))
-        return (*slot & STRING_INFO_COUNT_MASK) - 1;
+    string_utf8_cache *cache = string_buffer_cache(s);
+    if (cache && (cache->info & STRING_INFO_ASCII))
+        return (cache->info & STRING_INFO_COUNT_MASK) - 1;
     return strlen(s);
 }
 
 bool scheme_utf8_ascii_length(const char *s, size_t *length)
 {
-    unsigned *slot = string_buffer_info_slot(s, NULL);
-    if (slot && *slot) {
-        if (!(*slot & STRING_INFO_ASCII))
+    string_utf8_cache *cache = string_buffer_cache(s);
+    if (cache && cache->info) {
+        if (!(cache->info & STRING_INFO_ASCII))
             return false;
         if (length)
-            *length = (*slot & STRING_INFO_COUNT_MASK) - 1;
+            *length = (cache->info & STRING_INFO_COUNT_MASK) - 1;
         return true;
     }
 
@@ -147,8 +147,8 @@ bool scheme_utf8_ascii_length(const char *s, size_t *length)
         if ((unsigned char)*end >= 0x80)
             return false;
     size_t count = (size_t)(end - s);
-    if (slot && count < STRING_INFO_COUNT_MASK)
-        *slot = (unsigned)(count + 1) | STRING_INFO_ASCII;
+    if (cache && count < STRING_INFO_COUNT_MASK)
+        cache->info = (unsigned)(count + 1) | STRING_INFO_ASCII;
     if (length)
         *length = count;
     return true;
@@ -160,35 +160,35 @@ bool scheme_utf8_is_ascii(const char *s)
 }
 
 // Character count and ASCII-ness of a registered buffer, computed at most
-// once. Returns false for unregistered pointers and invalid UTF-8, leaving
+// once. Returns NULL for unregistered pointers and invalid UTF-8, leaving
 // the caller to take the uncached path (which reports the error).
-static bool cached_string_info(const char *s, size_t *chars, bool *ascii,
-                               uint64_t *generation)
+static string_utf8_cache *cached_string_info(const char *s, size_t *chars,
+                                             bool *ascii)
 {
-    unsigned *slot = string_buffer_info_slot(s, generation);
-    if (!slot)
-        return false;
-    if (*slot == 0) {
+    string_utf8_cache *cache = string_buffer_cache(s);
+    if (!cache)
+        return NULL;
+    if (cache->info == 0) {
         size_t count;
         bool all_ascii;
         const char *ignored = NULL;
         if (!scheme_utf8_count_range(s, strlen(s), &count, &all_ascii,
                                      &ignored))
-            return false;
+            return NULL;
         if (count >= STRING_INFO_COUNT_MASK)
-            return false;
-        *slot = (unsigned)(count + 1) | (all_ascii ? STRING_INFO_ASCII : 0);
+            return NULL;
+        cache->info = (unsigned)(count + 1) | (all_ascii ? STRING_INFO_ASCII : 0);
     }
-    *chars = (*slot & STRING_INFO_COUNT_MASK) - 1;
-    *ascii = (*slot & STRING_INFO_ASCII) != 0;
-    return true;
+    *chars = (cache->info & STRING_INFO_COUNT_MASK) - 1;
+    *ascii = (cache->info & STRING_INFO_ASCII) != 0;
+    return cache;
 }
 
 bool scheme_utf8_char_at(const char *s, size_t char_index, uint32_t *code)
 {
     size_t chars;
     bool ascii;
-    if (!cached_string_info(s, &chars, &ascii, NULL) || char_index >= chars)
+    if (!cached_string_info(s, &chars, &ascii) || char_index >= chars)
         return false;
     if (ascii) {
         *code = (unsigned char)s[char_index];
@@ -206,21 +206,10 @@ bool scheme_utf8_count_chars(const char *s, size_t *chars,
                              const char **error_msg)
 {
     bool ascii;
-    if (cached_string_info(s, chars, &ascii, NULL))
+    if (cached_string_info(s, chars, &ascii))
         return true;
     return scheme_utf8_count_range(s, strlen(s), chars, NULL, error_msg);
 }
-
-// Keep the last lookup for two non-ASCII buffers so interleaved scans
-// can both resume. A generation distinguishes a reused buffer address.
-typedef struct {
-    const char *s;
-    uint64_t generation;
-    size_t index;
-    size_t offset;
-} utf8_index_cursor;
-
-static utf8_index_cursor recent_cursor, other_cursor;
 
 static size_t utf8_sequence_length(unsigned char lead)
 {
@@ -239,8 +228,8 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
 {
     size_t chars;
     bool ascii;
-    uint64_t generation;
-    if (cached_string_info(s, &chars, &ascii, &generation)) {
+    string_utf8_cache *cache = cached_string_info(s, &chars, &ascii);
+    if (cache) {
         if (char_index > chars || (char_index == chars && !allow_end)) {
             if (error_msg)
                 *error_msg = "index out of bounds";
@@ -253,18 +242,11 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
         // The buffer was fully validated when its count was cached, so we
         // can step by lead bytes or back over continuation bytes.
         size_t index = 0, offset = 0;
-        if (recent_cursor.s != s) {
-            utf8_index_cursor previous = recent_cursor;
-            recent_cursor = other_cursor;
-            other_cursor = previous;
-        }
-        if (recent_cursor.s == s &&
-            recent_cursor.generation == generation) {
-            size_t cached = recent_cursor.index;
-            if (cached <= char_index || cached - char_index < char_index) {
-                index = cached;
-                offset = recent_cursor.offset;
-            }
+        // Each registered buffer retains its own position across interleaved
+        // scans. Restart at zero if it is closer than walking backwards.
+        if (cache->index <= char_index || cache->index - char_index < char_index) {
+            index = cache->index;
+            offset = cache->offset;
         }
         if (char_index == chars && index != chars) {
             // strlen can locate the terminator without decoding every lead
@@ -280,7 +262,8 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
                 offset--;
             } while (((unsigned char)s[offset] & 0xC0) == 0x80);
         }
-        recent_cursor = (utf8_index_cursor){s, generation, index, offset};
+        cache->index = (unsigned)index;
+        cache->offset = offset;
         *byte_offset = offset;
         return true;
     }
@@ -308,25 +291,21 @@ void scheme_utf8_note_char_replaced(const char *s, size_t char_index,
                                     size_t byte_offset, bool ascii_char,
                                     size_t byte_len)
 {
-    uint64_t generation;
-    unsigned *slot = string_buffer_info_slot(s, &generation);
-    if (!slot || *slot == 0)
+    string_utf8_cache *cache = string_buffer_cache(s);
+    if (!cache || cache->info == 0)
         return;
     // The character count is unchanged. Every character takes at least one
     // byte, so the buffer is all ASCII exactly when its byte length equals
     // that count; this restores the fast paths once the last non-ASCII
     // character is overwritten.
-    size_t chars = (*slot & STRING_INFO_COUNT_MASK) - 1;
+    size_t chars = (cache->info & STRING_INFO_COUNT_MASK) - 1;
     if (ascii_char && byte_len == chars)
-        *slot |= STRING_INFO_ASCII;
+        cache->info |= STRING_INFO_ASCII;
     else
-        *slot &= ~STRING_INFO_ASCII;
-    // Cursors on the old generation are stale. Resume the next lookup at
-    // the edit, so a loop filling the string scans each character once.
-    if (other_cursor.s == s)
-        other_cursor.s = NULL;
-    recent_cursor = (utf8_index_cursor){s, generation, char_index,
-                                        byte_offset};
+        cache->info &= ~STRING_INFO_ASCII;
+    // Resume at the edit so sequential replacements can step forward.
+    cache->index = (unsigned)char_index;
+    cache->offset = byte_offset;
 }
 
 size_t scheme_utf8_scalar_width(uint32_t codepoint)
