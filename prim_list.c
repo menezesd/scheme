@@ -101,9 +101,74 @@ static int fixnum_cmp_desc(const void *a, const void *b)
     return fixnum_cmp_asc(b, a);
 }
 
+// Four stable byte passes alternate between the result and scratch space.
+// Flip the payload sign bit for unsigned ordering, and invert the digits
+// for descending order. The elements themselves stay tagged throughout.
+static void radix_sort_fixnums(unsigned *data, unsigned *scratch, unsigned n,
+                               bool descending)
+{
+    unsigned mask = MAKE_FIXNUM(FIXNUM_MIN) ^ (descending ? ~0u : 0u);
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        unsigned offsets[256] = {0};
+        for (unsigned i = 0; i < n; i++)
+            offsets[((data[i] ^ mask) >> shift) & 255u]++;
+        unsigned pos = 0;
+        for (unsigned i = 0; i < 256; i++) {
+            unsigned count = offsets[i];
+            offsets[i] = pos;
+            pos += count;
+        }
+        for (unsigned i = 0; i < n; i++) {
+            unsigned digit = ((data[i] ^ mask) >> shift) & 255u;
+            scratch[offsets[digit]++] = data[i];
+        }
+        unsigned *tmp = data;
+        data = scratch;
+        scratch = tmp;
+    }
+}
+
+// The private sort primitives also accept vectors. Build the result
+// directly, without allocating a list spine or changing the input.
+static unsigned sort_fixnum_vector(unsigned vec, bool descending)
+{
+    if (!vector_data_well_formed(GET_VECTOR_PTR(vec)))
+        return CELL_ATOM_FALSE;
+    unsigned n = vector_len(vec);
+    if (!n)
+        return alloc_vector(0);
+    int32_t *keys = malloc((size_t)n * sizeof(*keys));
+    if (!keys)
+        return CELL_ATOM_FALSE;
+    const unsigned *data = vector_data_ptr(vec);
+    for (unsigned i = 0; i < n; i++) {
+        int64_t value;
+        if (!exact_int64_value(data[i], &value) || !FITS_FIXNUM(value)) {
+            free(keys);
+            return CELL_ATOM_FALSE;
+        }
+        keys[i] = (int32_t)value;
+    }
+    unsigned result = alloc_vector(n);
+    if (result != TOK_ERROR) {
+        unsigned *out = vector_data_ptr(result);
+        // For small inputs avoid the fixed cost of the counting tables.
+        if (n < 256)
+            qsort(keys, n, sizeof(*keys), descending ? fixnum_cmp_desc : fixnum_cmp_asc);
+        for (unsigned i = 0; i < n; i++)
+            out[i] = MAKE_FIXNUM(keys[i]);
+        if (n >= 256)
+            radix_sort_fixnums(out, (unsigned *)keys, n, descending);
+    }
+    free(keys);
+    return result;
+}
+
 unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
 {
     (void)argc;
+    if (IS_VECTOR(argv[0]))
+        return sort_fixnum_vector(argv[0], argv[1] != CELL_ATOM_FALSE);
     unsigned count = 0;
     // Brent's cycle check shares the validation traversal and uses no
     // allocation; malformed and cyclic inputs both take the fallback.
@@ -157,7 +222,18 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
 typedef struct {
     const char *text;
     unsigned cell;
+    uint32_t prefix;
 } string_sort_entry;
+
+// Cache the first four bytes in lexical order. Only tied prefixes need
+// another visit to the string buffers during the merge.
+static uint32_t string_sort_prefix(const char *s)
+{
+    uint32_t prefix = 0;
+    for (unsigned i = 0; i < 4 && s[i]; i++)
+        prefix |= (uint32_t)(unsigned char)s[i] << (24 - 8 * i);
+    return prefix;
+}
 
 static void merge_sort_strings(string_sort_entry *items,
                                string_sort_entry *scratch, size_t n,
@@ -170,7 +246,9 @@ static void merge_sort_strings(string_sort_entry *items,
     merge_sort_strings(items + half, scratch, n - half, descending);
     size_t left = 0, right = half, out = 0;
     while (left < half && right < n) {
-        int cmp = strcmp(items[right].text, items[left].text);
+        uint32_t a = items[right].prefix, b = items[left].prefix;
+        int cmp = a == b ? strcmp(items[right].text, items[left].text)
+                         : (a > b ? 1 : -1);
         if (descending ? cmp > 0 : cmp < 0)
             scratch[out++] = items[right++];
         else
@@ -192,11 +270,44 @@ static const char *sortable_string_text(unsigned value)
     return s;
 }
 
+static unsigned sort_string_vector(unsigned vec, bool descending)
+{
+    if (!vector_data_well_formed(GET_VECTOR_PTR(vec)))
+        return CELL_ATOM_FALSE;
+    unsigned n = vector_len(vec);
+    if (n > 100000000u)
+        return CELL_ATOM_FALSE;
+    // Copy before gathering pointers. No Scheme allocation during the merge.
+    unsigned result = make_vector_slice(vec, 0, n);
+    if (result == TOK_ERROR || !n)
+        return result;
+    string_sort_entry *items = malloc(2 * (size_t)n * sizeof(*items));
+    if (!items)
+        return CELL_ATOM_FALSE;
+    unsigned *data = vector_data_ptr(result);
+    for (unsigned i = 0; i < n; i++) {
+        items[i].cell = data[i];
+        items[i].text = sortable_string_text(data[i]);
+        if (!items[i].text) {
+            free(items);
+            return CELL_ATOM_FALSE;
+        }
+        items[i].prefix = string_sort_prefix(items[i].text);
+    }
+    merge_sort_strings(items, items + n, n, descending);
+    for (unsigned i = 0; i < n; i++)
+        data[i] = items[i].cell;
+    free(items);
+    return result;
+}
+
 unsigned prim_sort_strings(unsigned argc, unsigned *argv)
 {
     (void)argc;
     unsigned list = argv[0];
     bool descending = argv[1] != CELL_ATOM_FALSE;
+    if (IS_VECTOR(list))
+        return sort_string_vector(list, descending);
     unsigned count = 0;
     for (unsigned p = list; p; p = cdr(p)) {
         if (!IS_PAIR(p) || !sortable_string_text(car(p)) ||
@@ -222,6 +333,7 @@ unsigned prim_sort_strings(unsigned argc, unsigned *argv)
     for (unsigned p = list; p; p = cdr(p), i++) {
         items[i].cell = car(p);
         items[i].text = GET_STRING_PTR(items[i].cell);
+        items[i].prefix = string_sort_prefix(items[i].text);
     }
     merge_sort_strings(items, items + count, count, descending);
     i = 0;

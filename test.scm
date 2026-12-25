@@ -2931,6 +2931,86 @@
 (define vector-sort-target '#(3 1 2))
 (vector-sort! < vector-sort-target)
 (test "vector-sort!" '#(1 2 3) vector-sort-target)
+(test "vector sorts validate arguments even on empty vectors" '(#t #t #t #t)
+      (list (guard (e (#t #t)) (vector-sort #f '#()) #f)
+            (guard (e (#t #t)) (stable-sort '#() < #f) #f)
+            (guard (e (#t #t)) (vector-sort! < '#() car car) #f)
+            (guard (e (#t #t)) (vector-sort < '()) #f)))
+(test "vector sorts return fresh copies or the original target" '(#f #f #t #t)
+      (let ((empty (vector)) (one (vector 1)))
+        (list (eq? empty (sort empty <))
+              (eq? one (vector-sort (lambda (a b) #f) one))
+              (eq? empty (vector-sort! > empty))
+              (eq? one (sort! one <)))))
+(test "stable vector sort and keyed vector-sort! preserve ties"
+      '(#((0 x) (0 y) (1 a) (1 b) (1 c)) #t #t)
+      (let* ((v (vector '(1 a) '(0 x) '(1 b) '(0 y) '(1 c)))
+             (r (stable-sort v (lambda (a b) (< (car a) (car b)))))
+             (unchanged (equal? v '#((1 a) (0 x) (1 b) (0 y) (1 c)))))
+        (list r unchanged (and (eq? v (vector-sort! < v car)) (equal? r v)))))
+(test "vector-sort snapshots input before callbacks" '#(1 2 3 4)
+      (let ((v (vector 4 2 3 1)))
+        (vector-sort (lambda (a b) (vector-set! v 3 99) (< a b)) v)))
+(test "vector-sort! does not publish partial merges on failure" '#(4 2 3 1)
+      (let ((v (vector 4 2 3 1)))
+        (guard (e (#t v))
+          (vector-sort! (lambda (a b) (if (= a 1) (error "stop") (< a b))) v))))
+; Resume the first comparison after both halves and the final merge have
+; finished. The resumed sort must not read or overwrite an earlier result.
+(test "vector-sort comparator re-entry preserves independent results"
+      '(#(99 2 3 4) #(1 3 4 2) #(1 2 3 4))
+      (let ((saved #f) (first #f) (second #f))
+        (let ((result
+               (vector-sort
+                (lambda (a b)
+                  (if saved (< a b) (call/cc (lambda (k) (set! saved k) #t))))
+                (vector 4 2 3 1))))
+          (cond ((not first)
+                 (set! first result) (vector-set! first 0 99) (saved #f))
+                ((not second) (set! second result) (saved #t))
+                (else (list first second result))))))
+(test "vector-sort! comparator re-entry reuses the target and original input"
+      '(#t #(1 2 3 4) #(1 3 4 2))
+      (let ((saved #f) (first #f) (v (vector 4 2 3 1)))
+        (let ((result
+               (vector-sort!
+                (lambda (a b)
+                  (if saved (< a b) (call/cc (lambda (k) (set! saved k) #t))))
+                v)))
+          (if first
+              (list (eq? result v) first v)
+              (begin (set! first (vector-copy result)) (vector-fill! v 0) (saved #f))))))
+(test "vector fixnum sort matches list order across signed byte boundaries"
+      '(#t #t #t)
+      (let* ((xs (append '(1073741823 -1073741824 0 -1 0)
+                         (map (lambda (i) (- (* i 4000001) 700000000)) (iota 400))))
+             (v (list->vector xs))
+             (up (sort v <)))
+        (list (equal? up (list->vector (list-sort < xs)))
+              (equal? v (list->vector xs))
+              (equal? (vector-sort! > v) (list->vector (list-sort > xs))))))
+(test "vector numeric fallback handles mixed and large numbers"
+      '#(-3 1.5 2 1099511627776) (vector-sort < (vector 2 (expt 2 40) 1.5 -3)))
+(test "native vector string sorts preserve identity across ties"
+      '(#("a" "x" "x" "z") #("z" "x" "x" "a") #t #t #t #t)
+      (let* ((a (string-copy "x")) (b (string-copy "x"))
+             (v (vector a "z" "a" b))
+             (up (vector-sort string<? v))
+             (down (vector-sort! string>? v)))
+        (list up down (eq? a (vector-ref up 1)) (eq? b (vector-ref up 2))
+              (eq? a (vector-ref down 1)) (eq? b (vector-ref down 2)))))
+(test "vector string sort handles shared prefixes and UTF-8"
+      '#("" "a" "abcd" "abcda" "abcdz" "λ" "𝄞")
+      (vector-sort string<? '#("abcdz" "𝄞" "λ" "a" "abcda" "" "abcd")))
+(test "keyed vector sort preserves comparison and key call order" #t
+      (let ((trace (lambda (seq)
+                     (let ((calls '()))
+                       (sort seq
+                             (lambda (x y)
+                               (set! calls (cons (cons x y) calls)) (< x y))
+                             (lambda (x) (set! calls (cons x calls)) (modulo x 3)))
+                       calls))))
+        (equal? (trace '#(6 2 4 5 1 7 3)) (trace '(6 2 4 5 1 7 3)))))
 (define merge-sort-vector-target '#(3 1 2))
 (merge-sort! merge-sort-vector-target <)
 (test "merge-sort! alias" '#(1 2 3) merge-sort-vector-target)

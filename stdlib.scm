@@ -4105,9 +4105,9 @@
 ; revalidate a list this procedure just built itself, at every node.
 (define (%merge-nocheck less? left right)
   (define (unwind acc tail)
-    (if (null? acc)
-        tail
-        (unwind (cdr acc) (cons (car acc) tail))))
+    (cond ((null? acc) tail)
+          ((null? (cdr acc)) (cons (car acc) tail))
+          (else (unwind (cddr acc) (cons (cadr acc) (cons (car acc) tail))))))
   (let loop ((left left) (right right) (acc '()))
     (cond ((null? left) (unwind acc right))
           ((null? right) (unwind acc left))
@@ -4171,22 +4171,55 @@
               (car (sort-n lst n)))))))))
    list-sort))
 
+(define vector-sort
+  (let ((native-less <) (native-greater >)
+        (native-string-less string<?) (native-string-greater string>?))
+    ; A comparator can mutate vec or resume a captured continuation. Read
+    ; from a snapshot and merge immutable runs as in list-sort, so re-entry
+    ; never sees a partially overwritten run or a previously returned vector.
+    (define (sort-vector compare vec)
+      (let* ((n (vector-length vec)) (src (%vector-slice vec 0 n)))
+        (define (sort-range lo len)
+          (cond ((= len 1) (list (vector-ref src lo)))
+                ((= len 2)
+                 (let ((a (vector-ref src lo)) (b (vector-ref src (+ lo 1))))
+                   (if (compare b a) (list b a) (list a b))))
+                (else
+                 (let* ((half (quotient len 2))
+                        (left (sort-range lo half))
+                        (right (sort-range (+ lo half) (- len half))))
+                   (%merge-nocheck compare left right)))))
+        (if (or (= n 0) (= n 1)) src (list->vector (sort-range 0 n)))))
+    (named-lambda (vector-sort less? vec . maybe-key)
+      (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
+          (error "vector-sort: too many arguments"))
+      (if (not (vector? vec)) (%wrong-type-at "vector->list" vec 1))
+      (if (not (procedure? less?))
+          (error "list-sort: expected comparison procedure"))
+      (if (and (pair? maybe-key) (not (procedure? (car maybe-key))))
+          (error "list-sort: expected key procedure"))
+      (or (and (null? maybe-key)
+               (cond ((or (eq? less? native-less) (eq? less? native-greater))
+                      (%sort-fixnums vec (eq? less? native-greater)))
+                     ((or (eq? less? native-string-less) (eq? less? native-string-greater))
+                      (%sort-strings vec (eq? less? native-string-greater)))
+                     (else #f)))
+          (sort-vector (if (null? maybe-key)
+                           less?
+                           (let ((key (car maybe-key)))
+                             (lambda (a b) (less? (key a) (key b)))))
+                       vec)))))
+
 (define (stable-sort sequence less? . maybe-key)
   (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
       (error "stable-sort: too many arguments"))
   (cond ((vector? sequence)
-         (list->vector (apply list-sort less? (vector->list sequence)
-                              maybe-key)))
+         (apply vector-sort less? sequence maybe-key))
         ((list? sequence) (apply list-sort less? sequence maybe-key))
         ; MIT converts a list to a vector first, and reports it there.
         (else (list->vector sequence))))
 
 (define sort stable-sort)
-
-(define (vector-sort less? vec . maybe-key)
-  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
-      (error "vector-sort: too many arguments"))
-  (list->vector (apply list-sort less? (vector->list vec) maybe-key)))
 
 (define (vector-sort! less? vec . maybe-key)
   (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
