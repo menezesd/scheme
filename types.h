@@ -281,6 +281,7 @@ typedef struct hash_table_data {
     unsigned size;
     unsigned capacity;
     hash_equiv equiv;
+    unsigned pop_limit; // Exclusive upper bound on occupied buckets
     hash_entry **buckets;
     struct hash_table_data *rehash_next;
     bool rehash_pending;
@@ -809,6 +810,9 @@ enum primitive_id {
     PHASHTABLEKEYS,
     PHASHTABLEVALUES,
     PHASHTABLEALIST,
+    PHASHTABLESNAPSHOT,
+    PHASHTABLEENTRIES,
+    PHASHTABLEPOP,
     PHASHTABLECOPY,
     PHASHTABLEEQUIV,
     PHASHTABLEHASH,

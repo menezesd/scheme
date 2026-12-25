@@ -5779,10 +5779,15 @@
               ((car maybe-get-default)))))
     (hash-table-set! table key (proc current))))
 
+; Snapshots alternate keys and values in reverse alist order. Keep the
+; vector intact so a callback continuation can resume the same traversal.
 (define (hash-table-walk table proc)
-  (for-each (lambda (entry)
-              (proc (car entry) (cdr entry)))
-            (hash-table->alist table)))
+  (let ((entries (%hash-table-snapshot table)))
+    (let loop ((i (- (vector-length entries) 2)))
+      (if (>= i 0)
+          (begin
+            (proc (vector-ref entries i) (vector-ref entries (+ i 1)))
+            (loop (- i 2)))))))
 
 (define (hash-table-merge! table1 table2)
   (hash-table-walk table2
@@ -5794,12 +5799,12 @@
   (hash-table-walk table proc))
 
 (define (%hash-table-fold table proc init)
-  (let loop ((entries (hash-table->alist table)) (acc init))
-    (if (null? entries)
-        acc
-        (let ((entry (car entries)))
-          (loop (cdr entries)
-                (proc (car entry) (cdr entry) acc))))))
+  (let ((entries (%hash-table-snapshot table)))
+    (let loop ((i (- (vector-length entries) 2)) (acc init))
+      (if (< i 0)
+          acc
+          (loop (- i 2)
+                (proc (vector-ref entries i) (vector-ref entries (+ i 1)) acc))))))
 
 ; MIT takes both the SRFI 69 order (table kons knil) and SRFI 125's
 ; (kons knil table).
@@ -5811,8 +5816,7 @@
 (define (hash-table-map proc table)
   (if (not (procedure? proc))
       (error "hash-table-map: expected procedure"))
-  (map (lambda (entry) (proc (car entry) (cdr entry)))
-       (hash-table->alist table)))
+  (hash-table-map->list proc table))
 
 ;; SRFI 125 operations and constructors present in MIT 12.
 
@@ -5860,22 +5864,12 @@
 
 ; True when pred holds for every entry: the last pred value, or #t if empty.
 (define (hash-table-every pred table)
-  (let loop ((entries (hash-table->alist table)) (result #t))
-    (if (null? entries)
-        result
-        (let ((value (pred (caar entries) (cdar entries))))
-          (and value (loop (cdr entries) value))))))
-
-(define (hash-table-entries table)
-  (let ((entries (hash-table->alist table)))
-    (values (map car entries) (map cdr entries))))
-
-(define (hash-table-pop! table)
-  (let ((entries (hash-table->alist table)))
-    (if (null? entries)
-        (error:bad-range-argument table 'hash-table-pop!))
-    (hash-table-delete! table (caar entries))
-    (values (caar entries) (cdar entries))))
+  (let ((entries (%hash-table-snapshot table)))
+    (let loop ((i (- (vector-length entries) 2)) (result #t))
+      (if (< i 0)
+          result
+          (let ((value (pred (vector-ref entries i) (vector-ref entries (+ i 1)))))
+            (and value (loop (- i 2) value)))))))
 
 (define (hash-table-map! proc table)
   (hash-table-walk table
@@ -8781,13 +8775,17 @@
             (hash-table-keys table)))
 (define (hash-table-clean! table) (if #f #f))
 (define (hash-table-map->list procedure table)
-  (map (lambda (entry) (procedure (car entry) (cdr entry)))
-       (hash-table->alist table)))
+  (reverse
+   (%hash-table-fold table
+                     (lambda (key value acc) (cons (procedure key value) acc))
+                     '())))
 (define (hash-table-find procedure table failure)
-  (let loop ((entries (hash-table->alist table)))
-    (if (null? entries)
-        (failure)
-        (or (procedure (caar entries) (cdar entries)) (loop (cdr entries))))))
+  (let ((entries (%hash-table-snapshot table)))
+    (let loop ((i (- (vector-length entries) 2)))
+      (if (< i 0)
+          (failure)
+          (or (procedure (vector-ref entries i) (vector-ref entries (+ i 1)))
+              (loop (- i 2)))))))
 
 ; MIT restarts: a dynamically bound list of named recovery points.
 (define-record-type restart

@@ -555,6 +555,7 @@ void hash_table_register(hash_table_data *table)
 {
     if (!table)
         return;
+    table->pop_limit = 0;
     table->rehash_next = NULL;
     table->rehash_pending = false;
     ptr_registry_register(&hash_table_registry, table, 0,
@@ -1587,6 +1588,7 @@ void hash_table_clear_entries(hash_table_data *table)
         table->buckets[i] = NULL;
     }
     table->size = 0;
+    table->pop_limit = 0;
 }
 
 static void free_external_cell_data(unsigned x)

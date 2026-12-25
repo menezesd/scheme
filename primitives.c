@@ -2913,6 +2913,8 @@ static void hash_relink_entries(hash_table_data *ht, hash_entry *entry,
             (unsigned)(hash_key_for_table(ht, entry->key) % capacity);
         entry->next = buckets[bucket];
         buckets[bucket] = entry;
+        if (bucket >= ht->pop_limit)
+            ht->pop_limit = bucket + 1;
         entry = next;
     }
 }
@@ -2944,6 +2946,7 @@ void hash_table_gc_rehash_pending(void)
             while (*tail)
                 tail = &(*tail)->next;
         }
+        ht->pop_limit = 0;
         hash_relink_entries(ht, entries, ht->buckets, ht->capacity);
     }
 }
@@ -3045,6 +3048,7 @@ static bool hash_table_resize(hash_table_data *ht, unsigned new_capacity,
         return false;
     }
 
+    ht->pop_limit = 0;
     for (unsigned i = 0; i < ht->capacity; i++)
         hash_relink_entries(ht, ht->buckets[i], new_buckets, new_capacity);
     free(ht->buckets);
@@ -3110,6 +3114,9 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
     write_barrier(table_arg, key);
     write_barrier(table_arg, value);
     *slot = entry;
+    unsigned bucket = (unsigned)(hash % ht->capacity);
+    if (!ht->size || bucket >= ht->pop_limit)
+        ht->pop_limit = bucket + 1;
     ht->size++;
     return 0;
 }
@@ -3180,64 +3187,101 @@ static unsigned hash_table_clear_value(unsigned table_arg, const char *name)
     return 0;
 }
 
-static unsigned hash_table_entries_list(unsigned table_arg, const char *name,
-                                        int mode)
+// Alists enumerate buckets and chains in reverse. Cache only a bucket
+// bound, never an entry pointer. Explicit and weak GC deletions can leave
+// holes, which a drain skips once between insertions or rehashes.
+static unsigned hash_table_pop(unsigned table_arg)
+{
+    const char *name = "hash-table-pop!";
+    hash_table_data *ht = require_hash_table(table_arg, name);
+    if (!ht)
+        return TOK_ERROR;
+    if (!ht->size) {
+        error_bad_range(table_arg, 0, name);
+        return TOK_ERROR;
+    }
+    while (ht->pop_limit && !ht->buckets[ht->pop_limit - 1])
+        ht->pop_limit--;
+    if (!ht->pop_limit) {
+        show_error("%s: malformed hash table", name);
+        return TOK_ERROR;
+    }
+    hash_entry **slot = &ht->buckets[ht->pop_limit - 1];
+    while ((*slot)->next)
+        slot = &(*slot)->next;
+    hash_entry *entry = *slot;
+    unsigned pair[] = {entry->key, entry->value};
+    *slot = NULL;
+    free(entry);
+    ht->size--;
+    return values_from_argv(2, pair);
+}
+
+typedef enum { HT_KEYS, HT_VALUES, HT_ALIST, HT_ENTRIES, HT_SNAPSHOT } ht_result;
+
+static unsigned hash_table_enumerate(unsigned table_arg, const char *name,
+                                     ht_result mode)
 {
     hash_table_data *ht = require_hash_table(table_arg, name);
     if (!ht)
         return TOK_ERROR;
 
-    // Building the result list allocates Scheme cells and may trigger GC.
-    // GC can rehash the table after moving identity-hashed compound
-    // keys, rewriting every entry's `next` link.  Snapshot the entries before
-    // the first allocation so enumeration is independent of that mutation.
-    hash_entry *local_entries[32];
-    hash_entry **heap_entries = NULL;
-    hash_entry **entries = local_entries;
-    if (ht->size > sizeof(local_entries) / sizeof(local_entries[0])) {
-        heap_entries = checked_malloc_array(ht->size, sizeof(*entries));
-        if (!heap_entries) {
-            show_error("%s: out of memory", name);
-            return TOK_ERROR;
-        }
-        entries = heap_entries;
-    }
-    unsigned entry_count = 0;
-    for (unsigned i = 0; i < ht->capacity; i++) {
-        for (hash_entry *entry = ht->buckets[i]; entry;
-             entry = entry->next) {
-            if (entry_count >= ht->size) {
-                free(heap_entries);
-                show_error("%s: malformed hash table", name);
-                return TOK_ERROR;
-            }
-            entries[entry_count++] = entry;
-        }
-    }
-    if (entry_count != ht->size) {
-        free(heap_entries);
-        show_error("%s: malformed hash table", name);
-        return TOK_ERROR;
-    }
-
+    // Allocate before reading any entry pointers. GC may relink chains
+    // and shrink weak tables. Retry only when the required size changed.
     GC_GUARD;
     gc_protect(&table_arg);
-    unsigned result = 0;
-    gc_protect(&result);
-    for (unsigned i = 0; i < entry_count; i++) {
-        hash_entry *entry = entries[i];
-        unsigned item;
-        if (mode == 0) {
-            item = entry->key;
-        } else if (mode == 1) {
-            item = entry->value;
-        } else {
-            item = alloc_cons(entry->key, entry->value);
+    unsigned stride = (mode == HT_KEYS || mode == HT_VALUES) ? 1 : 2;
+    unsigned count, snapshot;
+    do {
+        count = ht->size;
+        if (count > UINT_MAX / stride) {
+            show_error("%s: table too large", name);
+            return TOK_ERROR;
         }
-        result = alloc_cons(item, result);
+        snapshot = alloc_vector(count * stride);
+        if (snapshot == TOK_ERROR)
+            return TOK_ERROR;
+    } while (count != ht->size);
+
+    // Store in bucket order. Consing and descending vector loops both
+    // produce the original alist order. The vector roots even weak entries.
+    unsigned *data = GET_VECTOR_PTR(snapshot)->data;
+    unsigned n = 0;
+    for (unsigned i = 0; i < ht->capacity; i++) {
+        for (hash_entry *entry = ht->buckets[i]; entry; entry = entry->next) {
+            if (n >= count * stride)
+                goto malformed;
+            if (mode != HT_VALUES)
+                data[n++] = entry->key;
+            if (mode != HT_KEYS)
+                data[n++] = entry->value;
+        }
     }
-    free(heap_entries);
-    return result;
+    if (n != count * stride)
+        goto malformed;
+    if (mode == HT_SNAPSHOT)
+        return snapshot;
+
+    gc_protect(&snapshot);
+    unsigned lists[2] = {0, 0};
+    gc_protect(&lists[0]);
+    gc_protect(&lists[1]);
+    for (unsigned i = 0; i < n; i += stride) {
+        if (mode == HT_ENTRIES)
+            lists[1] = alloc_cons(data[i + 1], lists[1]);
+        unsigned item = mode == HT_ALIST ? alloc_cons(data[i], data[i + 1])
+                                         : data[i];
+        lists[0] = alloc_cons(item, lists[0]);
+    }
+    if (mode == HT_ENTRIES) {
+        gc_unprotect(2); // values_from_argv roots both lists.
+        return values_from_argv(2, lists);
+    }
+    return lists[0];
+
+malformed:
+    show_error("%s: malformed hash table", name);
+    return TOK_ERROR;
 }
 
 static unsigned hash_table_copy_value(unsigned argc, unsigned *argv,
@@ -3633,11 +3677,17 @@ static unsigned apply_misc_primitive(unsigned prim_id, unsigned argc,
     case PHASHTABLECLEAR:
         return hash_table_clear_value(argv[0], "hash-table-clear!");
     case PHASHTABLEKEYS:
-        return hash_table_entries_list(argv[0], "hash-table-keys", 0);
+        return hash_table_enumerate(argv[0], "hash-table-keys", HT_KEYS);
     case PHASHTABLEVALUES:
-        return hash_table_entries_list(argv[0], "hash-table-values", 1);
+        return hash_table_enumerate(argv[0], "hash-table-values", HT_VALUES);
     case PHASHTABLEALIST:
-        return hash_table_entries_list(argv[0], "hash-table->alist", 2);
+        return hash_table_enumerate(argv[0], "hash-table->alist", HT_ALIST);
+    case PHASHTABLESNAPSHOT:
+        return hash_table_enumerate(argv[0], "hash-table->alist", HT_SNAPSHOT);
+    case PHASHTABLEENTRIES:
+        return hash_table_enumerate(argv[0], "hash-table-entries", HT_ENTRIES);
+    case PHASHTABLEPOP:
+        return hash_table_pop(argv[0]);
     case PHASHTABLECOPY:
         return hash_table_copy_value(argc, argv, "hash-table-copy");
     case PHASHTABLEEQUIV: {
@@ -4039,6 +4089,9 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PHASHTABLEKEYS:
     case PHASHTABLEVALUES:
     case PHASHTABLEALIST:
+    case PHASHTABLESNAPSHOT:
+    case PHASHTABLEENTRIES:
+    case PHASHTABLEPOP:
     case PHASHTABLECOPY:
     case PHASHTABLEEQUIV:
     case PHASHTABLEHASH:
