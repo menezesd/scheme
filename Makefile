@@ -180,6 +180,19 @@ test-stdlib: $(TARGET)
 	        ./$(TARGET) /dev/stdin 2>&1); \
 	if [ "$$out" = compiled ]; then echo "stdlib compiles ok"; \
 	else echo "$$out"; exit 1; fi
+	@# Assigning apply in the library excludes it from primitive integration.
+	@set -e; tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-stdlib.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	cat stdlib.scm > "$$tmp"; echo '(set! apply apply)' >> "$$tmp"; \
+	for mode in '' --interpreter; do \
+		out=$$(echo "(write (fluid-let ((apply (lambda args 'user)))" \
+		            "(list (guard (e (#t e)) 'normal)" \
+		            "(guard (e (#t e)) (raise 'caught)) (apply + '()))))" | \
+		        ./$(TARGET) $$mode --stdlib "$$tmp" /dev/stdin) || { echo "$$out"; exit 1; }; \
+		if [ "$$out" != '(normal caught user)' ]; then \
+			echo "guard with unintegrated apply $$mode failed: $$out"; exit 1; \
+		fi; \
+	done
 
 test-interpreter: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \

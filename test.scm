@@ -10187,6 +10187,12 @@
               (reverse log))
             (with-exception-handler (lambda (e) 10)
               (lambda () (+ 1 (guard (e (#f 0)) (raise-continuable 'c)))))))
+(test "guard bypasses a rebound apply except in explicit user calls"
+      '(normal caught user)
+      (fluid-let ((apply (lambda args 'user)))
+        (list (guard (e (#t e)) 'normal)
+              (guard (e (#t e)) (raise 'caught))
+              (guard (e (#t (apply list (list e)))) (raise 'caught)))))
 (test "fluid-let of car, cdr, list, set-car! and dynamic-wind"
       '((2) 1 3 (2) 7 #t)
       (let* ((a (fluid-let ((car cdr)) (car (list 1 2))))

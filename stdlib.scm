@@ -3533,7 +3533,10 @@
 ; dynamic state, and its values are passed on.
 (define %within-continuation-thunk #f)
 (define call-with-current-continuation
-  (let ((primitive-call/cc call-with-current-continuation))
+  ;; A continuation transfer (including a guard escape) must bypass
+  ;; a user replacement of apply even without primitive integration.
+  (let ((primitive-call/cc call-with-current-continuation)
+        (primitive-apply apply))
     (lambda (proc)
       (let ((winds *wind-stack*))
         (primitive-call/cc
@@ -3546,7 +3549,7 @@
                     (do-wind *wind-stack* winds)
                     (call-with-values thunk cont))
                   (do-wind *wind-stack* winds))
-              (apply cont vals)))))))))
+              (primitive-apply cont vals)))))))))
 
 (define call/cc call-with-current-continuation)
 

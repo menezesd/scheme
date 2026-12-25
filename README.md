@@ -433,8 +433,9 @@ and its expansion calls what the user's names hold: after a user `set!` of
 `memv`, `not` or `cons`, `case`, `assert` and `cons-stream` call the user's
 procedure. MIT's expansions differ in which procedures they call (its
 `case` tests with `eq?` and `eqv?`, which a user `set!` of those reaches,
-rather than `memv`; its `guard` does not call `apply`), so a `set!` of one
-of them is seen by different forms. After a
+rather than `memv`), so a `set!` of one of them is seen by different forms.
+In both systems a `guard` escape bypasses a user replacement of `apply`.
+Explicit calls to `apply` in the body or clauses still see it. After a
 top-level `define` of `else` or
 `=>`, `cond`, `case` and `guard` still take them as keywords, as in MIT,
 while a local binding still shadows them; likewise a library macro's literal

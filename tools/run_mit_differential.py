@@ -1073,6 +1073,7 @@ PROBES.extend([
     '(guard (e (#t (list \'outer (condition/report-string e)))) (with-exception-handler (lambda (e) \'ignored) (lambda () (error "inner" 1))))',
     "(let ((log '())) (guard (e (#t (reverse (cons e log)))) (with-exception-handler (lambda (e) (set! log (cons 'h1 log))) (lambda () (with-exception-handler (lambda (e) (set! log (cons 'h2 log))) (lambda () (raise 'x)))))))",
     "(call-with-values (lambda () (guard (e (#t 0)) (values 1 2))) list)",
+    "(fluid-let ((apply (lambda args 'user))) (list (guard (e (#t e)) 'normal) (guard (e (#t e)) (raise 'caught)) (guard (e (#t (apply list (list e)))) (raise 'caught))))",
     "(let* ((a (fluid-let ((car cdr)) (car (list 1 2)))) (b (car (list 1 2))) (c (fluid-let ((set-car! 0) (cdr 1) (list 2)) (+ cdr list))) (d (cdr (list 1 2)))) (list a b c d))",
     "(let ((x 1) (k #f) (n 0) (log '())) (let ((v (fluid-let ((x 5)) (call/cc (lambda (c) (set! k c))) (set! x (+ x 1)) x))) (set! log (cons (list v x) log)) (set! n (+ n 1)) (if (< n 2) (k #f) (reverse log))))",
     "(let () (define (f x) (declare (integrate x)) (define y 2) (* x y)) (f 3))",
