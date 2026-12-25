@@ -382,34 +382,6 @@ static bool body_has_define_syntax(unsigned exprs, unsigned env);
 static unsigned is_internal_define(unsigned expr, unsigned env);
 static bool is_keyword_shadowed(int64_t kw, unsigned env);
 
-// True if this body introduces internal defines - the same set
-// scan_internal_defines collects, without building the list.
-//
-// An internal define needs an environment frame to land in. compile_begin
-// extends the compile-time environment for one but emits no PUSHENV, so at
-// runtime the binding goes wherever the environment currently points - and a
-// stack-local function has no frame of its own, leaving the closure's
-// environment, which for a top-level procedure is the global one. Two bugs
-// followed: the name leaked out of the body, and the defined procedure could
-// not see the enclosing parameters, since those live in stack slots rather
-// than in any environment. (letrec is fine either way: it pushes its own
-// frame before defining into it.)
-static bool body_defines_internally(unsigned body, unsigned env)
-{
-    COMPILE_STACK_GUARD(true);
-    for (unsigned e = body; IS_PAIR(e); e = cdr(e)) {
-        unsigned expr = car(e);
-        if (is_internal_define(expr, env))
-            return true;
-        if (IS_PAIR(expr) && IS_KEYWORD(car(expr), ctx.kw_begin) &&
-            !is_keyword_shadowed(CELL_ID(car(expr)), env)) {
-            if (body_defines_internally(cdr(expr), env))
-                return true;
-        }
-    }
-    return false;
-}
-
 // ============================================================================
 // Capture and assignment prediction for stack locals
 // ============================================================================
@@ -1106,8 +1078,7 @@ static bool loop_name_escapes(unsigned expr, int64_t name, bool tail,
 // its definitions and by what it captures or assigns?
 static bool loop_body_stays_in_place(unsigned body, unsigned env)
 {
-    return IS_PAIR(body) && !body_defines_internally(body, env) &&
-           !body_has_define_syntax(body, env);
+    return IS_PAIR(body) && !body_has_define_syntax(body, env);
 }
 
 static bool loop_stays_in_place(int64_t name, const int64_t *ids, unsigned n,
@@ -1243,8 +1214,8 @@ static compile_ctx *cctx_new(compile_ctx *parent, unsigned env)
     // Inherit known_lambdas from parent (they're still in scope)
     cctx->known_lambdas = parent ? parent->known_lambdas : 0;
     cctx->macro_expansion_depth = parent ? parent->macro_expansion_depth : 0;
-    // Protect env, known_lambdas and loop_params so they're updated if GC
-    // runs. loop_params matters as much as the other two: compile_lambda
+    // Protect env, known_lambdas, body_names and loop_params so they're
+    // updated if GC runs. loop_params matters as much as the other two: compile_lambda
     // copies it into the nested context for the loop optimization, and
     // compile_call later walks it to decide which parameters a self tail call
     // should SET. Compiling a lambda body allocates freely, so a stale
@@ -1252,14 +1223,15 @@ static compile_ctx *cctx_new(compile_ctx *parent, unsigned env)
     // advances - an infinite loop rather than a wrong answer.
     gc_protect(&cctx->env);
     gc_protect(&cctx->known_lambdas);
+    gc_protect(&cctx->body_names);
     gc_protect(&cctx->loop_params);
     return cctx;
 }
 
 static void cctx_free(compile_ctx *cctx)
 {
-    // Unprotect env, known_lambdas and loop_params from cctx_new
-    gc_unprotect(3);
+    // Unprotect env, known_lambdas, body_names and loop_params from cctx_new
+    gc_unprotect(4);
     // Note: code is transferred out, not freed here
     code_release_const_index(cctx->code);
     free(cctx->let_bindings);
@@ -3890,9 +3862,13 @@ static bool code_reaches_symbol(const code_object *code, int64_t sym)
 
 // True if code emitted from 'from' on defines into whatever frame is current
 // when it starts: a DEFINE (or alias, or syntax definition) not inside a
-// PUSHENV ... POPENV of its own.
+// PUSHENV ... POPENV of its own. The frame for the names a body defines,
+// pushed by the instruction ending at body_frame_end if there is one, does
+// not count as its own: what else is defined there, by a macro, may shadow a
+// variable in a slot unnoticed.
 static bool code_defines_outside_own_frames(const code_object *code,
-                                            unsigned from)
+                                            unsigned from,
+                                            unsigned body_frame_end)
 {
     unsigned depth = 0;
     for (unsigned ip = from; ip < code->code_len;) {
@@ -3903,6 +3879,8 @@ static bool code_defines_outside_own_frames(const code_object *code,
         switch (op) {
         case OP_PUSHENV:
         case OP_BINDENV:
+            if (ip + size == body_frame_end)
+                break;
             depth++;
             break;
         case OP_POPENV:
@@ -3934,6 +3912,21 @@ static bool children_reach_symbol(const code_object *code,
     return false;
 }
 
+// Does a let binding in a slot, one of those from the first-th on, turn out
+// to be assigned, or reached by name by one of the closures from
+// children_start on?
+static bool slot_bindings_unsafe(const compile_ctx *cctx, unsigned first,
+                                 unsigned children_start)
+{
+    for (unsigned k = first; k < cctx->let_binding_count; k++) {
+        const struct let_slot_binding *b = &cctx->let_bindings[k];
+        if (b->assigned ||
+            children_reach_symbol(cctx->code, children_start, b->var_id))
+            return true;
+    }
+    return false;
+}
+
 // A stack-local body must not need an environment frame of its own. The
 // decision to use locals is made from the unexpanded source, so check what
 // was actually emitted:
@@ -3947,9 +3940,10 @@ static bool children_reach_symbol(const code_object *code,
 static bool locals_body_needs_environment(const code_object *code,
                                           unsigned body_start,
                                           unsigned children_start,
+                                          unsigned body_frame_end,
                                           unsigned params)
 {
-    if (code_defines_outside_own_frames(code, body_start))
+    if (code_defines_outside_own_frames(code, body_start, body_frame_end))
         return true;
     unsigned p = params;
     for (; IS_PAIR(p); p = cdr(p)) {
@@ -4125,14 +4119,12 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     // Stack locals: keep params on VM stack for direct access (LOCAL_GET)
     // instead of in environment frames. Only for fixed-arity functions where
     // no parameter is captured by an inner closure or assigned (see the
-    // prediction walks above). A body with internal defines needs an
-    // environment frame for them; see body_defines_internally. A procedure
-    // without parameters qualifies too: its let bindings can use slots.
+    // prediction walks above). A procedure without parameters qualifies too:
+    // its let bindings can use slots.
     // A rest parameter takes one more slot, holding the list of the extra
     // arguments (vm_apply packs it before the call).
     unsigned local_slots = arity + (has_rest ? 1 : 0);
-    if (local_slots <= 8 &&
-        !body_defines_internally(body, lambda_env)) {
+    if (local_slots <= 8) {
         unsigned slot = 0;
         unsigned p = params;
         for (; p && IS_PAIR(p); p = cdr(p), slot++)
@@ -4228,8 +4220,9 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
         }
         if (lambda_cctx->code->use_locals &&
             (lambda_cctx->locals_assigned ||
-             locals_body_needs_environment(lambda_cctx->code, body_start,
-                                           children_start, params))) {
+             locals_body_needs_environment(
+                 lambda_cctx->code, body_start, children_start,
+                 lambda_cctx->body_frame_end, params))) {
             // See locals_body_needs_environment and compile_set: the
             // pre-pass over the source chose stack locals, but the expanded
             // body needs the parameters in an environment frame. Compile it
@@ -4342,6 +4335,19 @@ static bool collect_internal_defines(unsigned body, unsigned env,
     return body == 0;
 }
 
+// The atoms in a list, each once.
+static unsigned distinct_atoms(unsigned atoms)
+{
+    GC_GUARD;
+    unsigned distinct = 0;
+    gc_protect(&atoms);
+    gc_protect(&distinct);
+    for (; atoms; atoms = cdr(atoms))
+        if (!atom_list_contains_id(distinct, CELL_ID(car(atoms))))
+            distinct = alloc_cons(car(atoms), distinct);
+    return distinct;
+}
+
 // Internal definitions may be nested inside any number of begin forms.
 static unsigned scan_internal_defines(unsigned body, unsigned env)
 {
@@ -4449,129 +4455,144 @@ static void emit_pending_define_aliases(compile_ctx *cctx, unsigned pending,
     cell_set_cdr(pending, kept_aliases);
 }
 
-// Set by compile_body for the compile_begin call it makes; see there.
-static bool compiling_body_scope = false;
+// The members of ids[0..n), names that body defines, that cannot live in a
+// stack slot: besides those a let could not keep in one, the ones that could
+// be read before their definition has run, which has to be noticed. Such a
+// name occurs in an earlier definition or in its own initializer.
+static var_mask body_unsafe_bits(unsigned body, const int64_t *ids, unsigned n,
+                                 unsigned env)
+{
+    var_mask undefined = var_mask_all(n);
+    var_mask hit = stack_unsafe_bits(body, ids, n, true, env);
+    for (unsigned e = body; e && undefined; e = cdr(e)) {
+        unsigned form = car(e);
+        unsigned name = is_internal_define(form, env);
+        // Any other form is a begin around definitions, or follows them all.
+        hit |= contains_reference_bits(name ? cddr(form) : form, ids,
+                                       undefined);
+        if (name)
+            undefined &= ~id_bits(CELL_ID(name), ids, undefined);
+    }
+    return hit;
+}
 
-// A <body>: a lambda's, or a let-family form's in the frame it pushes (not
-// let-syntax's, which the interpreter runs form by form too). Its
-// leading internal definitions are one letrec* scope, so each name is bound
-// - unassigned - from the start of the body, and reading it before its
+// Give each of the names that body defines and that can be in a stack slot
+// one. The others, as a list, and their number.
+static unsigned slot_body_names(compile_ctx *cctx, unsigned body,
+                                unsigned names, unsigned *count)
+{
+    GC_GUARD;
+    gc_protect(&names);
+    unsigned framed = 0;
+    gc_protect(&framed);
+    int64_t ids[VAR_MASK_BITS];
+    unsigned n = 0;
+    for (unsigned p = names; p && n < VAR_MASK_BITS; p = cdr(p))
+        ids[n++] = CELL_ID(car(p));
+    var_mask unsafe = body_unsafe_bits(body, ids, n, cctx->env);
+    unsigned frame_pos = compile_env_length(cctx->env) + 1;
+    *count = 0;
+    for (unsigned k = 0; names; names = cdr(names), k++) {
+        if (k < n && !(unsafe >> k & 1) &&
+            cctx->let_slot_next < LET_SLOT_LIMIT &&
+            let_binding_push(cctx, frame_pos, ids[k], cctx->let_slot_next)) {
+            cctx->let_slot_next++;
+        } else {
+            framed = alloc_cons(car(names), framed);
+            ++*count;
+        }
+    }
+    if (cctx->let_slot_next > cctx->let_slot_max)
+        cctx->let_slot_max = cctx->let_slot_next;
+    return framed;
+}
+
+// A <body>: a lambda's, or a let-family form's (not let-syntax's, which the
+// interpreter runs form by form too). Its leading internal definitions are
+// one letrec* scope, so each name is bound - unassigned - from the start of
+// the body, in a frame of the body's own, and reading it before its
 // definition has run is an "Unassigned variable" error, as in the
-// interpreter (which binds them all up front, macros.c) and MIT Scheme.
+// interpreter (which binds them all up front, macros.c) and MIT Scheme. The
+// definitions themselves then assign (emit_definition). In a stack-local
+// body the names that can have slots, as let's can, need no frame.
 // A begin spliced into a body or at top level is no scope of its own and is
 // compiled by compile_begin directly.
 static compile_result compile_body(unsigned body, compile_ctx *cctx)
 {
-    compiling_body_scope = true;
-    return compile_begin(body, cctx);
-}
-
-// Before a body's first form runs, bind (to CELL_UNASSIGNED) each of its
-// internal definitions that could be read before its definition has run;
-// the definition itself then assigns the binding in place. OP_DEFINE adds
-// the others where they are, as before: nothing can reach them sooner.
-//
-// A name can be read early only if it occurs in an earlier definition (a
-// procedure defined there may be called before this one runs) or in its own
-// initializer - except inside a lambda that is the whole initializer, which
-// cannot run before the definition gives it out. Occurrence is textual, so
-// a nested begin or a define-syntax counts every name in it, and quoted
-// data too. Only a non-hygienic macro could hide a reference; reading the
-// name then finds no binding yet ("undefined variable"), as it always did.
-// Most bodies need nothing here: self-recursive helpers and definitions
-// used only by later ones or by the body's expressions cost no code.
-static bool internal_defines_have_literal_initializers(unsigned exprs,
-                                                       unsigned names,
-                                                       unsigned env)
-{
-    // Each direct define consumes one entry from the leading-definition
-    // scan. A splice or syntax definition falls back to the full analysis.
-    for (; names; names = cdr(names), exprs = cdr(exprs)) {
-        if (!IS_PAIR(exprs))
-            return false;
-        unsigned form = car(exprs);
-        if (!is_internal_define(form, env) || !IS_ATOM(cadr(form)))
-            return false;
-        unsigned init = cddr(form);
-        if (!IS_PAIR(init) || cdr(init) ||
-            IS_PAIR(car(init)) || IS_ATOM(car(init)))
-            return false;
-    }
-    return true;
-}
-
-static void emit_unassigned_prebinds(compile_ctx *cctx, unsigned exprs,
-                                     unsigned names, unsigned env)
-{
-    if (internal_defines_have_literal_initializers(exprs, names, env))
-        return;
-
-    // Collections move cells: everything held across an allocation below
-    // is rooted, loop cursors included.
     GC_GUARD;
-    gc_protect(&exprs);
-    gc_protect(&env);
-    // Own this spine so each step can remove the names just defined and
-    // reverse the survivors without allocating another copy of the list.
-    unsigned later = 0, later_tail = 0;
-    gc_protect(&later);
-    if (!list_append_copy(&later, &later_tail, names, "internal definitions"))
-        return;
-    unsigned emitted = 0, defined = 0, kept = 0, scanned = 0, n = 0;
-    gc_protect(&emitted);
-    gc_protect(&defined); // names the current form defines
-    gc_protect(&kept);
-    gc_protect(&scanned); // the part of the current form that may run early
-    gc_protect(&n);
-    for (; IS_PAIR(exprs) && later; exprs = cdr(exprs)) {
-        unsigned form = car(exprs);
-        unsigned own = is_internal_define(form, env);
-        int64_t own_id = own ? CELL_ID(own) : -1;
-        // The initializer is a lambda: its body runs only once called.
-        bool self_safe =
-            own && (IS_PAIR(cadr(form)) ||
-                    (IS_PAIR(cddr(form)) && !cdr(cddr(form)) &&
-                     form_is_core(car(cddr(form)), ctx.kw_lambda, env)));
-        scanned = own ? cddr(form) : form;
-        defined = 0;
-        if (!own && IS_PAIR(form) && IS_KEYWORD(car(form), ctx.kw_begin) &&
-            !is_keyword_shadowed(CELL_ID(car(form)), env)) {
-            defined = scan_internal_defines(cdr(form), env);
-        }
-        for (n = later; IS_PAIR(n); n = cdr(n)) {
-            int64_t id = CELL_ID(car(n));
-            if ((self_safe && id == own_id) ||
-                atom_list_contains_id(emitted, id) ||
-                !contains_reference(scanned, id))
-                continue;
-            emitted = alloc_cons(car(n), emitted);
-            emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNASSIGNED));
-            emit2(cctx, OP_DEFINE, (unsigned)id);
-        }
-        // The names this form defines are not "later" for the next one.
-        if (own || defined) {
-            kept = 0;
-            for (n = later; n;) {
-                unsigned next = cdr(n);
-                int64_t id = CELL_ID(car(n));
-                if (own ? id != own_id : !atom_list_contains_id(defined, id)) {
-                    cell_set_cdr(n, kept);
-                    kept = n;
-                }
-                n = next;
-            }
-            later = kept;
-        }
+    gc_protect(&body);
+    unsigned outer_names = cctx->body_names;
+    unsigned outer_depth = cctx->body_depth;
+    gc_protect(&outer_names);
+    unsigned outer_slot_next = cctx->let_slot_next;
+    unsigned outer_binding_count = cctx->let_binding_count;
+    unsigned children_start = cctx->code->children_len;
+
+    cctx->body_names = proper_list_silent(body)
+                           ? distinct_atoms(
+                                 scan_internal_defines(body, cctx->env))
+                           : 0;
+    unsigned framed = cctx->body_names, framed_count = 0;
+    gc_protect(&framed);
+    FORLIST(n, framed) { framed_count++; }
+    uint64_t scope = 0;
+    struct let_scope outer_scope = {0, 0};
+    bool in_scope = framed && cctx->let_slots;
+    if (in_scope) {
+        scope = let_scope_enter(cctx, &outer_scope);
+        if (!let_scope_banned(cctx, scope) &&
+            !body_has_define_syntax(body, cctx->env))
+            framed = slot_body_names(cctx, body, framed, &framed_count);
     }
+    unsigned frame_end = 0;
+    if (framed) {
+        for (unsigned i = 0; i < framed_count; i++)
+            emit2(cctx, OP_CONST, code_add_const(cctx->code, CELL_UNASSIGNED));
+        emit_bindenv(cctx, framed, framed_count);
+        frame_end = cctx->code->code_len;
+    }
+    cctx->body_depth = cctx->env_depth;
+
+    compile_result result = compile_begin(body, cctx);
+
+    if (framed)
+        emit_popenv(cctx);
+    if (cctx->body_names)
+        result = dynamic_result();
+    if (in_scope) {
+        // Check the predictions against what was emitted.
+        if (slot_bindings_unsafe(cctx, outer_binding_count, children_start))
+            let_scope_ban(cctx, scope);
+        let_scope_leave(cctx, &outer_scope);
+        cctx->let_binding_count = outer_binding_count;
+        cctx->let_slot_next = outer_slot_next;
+    }
+    cctx->body_names = outer_names;
+    cctx->body_depth = outer_depth;
+    cctx->body_frame_end = frame_end;
+    return result;
+}
+
+// Bind name, defined here, to the value on top of the stack, and pop it: one
+// of the leading definitions of a body has its place already.
+static void emit_definition(compile_ctx *cctx, unsigned name)
+{
+    int64_t id = CELL_ID(name);
+    if (cctx->env_depth != cctx->body_depth ||
+        !atom_list_contains_id(cctx->body_names, id)) {
+        emit2(cctx, OP_DEFINE, id);
+        return;
+    }
+    int slot = find_stack_local_slot(cctx, id);
+    if (slot >= 0)
+        emit2(cctx, OP_LOCAL_SET_VOID, (unsigned)slot);
+    else
+        emit2(cctx, OP_INIT, id);
 }
 
 // Compile sequence of expressions
 static compile_result compile_begin(unsigned exprs, compile_ctx *cctx)
 {
-    // First, before anything can compile a nested body: is this one?
-    bool body_scope = compiling_body_scope;
-    compiling_body_scope = false;
-
     if (!list_length_checked(exprs, NULL, "begin"))
         return emit_syntax_error(cctx, "begin: invalid syntax");
 
@@ -4587,8 +4608,6 @@ static compile_result compile_begin(unsigned exprs, compile_ctx *cctx)
     // this context (see the empty-syntax-binding splice tests).
     GC_GUARD;
     gc_protect(&exprs);
-    unsigned scan_env = cctx->env;
-    gc_protect(&scan_env);
     unsigned internal_defs = scan_internal_defines(exprs, cctx->env);
     gc_protect(&internal_defs);
 
@@ -4641,9 +4660,6 @@ static compile_result compile_begin(unsigned exprs, compile_ctx *cctx)
         defvar(marker, binding, cctx->env);
         gc_unprotect(2);
     }
-
-    if (body_scope && internal_defs)
-        emit_unassigned_prebinds(cctx, exprs, internal_defs, scan_env);
 
     unsigned tail = cctx->tail_levels;
     compile_result result = dynamic_result();
@@ -4743,7 +4759,7 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     compile_lambda(lambda_expr, cctx);
     procedure_name_expr = 0;
     emit(cctx, OP_DUP);
-    emit4(cctx, OP_SET_VOID, CELL_ID(name), IC_UNCACHED, IC_UNCACHED);
+    emit2(cctx, OP_INIT, CELL_ID(name));
     emit2(cctx, OP_CALL, argc);
 
     cctx->env = saved_env;
@@ -5022,9 +5038,7 @@ static compile_result compile_letrec(unsigned expr, compile_ctx *cctx)
         unsigned binding = car(b);
         gc_protect(&binding);
         compile_named_value(cadr(binding), car(binding), cctx);
-        emit4(cctx, OP_SET, CELL_ID(car(binding)), IC_UNCACHED,
-              IC_UNCACHED);
-        emit(cctx, OP_POP); // Discard set! result
+        emit2(cctx, OP_INIT, CELL_ID(car(binding)));
         gc_unprotect(1);
     }
     gc_unprotect(2);
@@ -5400,7 +5414,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         if (!postpone_procedure(lambda_expr, name, cctx))
             compile_named_value(lambda_expr, name, cctx);
         env_note_primitive_define(CELL_ID(name));
-        emit2(cctx, OP_DEFINE, CELL_ID(name));
+        emit_definition(cctx, name);
 
         // Return the name
         emit2(cctx, OP_CONST, code_add_const(cctx->code, name));
@@ -5416,7 +5430,7 @@ static compile_result compile_define(unsigned expr, compile_ctx *cctx)
         // Covers guards for the name compiled before this runs, too: the
         // VM's OP_DEFINE leaves guards alone (env.h).
         env_note_primitive_define(CELL_ID(second));
-        emit2(cctx, OP_DEFINE, CELL_ID(second));
+        emit_definition(cctx, second);
 
         // Return the name
         emit2(cctx, OP_CONST, code_add_const(cctx->code, second));
@@ -5950,7 +5964,6 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     if (in_scope) {
         scope = let_scope_enter(cctx, &outer_scope);
         frameless = !let_scope_banned(cctx, scope) &&
-                    !body_defines_internally(lambda_body, cctx->env) &&
                     !body_has_define_syntax(lambda_body, cctx->env);
     }
     unsigned frame_pos = frameless ? compile_env_length(cctx->env) : 0;
@@ -6079,16 +6092,10 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     if (frameless) {
         bool unsafe = !needs_frame &&
                       code_defines_outside_own_frames(cctx->code,
-                                                      body_code_start);
-        for (unsigned k = saved_binding_count;
-             !unsafe && k < cctx->let_binding_count; k++) {
-            struct let_slot_binding *b = &cctx->let_bindings[k];
-            unsafe = b->assigned ||
-                     children_reach_symbol(cctx->code,
-                                           body_children_start,
-                                           b->var_id);
-        }
-        if (unsafe)
+                                                      body_code_start,
+                                                      cctx->body_frame_end);
+        if (unsafe || slot_bindings_unsafe(cctx, saved_binding_count,
+                                           body_children_start))
             let_scope_ban(cctx, scope);
     }
     if (in_scope)
@@ -6200,16 +6207,14 @@ static bool compile_loop_in_place(unsigned name, unsigned lambda,
     // Check the predictions against what was emitted, as for a let scope:
     // a use of the name other than the calls compiled to jumps looks it up.
     bool unsafe = !fits ||
-                  code_defines_outside_own_frames(cctx->code, loop.start) ||
+                  code_defines_outside_own_frames(cctx->code, loop.start,
+                                                  cctx->body_frame_end) ||
                   instructions_reach_symbol(cctx->code, code_start,
                                             loop.name) ||
-                  children_reach_symbol(cctx->code, children_start, loop.name);
-    for (unsigned k = saved_binding_count;
-         !unsafe && k < cctx->let_binding_count; k++) {
-        const struct let_slot_binding *b = &cctx->let_bindings[k];
-        unsafe = b->assigned ||
-                 children_reach_symbol(cctx->code, children_start, b->var_id);
-    }
+                  children_reach_symbol(cctx->code, children_start,
+                                        loop.name) ||
+                  slot_bindings_unsafe(cctx, saved_binding_count,
+                                       children_start);
     if (unsafe)
         let_scope_ban(cctx, scope);
 

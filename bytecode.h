@@ -79,6 +79,8 @@ enum opcode {
     OP_PUSHENV, // Push new empty frame onto environment
     OP_BINDENV, // Push a frame that is complete: BINDENV names n -> pop n
                 // values, bind them to the names, a constant list
+    OP_INIT,    // Give a variable of the innermost frame its first value:
+                // INIT sym_id -> pop val
     OP_POPENV,  // Pop frame from environment (for let scope exit)
 
     // Multiple values
@@ -566,7 +568,11 @@ typedef struct compile_ctx {
     unsigned char trmc_mode;    // TRMC_MODE_*, 0 when not transforming
     unsigned trmc_slot;         // First accumulator slot
 
-    unsigned env_depth;         // Number of PUSHENV frames since lambda entry
+    unsigned env_depth;         // Number of frames pushed since lambda entry
+    unsigned body_names;        // Names the body being compiled defines, in a
+    unsigned body_depth;        // frame of their own, at this env_depth
+    unsigned body_frame_end;    // Where the instruction to push the frame of
+                                // the body compiled last ends, 0 if none
     unsigned macro_expansion_depth; // Guard against recursive expansion
     // Compile-env frame count at which the stack-local parameter frame sits
     // (the frame count of the lambda's own environment). A name bound in any

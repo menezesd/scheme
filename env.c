@@ -1082,6 +1082,25 @@ bool env_define_local(int64_t var, unsigned aval, unsigned env)
     return true;
 }
 
+bool env_initialize(int64_t var, unsigned aval, unsigned env)
+{
+    if (!IS_PAIR(env) || !IS_PAIR(car(env)))
+        return false;
+    unsigned vars = CELL_CAR(car(env));
+    unsigned vals = CELL_CDR(car(env));
+    for (; IS_PAIR(vars) && IS_PAIR(vals);
+         vars = CELL_CDR(vars), vals = CELL_CDR(vals)) {
+        if (!IS_ATOM(CELL_CAR(vars)) || CELL_ID(CELL_CAR(vars)) != var)
+            continue;
+        // Nothing can have been noted yet about a value there was none of.
+        if (CELL_CAR(vals) != CELL_UNASSIGNED)
+            return false;
+        cell_set_car(vals, aval);
+        return true;
+    }
+    return false;
+}
+
 unsigned defvar_compiled(unsigned var, unsigned aval, unsigned env)
 {
     return define_variable(var, aval, env, true);

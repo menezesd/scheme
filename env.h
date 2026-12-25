@@ -255,6 +255,9 @@ unsigned defvar_compiled(unsigned var, unsigned aval, unsigned env);
 // ENV_DEFINE_LOCAL_CELLS.
 #define ENV_DEFINE_LOCAL_CELLS 3
 bool env_define_local(int64_t var, unsigned aval, unsigned env);
+// Give var, which the innermost frame of env binds, the value aval. False,
+// with nothing done, if it is not bound there or has a value already.
+bool env_initialize(int64_t var, unsigned aval, unsigned env);
 
 // Bind parameters to arguments, supporting variadic (a b . rest) syntax
 unsigned bind_params(unsigned params, unsigned args);

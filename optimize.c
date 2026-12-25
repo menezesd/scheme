@@ -45,6 +45,7 @@ const uint8_t opcode_shapes[OP_COUNT] = {
     [OP_CONST] = 1,
     [OP_DEFINE] = 1,
     [OP_BINDENV] = 2,
+    [OP_INIT] = 1,
     [OP_CLOSURE] = 1,
     [OP_CALL] = 1,
     [OP_TAILCALL] = 1,
@@ -635,6 +636,7 @@ static const char *opcode_names[] = {
     [OP_CALLCC] = "CALLCC",
     [OP_PUSHENV] = "PUSHENV",
     [OP_BINDENV] = "BINDENV",
+    [OP_INIT] = "INIT",
     [OP_POPENV] = "POPENV",
     [OP_CALLWITHVALUES] = "CALLWITHVALUES",
     [OP_CWV_FINISH] = "CWV_FINISH",
@@ -818,6 +820,7 @@ void disassemble(code_object *code, const char *name)
                 printf(" [uncached]");
             break;
         case OP_DEFINE:
+        case OP_INIT:
         case OP_DEFSYNTAX:
             printf(" %s", disassemble_atom_name(code->code[start + 1]));
             break;

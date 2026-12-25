@@ -123,6 +123,7 @@ static bool stack_effect(const code_object *code, const unsigned *instruction,
         return true;
     case OP_POP:
     case OP_DEFINE:
+    case OP_INIT:
     case OP_DEFSYNTAX:
     case OP_SET_VOID:
     case OP_LOCAL_SET_VOID:
@@ -907,6 +908,10 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
     case OP_SET_VOID:
         flush_but(t, 0);
         emit1(t, op == OP_SET ? FAST_SET : FAST_SET_VOID, ip, instruction[1]);
+        break;
+    case OP_INIT:
+        flush_but(t, 0);
+        emit1(t, FAST_INIT, ip, instruction[1]);
         break;
     case OP_DEFINE:
         flush_but(t, 0);

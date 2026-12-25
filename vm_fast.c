@@ -978,6 +978,11 @@ DEFINE:
     sp--;
     ADVANCE(3);
 
+INIT:
+    SLOW_UNLESS(env_initialize(pc[2], sp[-1], env));
+    sp--;
+    ADVANCE(3);
+
 PUSHENV:
     SLOW_UNLESS(nursery_has_room(2));
     env = alloc_cons(alloc_cons(0, 0), env);

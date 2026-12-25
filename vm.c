@@ -2642,6 +2642,16 @@ static unsigned vm_dispatch(vm_state *vm)
             break;
         }
 
+        case OP_INIT: {
+            int64_t sym_id = vm->code->code[vm->ip++];
+            unsigned val = vm_pop(vm);
+            // A continuation captured before can come here again.
+            if (!vm->error && !env_initialize(sym_id, val, vm->env) &&
+                setvar(sym_id, val, vm->env) == TOK_ERROR)
+                VM_ERROR_BREAK(vm, "initialization of an unbound variable");
+            break;
+        }
+
         case OP_DEFINE: {
             int64_t sym_id = vm->code->code[vm->ip++];
             unsigned val = vm_pop(vm);

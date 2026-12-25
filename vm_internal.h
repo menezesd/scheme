@@ -110,6 +110,7 @@
     X(PUSHENV)                                                                 \
     X(BINDENV)          /* constant: names, count */                           \
     X(POPENV)                                                                  \
+    X(INIT)             /* symbol */                                           \
     X(LETREC_MARK)      /* number of bindings */                               \
     X(LETREC_DONE)                                                             \
     X(RESERVE_LOCALS)   /* number of slots */                                  \

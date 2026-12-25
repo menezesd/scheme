@@ -8799,11 +8799,8 @@ TEST(eval_and_compiled_assign_unassigned_variables)
     PASS();
 }
 
-// The compiler binds an internal definition unassigned at the start of its
-// body only when something could read it before the definition runs: an
-// earlier definition mentions it, or its own initializer does outside a
-// lambda that is the whole initializer. The rest cost no code.
-static unsigned compiled_define_count(const char *src)
+// How many instructions of one kind src compiles to.
+static unsigned compiled_op_count(const char *src, unsigned op)
 {
     GC_GUARD;
     unsigned env = default_environment();
@@ -8811,51 +8808,41 @@ static unsigned compiled_define_count(const char *src)
     unsigned expr = read_expr_from_string(src);
     gc_protect(&expr);
     code_object *code = compile_toplevel(expr, env);
-    unsigned count = code ? code_count_opcode(code, OP_DEFINE) : 0xFFFFFFFFu;
+    unsigned count = code ? code_count_opcode(code, op) : 0xFFFFFFFFu;
     gc_sweep_code_objects();
     return count;
 }
 
-TEST(compiled_internal_defines_prebind_only_names_read_early)
+// The names a body defines are bound together, in a frame of their own, and
+// its definitions assign them.
+TEST(compiled_internal_defines_share_a_frame)
 {
-    ASSERT_EQ(compiled_define_count(
-                  "(lambda () (define x 1) (define y \"y\")"
-                  "  (define z #(x y)) (list x y z))"),
-              3);
-    // A literal prefix can still be followed by a forward reference.
-    ASSERT_EQ(compiled_define_count(
-                  "(lambda () (define x 1) (define y z) (define z 3)"
-                  "  (list x y z))"),
-              4);
-    // Helpers used only later, and a self-recursive one: no prebinding.
-    ASSERT_EQ(compiled_define_count(
-                  "(lambda (n) (define (sq x) (* x x)) (define k (+ n 1))"
-                  "  (sq k))"),
-              2);
-    ASSERT_EQ(compiled_define_count(
-                  "(lambda () (define (loop i) (if (= i 0) 0 (loop (- i 1))))"
-                  "  (define r (loop 3)) r)"),
-              2);
-    ASSERT_EQ(compiled_define_count("(lambda () (define f (lambda () (f))) 1)"),
+    static const char *const bodies[] = {
+        "(lambda () (define x 1) (define y z) (define z 3) (list x y z))",
+        "(lambda (n) (define (sq x) (* x x)) (define k (+ n 1)) (sq k))",
+        "(lambda () (begin (define a 1) (define b c)) (define c 3) (f a))",
+        "(lambda () (define a 1) (define a 2) a)",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        ASSERT_EQ(compiled_op_count(bodies[i], OP_DEFINE), 0);
+        ASSERT_EQ(compiled_op_count(bodies[i], OP_BINDENV), 1);
+    }
+    // One after an expression is added to the frame there is.
+    ASSERT_EQ(compiled_op_count("(lambda () (define a 1) (car a)"
+                                "  (define b 2) b)",
+                                OP_DEFINE),
               1);
-    // A forward reference, a self reference outside a lambda, and mutual
-    // recursion each bind one name first.
-    ASSERT_EQ(compiled_define_count("(lambda () (define a b) (define b 2) a)"),
-              3);
-    ASSERT_EQ(compiled_define_count("(lambda () (define a (+ a 1)) a)"), 2);
-    ASSERT_EQ(compiled_define_count(
-                  "(lambda () (define (ev n) (od n)) (define (od n) (ev n))"
-                  "  (ev 1))"),
-              3);
-    // The textual scan sees both names inside the spliced begin and sees
-    // the forward reference in f. Each name is prebound once.
-    ASSERT_EQ(compiled_define_count(
-                  "(lambda () (begin (define a 1) (define b 2))"
-                  "  (define (f) (+ a b later))"
-                  "  (define later 3) (f))"),
-              7);
     // Top-level definitions are globals: nothing is bound ahead of them.
-    ASSERT_EQ(compiled_define_count("(begin (define a b) (define b 2))"), 2);
+    ASSERT_EQ(compiled_op_count("(begin (define a b) (define b 2))",
+                                OP_DEFINE),
+              2);
+    ASSERT_EQ(compiled_op_count("(begin (define a b) (define b 2))",
+                                OP_BINDENV),
+              0);
+    // What no closure captures stays in slots beside such a frame.
+    ASSERT_EQ(compiled_op_count("(lambda (n) (define k (+ n 1)) (* k n))",
+                                OP_RETURN_LOCALS),
+              1);
     PASS();
 }
 
@@ -9525,7 +9512,7 @@ int main(void)
     RUN_TEST(eval_unassigned_variable_read_is_an_error);
     RUN_TEST(compiled_unassigned_variable_read_is_an_error);
     RUN_TEST(eval_and_compiled_assign_unassigned_variables);
-    RUN_TEST(compiled_internal_defines_prebind_only_names_read_early);
+    RUN_TEST(compiled_internal_defines_share_a_frame);
 
     TEST_SUMMARY("evaluator");
 }
