@@ -2048,6 +2048,27 @@ unsigned negate_number(unsigned x)
     }
 }
 
+unsigned store_fraction(bignum *num, bignum *denom)
+{
+    int64_t denom_val;
+    if (bn_to_int64(denom, &denom_val) == 0 && denom_val == 1) {
+        bn_free(denom);
+        return store_integer(num);
+    }
+
+    GC_GUARD;
+    unsigned num_stored = store_integer(num);
+    gc_protect(&num_stored);
+    unsigned denom_stored = store_integer(denom);
+    gc_protect(&denom_stored);
+
+    unsigned p = alloc();
+    CELL_TYPE(p) = BT_RATIONAL;
+    CELL_CAR(p) = num_stored;
+    CELL_CDR(p) = denom_stored;
+    return p;
+}
+
 unsigned normalize_rational_cells(unsigned num_cell, unsigned denom_cell)
 {
     // Protect inputs from GC during allocations
@@ -2102,26 +2123,7 @@ unsigned normalize_rational_cells(unsigned num_cell, unsigned denom_cell)
         return TOK_ERROR;
     }
 
-    // Check if denominator is 1 - return integer
-    int64_t denom_val;
-    if (bn_to_int64(reduced_denom, &denom_val) == 0 && denom_val == 1) {
-        bn_free(reduced_denom);
-        return store_integer(reduced_num);
-    }
-
-    // Store numerator and denominator as cells
-    GC_GUARD;
-    unsigned num_stored = store_integer(reduced_num);
-    gc_protect(&num_stored);
-    unsigned denom_stored = store_integer(reduced_denom);
-    gc_protect(&denom_stored);
-
-    // Create rational cell
-    unsigned p = alloc();
-    CELL_TYPE(p) = BT_RATIONAL;
-    CELL_CAR(p) = num_stored;
-    CELL_CDR(p) = denom_stored;
-    return p;
+    return store_fraction(reduced_num, reduced_denom);
 }
 
 unsigned store_complex(unsigned real_part, unsigned imag_part)

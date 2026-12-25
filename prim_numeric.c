@@ -350,6 +350,189 @@ static unsigned inexact_complex_div_value(unsigned argc, unsigned *argv)
     return make_complex_inexact(real, imag);
 }
 
+// ============================================================================
+// Exact fractions
+// ============================================================================
+
+typedef enum {
+    FRACTION_ADD,
+    FRACTION_SUB,
+    FRACTION_MUL,
+    FRACTION_DIV,
+} fraction_op;
+
+// In lowest terms, with denom > 0.
+typedef struct {
+    bignum *num, *denom;
+} fraction;
+
+static void fraction_free(fraction *f)
+{
+    bn_free(f->num);
+    bn_free(f->denom);
+}
+
+// The fraction x, a well-formed exact real number. False for lack of memory,
+// here and below; f can be freed even so.
+static bool fraction_load(fraction *f, unsigned x)
+{
+    unsigned num, denom;
+    get_rational_cells(x, &num, &denom);
+    f->num = to_bignum(num);
+    f->denom = to_bignum(denom);
+    return f->num && f->denom;
+}
+
+// Replace *slot by value.
+static bool replace(bignum **slot, bignum *value)
+{
+    bn_free(*slot);
+    *slot = value;
+    return value != NULL;
+}
+
+static bool bn_is_one(const bignum *x)
+{
+    return x->len == 1 && x->limbs[0] == 1 && !x->sign;
+}
+
+// Divide *x by divisor, which goes into it.
+static bool divide_out(bignum **x, const bignum *divisor)
+{
+    return bn_is_one(divisor) || replace(x, bn_div(*x, divisor, NULL));
+}
+
+// Divide *x and *y by their greatest common divisor.
+static bool cancel(bignum **x, bignum **y)
+{
+    bignum *divisor = bn_gcd(*x, *y);
+    bool ok = divisor && divide_out(x, divisor) && divide_out(y, divisor);
+    bn_free(divisor);
+    return ok;
+}
+
+// Add x to sum, or subtract it, changing x too. What can cancel is in the
+// greatest common divisor of the denominators, which is quick to find if one
+// of them is small, and there is mostly little of it (Knuth, 4.5.1).
+static bool fraction_add(fraction *sum, fraction *x, bool subtract)
+{
+    bignum *common = bn_gcd(sum->denom, x->denom);
+    bool ok = common && divide_out(&x->denom, common) &&
+              replace(&sum->num, bn_mul(sum->num, x->denom)) &&
+              divide_out(&sum->denom, common) &&
+              replace(&x->num, bn_mul(x->num, sum->denom)) &&
+              (subtract ? bn_sub_ip_checked(sum->num, x->num)
+                        : bn_add_ip_checked(sum->num, x->num)) &&
+              (bn_is_one(common) || cancel(&sum->num, &common)) &&
+              replace(&sum->denom, bn_mul(sum->denom, x->denom)) &&
+              (bn_is_one(common) ||
+               replace(&sum->denom, bn_mul(sum->denom, common)));
+    bn_free(common);
+    return ok;
+}
+
+// Multiply product by x, changing x too.
+static bool fraction_multiply(fraction *product, fraction *x)
+{
+    return cancel(&product->num, &x->denom) &&
+           cancel(&x->num, &product->denom) &&
+           replace(&product->num, bn_mul(product->num, x->num)) &&
+           replace(&product->denom, bn_mul(product->denom, x->denom));
+}
+
+// Turn x, not zero, upside down.
+static void fraction_invert(fraction *x)
+{
+    bignum *num = x->num;
+    x->num = x->denom;
+    x->denom = num;
+    if (bn_sign(num) < 0) {
+        bn_neg_ip(x->num);
+        bn_neg_ip(x->denom);
+    }
+}
+
+// The same operation on fractions of machine words. False if a word does not
+// hold everything, or the answer is an error.
+static bool fold_small_fractions(unsigned argc, unsigned *argv, fraction_op op,
+                                 int64_t *num, int64_t *denom)
+{
+    for (unsigned i = 0; i < argc; i++) {
+        unsigned n_cell, d_cell;
+        int64_t n, d;
+        get_rational_cells(argv[i], &n_cell, &d_cell);
+        if (!exact_int64_value(n_cell, &n) || !exact_int64_value(d_cell, &d))
+            return false;
+        if (op == FRACTION_ADD || op == FRACTION_SUB) {
+            int64_t left, right;
+            if (__builtin_mul_overflow(*num, d, &left) ||
+                __builtin_mul_overflow(n, *denom, &right) ||
+                (op == FRACTION_ADD
+                     ? __builtin_add_overflow(left, right, num)
+                     : __builtin_sub_overflow(left, right, num)))
+                return false;
+        } else {
+            if (op == FRACTION_DIV) {
+                int64_t swapped = n;
+                n = d;
+                d = swapped;
+            }
+            if (d == 0 || __builtin_mul_overflow(*num, n, num))
+                return false;
+        }
+        if (__builtin_mul_overflow(*denom, d, denom))
+            return false;
+    }
+    return true;
+}
+
+// argv[0] op argv[1] op ..., or 0 op or 1 op the only one. All of them are
+// exact reals, checked by the caller.
+static unsigned fold_fractions(unsigned argc, unsigned *argv, fraction_op op,
+                               const char *name)
+{
+    bool additive = op == FRACTION_ADD || op == FRACTION_SUB;
+    // What the first argument itself is combined with, and how.
+    int64_t num = additive ? 0 : 1, denom = 1;
+    unsigned first = argc > 1;
+    if (fold_small_fractions(first, argv, additive ? FRACTION_ADD
+                                                   : FRACTION_MUL,
+                             &num, &denom) &&
+        fold_small_fractions(argc - first, argv + first, op, &num, &denom))
+        return normalize_rational(num, denom);
+
+    fraction result = {NULL, NULL};
+    bool ok;
+    if (first) {
+        ok = fraction_load(&result, argv[0]);
+    } else {
+        result.num = bn_from_int(additive ? 0 : 1);
+        result.denom = bn_from_int(1);
+        ok = result.num && result.denom;
+    }
+    for (unsigned i = first; ok && i < argc; i++) {
+        fraction x;
+        ok = fraction_load(&x, argv[i]);
+        if (ok && op == FRACTION_DIV) {
+            if (bn_is_zero(x.num)) {
+                fraction_free(&x);
+                fraction_free(&result);
+                ERROR_RETURN("Division by zero signalled by /.");
+            }
+            fraction_invert(&x);
+        }
+        ok = ok && (additive ? fraction_add(&result, &x, op == FRACTION_SUB)
+                             : fraction_multiply(&result, &x));
+        fraction_free(&x);
+    }
+    if (!ok) {
+        fraction_free(&result);
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
+    return store_fraction(result.num, result.denom);
+}
+
 unsigned prim_plus(unsigned argc, unsigned *argv)
 {
     GC_GUARD;
@@ -410,32 +593,8 @@ slow_path:;
             sum += to_double(argv[i]);
         return store_inexact(sum);
     }
-    case NUM_RATIONAL: {
-        GC_GUARD;
-        unsigned num = store(0);
-        gc_protect(&num);
-        unsigned denom = store(1);
-        gc_protect(&denom);
-        for (unsigned i = 0; i < argc; i++) {
-            unsigned n, d;
-            get_rational_cells(argv[i], &n, &d);
-            gc_protect(&n);
-            gc_protect(&d);
-            unsigned ad = multiply_cells(num, d);
-            RETURN_IF_ERROR(ad);
-            gc_protect(&ad);
-            unsigned bc = multiply_cells(n, denom);
-            RETURN_IF_ERROR(bc);
-            gc_protect(&bc);
-            num = add_cells(ad, bc);
-            RETURN_IF_ERROR(num);
-            gc_unprotect(2);
-            denom = multiply_cells(denom, d);
-            RETURN_IF_ERROR(denom);
-            gc_unprotect(2);
-        }
-        return normalize_rational_cells(num, denom);
-    }
+    case NUM_RATIONAL:
+        return fold_fractions(argc, argv, FRACTION_ADD, "+");
     case NUM_BIGNUM:
     case NUM_INTEGER: {
         // All-small-integer sums only get here when the fast path overflowed
@@ -694,25 +853,8 @@ slow_path:;
             prod *= to_double(argv[i]);
         return store_inexact(prod);
     }
-    case NUM_RATIONAL: {
-        GC_GUARD;
-        unsigned num = store(1);
-        gc_protect(&num);
-        unsigned denom = store(1);
-        gc_protect(&denom);
-        for (unsigned i = 0; i < argc; i++) {
-            unsigned n, d;
-            get_rational_cells(argv[i], &n, &d);
-            gc_protect(&n);
-            gc_protect(&d);
-            num = multiply_cells(num, n);
-            RETURN_IF_ERROR(num);
-            denom = multiply_cells(denom, d);
-            RETURN_IF_ERROR(denom);
-            gc_unprotect(2);
-        }
-        return normalize_rational_cells(num, denom);
-    }
+    case NUM_RATIONAL:
+        return fold_fractions(argc, argv, FRACTION_MUL, "*");
     case NUM_BIGNUM:
     case NUM_INTEGER: {
         bignum *result = bignum_multiply_args(argc, argv, "*");
@@ -803,39 +945,8 @@ slow_path:;
             res -= to_double(argv[i]);
         return store_inexact(res);
     }
-    case NUM_RATIONAL: {
-        GC_GUARD;
-        unsigned num, denom;
-        get_rational_cells(argv[0], &num, &denom);
-        gc_protect(&num);
-        gc_protect(&denom);
-        if (argc == 1) {
-            unsigned neg_num = negate_number(num);
-            RETURN_IF_ERROR(neg_num);
-            gc_protect(&neg_num);
-            return normalize_rational_cells(neg_num, denom);
-        }
-        for (unsigned i = 1; i < argc; i++) {
-            unsigned n, d;
-            get_rational_cells(argv[i], &n, &d);
-            gc_protect(&n);
-            gc_protect(&d);
-            unsigned ad = multiply_cells(num, d);
-            RETURN_IF_ERROR(ad);
-            gc_protect(&ad);
-            unsigned bc = multiply_cells(n, denom);
-            RETURN_IF_ERROR(bc);
-            gc_protect(&bc);
-            unsigned new_num = subtract_cells(ad, bc);
-            RETURN_IF_ERROR(new_num);
-            gc_unprotect(2);
-            num = new_num;
-            denom = multiply_cells(denom, d);
-            RETURN_IF_ERROR(denom);
-            gc_unprotect(2);
-        }
-        return normalize_rational_cells(num, denom);
-    }
+    case NUM_RATIONAL:
+        return fold_fractions(argc, argv, FRACTION_SUB, "-");
     case NUM_BIGNUM:
     case NUM_INTEGER: {
         // All-small-integer differences only get here when the fast path
@@ -1074,33 +1185,8 @@ slow_path:;
     }
     case NUM_RATIONAL:
     case NUM_BIGNUM:
-    case NUM_INTEGER: {
-        GC_GUARD;
-        unsigned num, denom;
-        get_rational_cells(argv[0], &num, &denom);
-        gc_protect(&num);
-        gc_protect(&denom);
-        if (argc == 1) {
-            if (is_zero_cell(num))
-                ERROR_RETURN("Division by zero signalled by /.");
-            return normalize_rational_cells(denom, num);
-        }
-        for (unsigned i = 1; i < argc; i++) {
-            unsigned n, d;
-            get_rational_cells(argv[i], &n, &d);
-            gc_protect(&n);
-            gc_protect(&d);
-            if (is_zero_cell(n)) {
-                ERROR_RETURN("Division by zero signalled by /.");
-            }
-            num = multiply_cells(num, d);
-            RETURN_IF_ERROR(num);
-            denom = multiply_cells(denom, n);
-            RETURN_IF_ERROR(denom);
-            gc_unprotect(2);
-        }
-        return normalize_rational_cells(num, denom);
-    }
+    case NUM_INTEGER:
+        return fold_fractions(argc, argv, FRACTION_DIV, "/");
     }
     return store(0);
 }
