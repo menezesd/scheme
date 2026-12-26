@@ -861,8 +861,6 @@ static void eval_step(void)
         }
 
         // Not a special form - evaluate function position first
-        // Protect head, arg_exprs, env and cont - use pointer version for GC
-        // safety
         GC_GUARD;
         unsigned arg_exprs = cdr(id);
         if (!list_length_checked(arg_exprs, NULL, "application")) {
@@ -871,11 +869,8 @@ static void eval_step(void)
         }
         gc_protect(&head);
         gc_protect(&head_value);
-        gc_protect(&arg_exprs);
         gc_protect(&env);
-        gc_protect(&cont);
-        unsigned k =
-            make_cont_from_protected(CONT_EVAL_FN, &arg_exprs, &env, &cont);
+        unsigned k = make_cont(CONT_EVAL_FN, arg_exprs, env, cont);
         if (head_value != TOK_ERROR)
             tramp_apply(head_value, k);
         else

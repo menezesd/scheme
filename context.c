@@ -3103,45 +3103,24 @@ bool bytevec_data_well_formed(const bytevec_data *bv)
 unsigned make_cont(enum cont_type type, unsigned data, unsigned env,
                    unsigned next)
 {
-    // Protect ALL values that will be used after allocation
-    GC_GUARD;
-    gc_protect(&data);
-    gc_protect(&env);
-    gc_protect(&next);
-    unsigned type_data = 0, env_next = 0;
-    gc_protect(&type_data);
-    gc_protect(&env_next);
-
-    // Allocate cells - GC may run and update all protected vars
-    type_data = alloc_cons(type, data);
-    env_next = alloc_cons(env, next);
-    unsigned p = alloc();
-
-    // Set up continuation structure
-    CELL_TYPE(p) = BT_CONT;
-    CELL_CAR(p) = type_data;
-    CELL_CDR(p) = env_next;
-    return p;
-}
-
-// GC-safe version: takes pointers to caller's protected variables
-// Caller must have already gc_protect'd these variables
-unsigned make_cont_from_protected(enum cont_type type, unsigned *data_ptr,
-                                  unsigned *env_ptr, unsigned *next_ptr)
-{
-    // Protect intermediate allocations too
-    GC_GUARD;
-    unsigned type_data = 0, env_next = 0;
-    gc_protect(&type_data);
-    gc_protect(&env_next);
-
-    // Allocate cells - GC may run and update all protected vars
-    // Read values AFTER each allocation via pointers
-    type_data = alloc_cons(type, *data_ptr);
-    env_next = alloc_cons(*env_ptr, *next_ptr);
-    unsigned p = alloc();
-
-    // Set up continuation structure
+    // Reserve the entire frame before writing it. If the nursery cannot
+    // accommodate all three cells, any individual allocation may collect.
+    unsigned first = reserve_nursery_cells(3);
+    unsigned type_data, env_next, p;
+    if (first) {
+        type_data = init_cons(first, type, data);
+        env_next = init_cons(first + 1, env, next);
+        p = first + 2;
+    } else {
+        GC_GUARD;
+        gc_protect(&env);
+        gc_protect(&next);
+        type_data = alloc_cons(type, data);
+        gc_protect(&type_data);
+        env_next = alloc_cons(env, next);
+        gc_protect(&env_next);
+        p = alloc();
+    }
     CELL_TYPE(p) = BT_CONT;
     CELL_CAR(p) = type_data;
     CELL_CDR(p) = env_next;

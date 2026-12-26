@@ -458,11 +458,6 @@ void weak_cell_maps_after_gc(bool major);
 unsigned make_cont(enum cont_type type, unsigned data, unsigned env,
                    unsigned next);
 
-// GC-safe version: takes pointers to caller's protected variables
-// Caller must have already gc_protect'd these variables
-unsigned make_cont_from_protected(enum cont_type type, unsigned *data_ptr,
-                                  unsigned *env_ptr, unsigned *next_ptr);
-
 // Continuation accessors
 static inline enum cont_type cont_type(unsigned k)
 {
