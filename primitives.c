@@ -1104,6 +1104,37 @@ static unsigned string_length_value(unsigned str, const char *name)
     return store(len);
 }
 
+// Two different characters can share a leading byte or a continuation
+// byte. Count only complete matches, at the boundary just crossed.
+static unsigned string_match_length(unsigned *argv)
+{
+    const char *a = require_string_ptr(argv[0], "string-length");
+    size_t chars;
+    if (!a || !utf8_count_chars(a, &chars, "string-length"))
+        return TOK_ERROR;
+    const char *b = require_string_ptr(argv[1], "string-length");
+    if (!b || !utf8_count_chars(b, &chars, "string-length"))
+        return TOK_ERROR;
+
+    size_t count = 0;
+    if (IS_FALSE(argv[2])) {
+        while (*a && *a == *b) {
+            a++;
+            b++;
+            count += ((unsigned char)*a & 0xc0) != 0x80;
+        }
+    } else {
+        const char *x = a + scheme_utf8_byte_length(a);
+        const char *y = b + scheme_utf8_byte_length(b);
+        while (x > a && y > b && x[-1] == y[-1]) {
+            x--;
+            y--;
+            count += ((unsigned char)*x & 0xc0) != 0x80;
+        }
+    }
+    return store((int64_t)count);
+}
+
 static unsigned string_ref_value(unsigned str, unsigned index,
                                  const char *name)
 {
@@ -2042,6 +2073,8 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
         return make_char_vector_from_string_range(argv);
     case PSTRSEARCHRANGE:
         return prim_string_search_range(argv);
+    case PSTRMATCHLENGTH:
+        return string_match_length(argv);
     case PSTRAFFIX:
         return prim_string_affix(argv);
     case PVECRANGETOSTR:
@@ -4006,6 +4039,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTR2LIST:
     case PSTRRANGETOVEC:
     case PSTRSEARCHRANGE:
+    case PSTRMATCHLENGTH:
     case PSTRAFFIX:
     case PVECRANGETOSTR:
     case PLIST2STR:

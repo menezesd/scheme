@@ -950,6 +950,7 @@ enum primitive_id {
     PHASHTABLEEMPTYCOPY,
     PREVLIST2VEC,
     PREVLIST2STR,
+    PSTRMATCHLENGTH,
     PRIM_COUNT // Total number of primitives
 };
 

@@ -627,6 +627,13 @@
 (test "string match counts" '(2 3)
       (list (string-match-forward "mirror" "micro")
             (string-match-backward "bulbous" "fractious")))
+(test "match lengths count complete characters at partial byte matches"
+      '(2 2 0 0 3 3)
+      (let ((s (string-slice "x雪😀λy" 1 4)))
+        (list (string-match-forward "雪λ😀" "雪λ😁")
+              (string-match-backward "é雪λ" "ĩ雪λ")
+              (string-match-forward "" s) (string-match-backward s "")
+              (string-match-forward s "雪😀λ!") (string-match-backward "!雪😀λ" s))))
 (test "string-find-first-index validates every input before searching"
       '(#t #f 1)
       (let ((s (string-copy "abc")))

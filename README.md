@@ -46,7 +46,7 @@ make test-lineedit # Drive the REPL's line editor through a pseudo-terminal
 make test-fuzz # Differential fuzzing: random programs must print the same in both engines
 make lint     # GC-safety lint of the C sources (tools/lint_gc.py)
 make test-gcstress # Run a workload under forced collections in both engines
-make test-stdlib # Check that every procedure of the standard library compiles
+make test-stdlib # Compile the library and test wrappers with a rebound apply
 make test-translate # Run test.scm with all bytecode translated for the fast loop, and with none
 make test-diff # Compare semantic probes, in both engines, against MIT Scheme (skipped without mit-scheme)
 make test-sanitize # Run bounded AddressSanitizer/UBSan smoke tests
@@ -73,8 +73,10 @@ VESPER_GC_STRESS=1000 ./vesper myprogram.scm
 touches the nursery, so on its own it barely exercises the semispace flip,
 promotion, or the card-table scan for old-to-young pointers.
 
-`make test-gcstress` runs a small workload at several intervals in both
-engines, and is part of `make test-all`.
+`make test-gcstress` runs two workloads in both engines at several collection
+intervals. `macro_gc_tests.scm` uses a minimal library so a collection can
+land during the first macro expansion. `gc_stress_tests.scm` exercises the
+full library. Both run as part of `make test-all`.
 
 The collectors free the malloc'd payloads of dead strings, vectors, bignums,
 ports and the like from lists of the cells that own one, rather than by
@@ -265,6 +267,11 @@ shares storage with its source, while `substring` makes a copy. When padding
 clips a string, the result is also a slice. The `string-padder` width is measured
 in Unicode 15.1 extended grapheme clusters, which may contain multiple scalar
 values.
+
+Both `string-match-forward` and `string-match-backward` count matching scalar
+values. For example, `(string-match-forward "雪λ😀" "雪λ😁")` returns `2`.
+Search procedures return character indices. `(string-search-all "λλ" "雪λλλ")`
+returns `(1 2)` because overlapping matches count.
 
 ### Weak hash tables
 
@@ -541,6 +548,11 @@ literals.
 (define list-1-x-3 (cut list 1 <> 3))
 (list-1-x-3 2)  ; => (1 2 3)
 
+;; Each <> contributes a required argument. A final <...> accepts the rest.
+(define prepend (cut list 'head <> <...>))
+(procedure-arity prepend)  ; => (1 . #f)
+(prepend 1 2 3)           ; => (head 1 2 3)
+
 ;; cute - non-slot expressions evaluated at definition time
 (define counter 0)
 (define cute-fn (cute cons (begin (set! counter (+ counter 1)) counter) <>))
@@ -719,6 +731,7 @@ bench/run.py --mit                             # and with MIT's interpreter
 bench/run.py --against ../old/vesper hash-pop unicode-scan vector-sort
 bench/run.py --against ../old/vesper duplicates list-sets unicode-index
 bench/run.py --against ../old/vesper char-set record-layout string-edits string-views
+bench/run.py --against ../old/vesper --mit --median string-match string-ranges
 ```
 
 `bench/` holds small programs that each stress one part of the system.
