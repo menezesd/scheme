@@ -1236,15 +1236,26 @@ void gc_report_free_cell_access(unsigned id, const char *accessor)
 }
 #endif
 
+unsigned parse_runtime_count(const char *text, unsigned fallback)
+{
+    if (!text || !*text)
+        return fallback;
+    unsigned value = 0;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9')
+            return fallback;
+        unsigned digit = (unsigned)(*text - '0');
+        if (value > (UINT_MAX - digit) / 10)
+            return fallback;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
 static unsigned read_stress_interval(const char *name)
 {
-    const char *setting = getenv(name);
-    if (!setting || !*setting)
-        return 0;
-    long value = strtol(setting, NULL, 10);
-    if (value <= 0)
-        return 0;
-    return (value > INT_MAX) ? (unsigned)INT_MAX : (unsigned)value;
+    unsigned value = parse_runtime_count(getenv(name), 0);
+    return value > INT_MAX ? INT_MAX : value;
 }
 
 // The end of the nursery alloc() is filling.

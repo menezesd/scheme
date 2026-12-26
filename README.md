@@ -87,6 +87,10 @@ combines with the stress settings above.
 instead of its second. With 1 everything goes through the fast loop, and with
 0 nothing does, which tells a bug there from one in the compiler.
 
+These GC and translation settings take unsigned decimal digits. Empty,
+malformed, and out-of-range values use the defaults of 0 for GC stress
+and verification and 2 for translation.
+
 Building with `-DVESPER_GC_TRAP_FREE_CELLS` additionally aborts the moment a
 reclaimed cell is dereferenced, which points at the stale read rather than the
 corruption it causes later. It is compile-time because `car`/`cdr` are the

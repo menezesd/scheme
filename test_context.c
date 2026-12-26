@@ -6524,6 +6524,22 @@ TEST(vm_rest_call_keeps_captured_environment_during_gc)
     PASS();
 }
 
+TEST(runtime_counts_distinguish_zero_from_invalid_settings)
+{
+    char max[64], overflow[64];
+    snprintf(max, sizeof(max), "%u", UINT_MAX);
+    snprintf(overflow, sizeof(overflow), "%u0", UINT_MAX);
+    ASSERT_EQ(parse_runtime_count(max, 2), UINT_MAX);
+    ASSERT_EQ(parse_runtime_count("0", 2), 0);
+    ASSERT_EQ(parse_runtime_count("0017", 0), 17);
+    const char *invalid[] = {NULL, "", "-1", "1x", " 1", "+1", overflow};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        ASSERT_EQ(parse_runtime_count(invalid[i], 2), 2);
+        ASSERT_EQ(parse_runtime_count(invalid[i], 0), 0);
+    }
+    PASS();
+}
+
 TEST(vm_frame_overflow_does_not_enter_the_callee)
 {
     GC_GUARD;
@@ -9514,6 +9530,7 @@ int main(void)
     RUN_TEST(vm_set_cache_is_retired_by_a_collection);
     RUN_TEST(vm_call_closure_rejects_invalid_bytecode);
     RUN_TEST(vm_rest_call_keeps_captured_environment_during_gc);
+    RUN_TEST(runtime_counts_distinguish_zero_from_invalid_settings);
     RUN_TEST(vm_frame_overflow_does_not_enter_the_callee);
     RUN_TEST(vm_call_closure_loads_arguments_beyond_the_initial_stack);
     RUN_TEST(vm_call_closure_rejects_invalid_parameter_metadata);

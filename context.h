@@ -804,6 +804,9 @@ unsigned maybe_gc(unsigned root, int threshold_percent);
 // Set GC root for automatic collection during alloc
 void set_alloc_gc_root(unsigned *root);
 
+// Parse a decimal environment setting. Missing or invalid values use fallback.
+unsigned parse_runtime_count(const char *text, unsigned fallback);
+
 // Enable VESPER_GC_STRESS=N (collect every N allocations). Called by init_heap.
 void init_gc_stress(void);
 

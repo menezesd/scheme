@@ -47,8 +47,7 @@ unsigned vm_translation_threshold(void)
     static unsigned threshold;
     static bool known;
     if (!known) {
-        const char *text = getenv("VESPER_TRANSLATE_AT");
-        threshold = text ? (unsigned)strtoul(text, NULL, 10) : 2;
+        threshold = parse_runtime_count(getenv("VESPER_TRANSLATE_AT"), 2);
         known = true;
     }
     return threshold;
