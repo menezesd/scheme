@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run bounded sanitizer smoke tests for the Vesper executable."""
 
+import argparse
 import os
+import platform
 import subprocess
 import sys
-import platform
 
 
 def run_case(name, cmd, input_text=None, timeout=20, env=None):
@@ -42,23 +43,18 @@ def run_case(name, cmd, input_text=None, timeout=20, env=None):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("usage: run_sanitize_smoke.py PATH_TO_EXECUTABLE")
-        return 2
-
-    exe = sys.argv[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe")
+    parser.add_argument("--asan", action="store_true",
+                        help="allow a startup timeout on macOS ASan builds")
+    args = parser.parse_args()
+    exe = args.exe
     startup = run_case("sanitizer startup", [exe, "--help"], timeout=5)
-    if startup is None:
-        if platform.system() == "Darwin":
-            print(
-                "SKIP: sanitizer runtime did not reach main within 5s; "
-                "on this macOS toolchain even a minimal ASan binary spins "
-                "during ASan shadow-memory initialization",
-                flush=True,
-            )
-            return 0
+    if startup is None and args.asan and platform.system() == "Darwin":
         print(
-            "SKIP: sanitizer runtime did not start within 5s; build succeeded",
+            "SKIP: sanitizer runtime did not reach main within 5s; "
+            "on this macOS toolchain even a minimal ASan binary spins "
+            "during ASan shadow-memory initialization",
             flush=True,
         )
         return 0
@@ -88,34 +84,33 @@ def main():
         ("continuation odd stack depth 5",
          [exe], "(display (+ 1 2 3 4 5 (call/cc (lambda (k) (k 1)))))\n"),
     ]
-    # Nesting deep enough to exhaust the C stack - more so with sanitizer
-    # frames - in the compiler, the macro expander, the reader and the
-    # writer: each must stop with an error, not overflow.
+    # Run the deep inputs separately so each has its own timeout and a
+    # failure identifies both the operation and the engine.
+    nest = ("(define (nest wrap n) (let loop ((i 0) (acc 1))"
+            " (if (= i n) acc (loop (+ i 1) (wrap acc)))))\n")
     deep = [
-        "(define (nest wrap n) (let loop ((i 0) (acc 1))"
-        " (if (= i n) acc (loop (+ i 1) (wrap acc)))))\n",
-        "(guard (e (#t 'caught)) (eval (nest (lambda (e) (list '+ 1 e))"
-        " 100000) system-global-environment))\n",
-        "(guard (e (#t 'caught)) (eval (nest (lambda (e) (list 'lambda '() e))"
-        " 10000) system-global-environment))\n",
-        "(guard (e (#t 'caught)) (let ((s (call-with-output-string (lambda (p)"
-        " (write (nest list 9999) p))))) (equal? (nest list 9999)"
-        " (read (open-input-string s)))))\n",
-        "(guard (e (#t 'caught)) (read (open-input-string"
-        " (make-string 10000 #\\())))\n",
+        ("application", "(eval (nest (lambda (e) (list '+ 1 e))"
+                        " 100000) system-global-environment)"),
+        ("lambda", "(eval (nest (lambda (e) (list 'lambda '() e))"
+                   " 10000) system-global-environment)"),
+        ("write/read", "(let ((s (call-with-output-string (lambda (p)"
+                       " (write (nest list 9999) p))))) (equal? (nest list 9999)"
+                       " (read (open-input-string s))))"),
+        ("reader", "(read (open-input-string (make-string 10000 #\\()))"),
     ]
-    cases.append(("deep nesting, bytecode", [exe], "".join(deep)))
-    cases.append(("deep nesting, interpreter", [exe, "--interpreter"],
-                  "".join(deep)))
+    for engine, flags in (("bytecode", []), ("interpreter", ["--interpreter"])):
+        for operation, expression in deep:
+            cases.append((f"deep {operation}, {engine}", [exe, *flags],
+                          nest + f"(guard (e (#t 'caught)) {expression})\n"))
 
     ok = True
     for name, cmd, input_text in cases:
         result = run_case(name, cmd, input_text)
         ok = (result is True) and ok
     stress_env = dict(os.environ, VESPER_GC_STRESS="17")
-    for engine, args in (("bytecode", []), ("interpreter", ["--interpreter"])):
+    for engine, flags in (("bytecode", []), ("interpreter", ["--interpreter"])):
         result = run_case(
-            f"{engine} with frequent collections", [exe, *args], "(+ 1 2 3)\n",
+            f"{engine} with frequent collections", [exe, *flags], "(+ 1 2 3)\n",
             env=stress_env,
         )
         ok = (result is True) and ok

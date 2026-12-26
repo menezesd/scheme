@@ -226,7 +226,7 @@ test-stress: $(TARGET)
 
 # Run bounded sanitizer smoke tests
 test-sanitize: sanitize
-	@python3 tools/run_sanitize_smoke.py ./$(SAN_TARGET)
+	@python3 tools/run_sanitize_smoke.py --asan ./$(SAN_TARGET)
 
 # Run bounded UBSan-only smoke tests. Useful on macOS toolchains where ASan
 # can hang before main during sanitizer runtime initialization.
