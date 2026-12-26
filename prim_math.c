@@ -338,19 +338,52 @@ typedef struct {
     const char *name;
 } unary_number_math_entry;
 
-static unsigned apply_unary_number_math(unsigned x, double (*real_func)(double),
-                                        complex_unary_func complex_func,
-                                        const char *name)
+// True if v is the exact integer n. Inexact zero and one are other types.
+static bool is_exact_small_integer(unsigned v, int64_t n)
 {
-    if (!require_number(x, name))
+    int64_t value;
+    return exact_int64_value(v, &value) && value == n;
+}
+
+static unsigned apply_unary_number_math(unsigned x,
+                                        const unary_number_math_entry *op)
+{
+    if (!require_number(x, op->name))
         return TOK_ERROR;
-    if (IS_COMPLEX(x)) {
-        double real, imag;
-        get_complex_parts(x, &real, &imag);
-        double complex result = complex_func(complex_math_arg(real, imag));
-        return make_complex_inexact(creal(result), cimag(result));
+    if (!IS_COMPLEX(x))
+        return store_inexact(op->real_func(to_double(x)));
+
+    double real, imag;
+    get_complex_parts(x, &real, &imag);
+    if (op->id == PEXP && imag == 0.0)
+        return store_inexact_rectangular(exp(real), imag);
+
+    double complex result = op->complex_func(complex_math_arg(real, imag));
+    double re = creal(result), im = cimag(result);
+    // MIT's exponential definitions add conjugates for cos and subtract
+    // them for sin. On the real axis these yield +0i and -0i respectively.
+    if (op->id == PCOS && im == 0.0)
+        im = 0.0;
+    if (op->id == PSIN && imag == 0.0)
+        im = -0.0;
+    if (op->id == PTAN) {
+        // tan is the quotient of the two. On the positive imaginary
+        // axis the sum of opposite signed zeros gives +0 for its real part.
+        if (imag == 0.0)
+            im = -copysign(0.0, cos(real));
+        else if (real == 0.0 && imag > 0.0)
+            re = 0.0;
     }
-    return store_inexact(real_func(to_double(x)));
+
+    // With an exact zero real component, sin(iy) and tan(iy) are purely
+    // imaginary while cos(iy) is real.
+    if (is_exact_small_integer(CELL_CAR(x), 0)) {
+        if (op->id == PCOS)
+            return store_inexact(re);
+        if (op->id == PSIN || op->id == PTAN)
+            return store_complex(MAKE_FIXNUM(0), store_inexact(im));
+    }
+    return store_inexact_rectangular(re, im);
 }
 
 static unsigned atan_value(unsigned y_arg, unsigned x_arg, bool has_x,
@@ -363,10 +396,13 @@ static unsigned atan_value(unsigned y_arg, unsigned x_arg, bool has_x,
         get_complex_parts(y_arg, &real, &imag);
         // Some libm implementations return pi/4 at these poles, where
         // the limiting real component is zero.
-        if (real == 0.0 && fabs(imag) == 1.0)
-            return make_complex_inexact(real, copysign(HUGE_VAL, imag));
-        double complex result = catan(complex_math_arg(real, imag));
-        return make_complex_inexact(creal(result), cimag(result));
+        double complex result = real == 0.0 && fabs(imag) == 1.0
+                                    ? complex_math_arg(real, copysign(HUGE_VAL, imag))
+                                    : catan(complex_math_arg(real, imag));
+        if (is_exact_small_integer(CELL_CAR(y_arg), 0) && fabs(imag) <= 1.0)
+            return store_complex(MAKE_FIXNUM(0), store_inexact(cimag(result)));
+        return store_inexact_rectangular(creal(result),
+                                          imag == 0.0 ? -0.0 : cimag(result));
     }
     if (!require_real(y_arg, name) || (has_x && !require_real(x_arg, name)))
         return TOK_ERROR;
@@ -438,11 +474,13 @@ static bool exact_pow_magnitude(unsigned arg, double y, double *out,
     return true;
 }
 
-// True if v is the exact integer n. Inexact zero and one are other types.
-static bool is_exact_small_integer(unsigned v, int64_t n)
+// On the imaginary units log has an exact zero real component. For
+// log1p, test the components before adding the exact one.
+static bool exact_imaginary_unit(unsigned z, int shift)
 {
-    int64_t value;
-    return exact_int64_value(v, &value) && value == n;
+    int64_t unit;
+    return is_exact_small_integer(CELL_CAR(z), -shift) &&
+           exact_int64_value(CELL_CDR(z), &unit) && (unit == 1 || unit == -1);
 }
 
 static unsigned log_value(unsigned arg, const char *name)
@@ -451,19 +489,12 @@ static unsigned log_value(unsigned arg, const char *name)
         return TOK_ERROR;
 
     if (IS_COMPLEX(arg)) {
-        // MIT retains the exact zero real component for log(+i) and
-        // log(-i). An inexact component must still go through clog.
-        if (is_exact_small_integer(CELL_CAR(arg), 0)) {
-            int64_t unit;
-            if (exact_int64_value(CELL_CDR(arg), &unit) &&
-                (unit == 1 || unit == -1))
-                return store_complex(MAKE_FIXNUM(0),
-                                     store_inexact(unit > 0 ? M_PI / 2 : -M_PI / 2));
-        }
         double real, imag;
         get_complex_parts(arg, &real, &imag);
+        if (exact_imaginary_unit(arg, 0))
+            return store_complex(MAKE_FIXNUM(0), store_inexact(imag * (M_PI / 2)));
         double complex result = clog(complex_math_arg(real, imag));
-        return make_complex_inexact(creal(result), cimag(result));
+        return store_inexact_rectangular(creal(result), cimag(result));
     }
 
     if (is_exact_small_integer(arg, -1))
@@ -475,7 +506,7 @@ static unsigned log_value(unsigned arg, const char *name)
         exact_log_magnitude(arg, &magnitude, &negative))
         return negative ? make_complex_inexact(magnitude, M_PI)
                         : store_inexact(magnitude);
-    if (x < 0 || (x == 0.0 && signbit(x)))
+    if (x < 0)
         return make_complex_inexact(log(-x), M_PI);
     return store_inexact(log(x));
 }
@@ -515,6 +546,8 @@ static unsigned log1p_value(unsigned arg, const char *name)
         return TOK_ERROR;
     if (!IS_COMPLEX(arg)) {
         double x = to_double(arg);
+        if (is_exact_small_integer(arg, -2))
+            return store_complex(MAKE_FIXNUM(0), store_inexact(M_PI));
         if (x < -1.0)
             return make_complex_inexact(log(-(1.0 + x)), M_PI);
         return store_inexact(log1p(x));
@@ -522,8 +555,10 @@ static unsigned log1p_value(unsigned arg, const char *name)
 
     double real, imag;
     get_complex_parts(arg, &real, &imag);
+    if (exact_imaginary_unit(arg, 1))
+        return store_complex(MAKE_FIXNUM(0), store_inexact(imag * (M_PI / 2)));
     double complex result = complex_log1p(real, imag);
-    return make_complex_inexact(creal(result), cimag(result));
+    return store_inexact_rectangular(creal(result), cimag(result));
 }
 
 static unsigned expm1_value(unsigned arg, const char *name)
@@ -535,14 +570,16 @@ static unsigned expm1_value(unsigned arg, const char *name)
 
     double real, imag;
     get_complex_parts(arg, &real, &imag);
+    if (imag == 0.0)
+        return store_inexact_rectangular(expm1(real), imag);
     if (fabs(real) <= 0.5) {
         double half_sine = sin(imag / 2.0);
         double out_real = expm1(real) * cos(imag) - 2.0 * half_sine * half_sine;
         double out_imag = exp(real) * sin(imag);
-        return make_complex_inexact(out_real, out_imag);
+        return store_inexact_rectangular(out_real, out_imag);
     }
     double complex result = cexp(complex_math_arg(real, imag));
-    return make_complex_inexact(creal(result) - 1.0, cimag(result));
+    return store_inexact_rectangular(creal(result) - 1.0, cimag(result));
 }
 
 static unsigned sqrt1pm1_value(unsigned arg, const char *name)
@@ -642,7 +679,14 @@ static unsigned inverse_trig_value(unsigned x, bool is_asin, const char *name)
 
     double complex arg = complex_math_arg(real, imag);
     double complex result = is_asin ? casin(arg) : cacos(arg);
-    return make_complex_inexact(creal(result), cimag(result));
+    double re = creal(result), im = cimag(result);
+    // Match the zero signs of MIT's logarithmic forms on the axes.
+    // Keep libm's branch selection outside the real interval [-1, 1].
+    if (is_asin && real == 0.0 && re == 0.0)
+        re = imag > 0.0 ? -0.0 : 0.0;
+    if (imag == 0.0 && fabs(real) <= 1.0)
+        im = is_asin && real < 0.0 ? 0.0 : -0.0;
+    return store_inexact_rectangular(re, im);
 }
 
 static const unary_number_math_entry unary_number_math_funcs[] = {
@@ -875,22 +919,58 @@ static unsigned inexact_rational_sqrt(const bignum *num, const bignum *den,
     return store_inexact(result);
 }
 
+static bool negative_exact_real(unsigned x)
+{
+    return IS_RATIONAL(x) ? is_negative_number(CELL_CAR(x))
+                          : IS_EXACT_INT(x) && is_negative_number(x);
+}
+
 static unsigned sqrt_value(unsigned arg, const char *name)
 {
     if (!require_number(arg, name))
         return TOK_ERROR;
 
     if (IS_COMPLEX(arg)) {
+        unsigned real = CELL_CAR(arg), imag = CELL_CDR(arg);
+        if (is_zero_number(real) && is_exact(imag) && !is_zero_number(imag)) {
+            // sqrt(iy) = (1 +/- i) sqrt(|y|/2). Divide in the exact
+            // tower so perfect squares and extreme magnitudes survive.
+            GC_GUARD;
+            bool negative = negative_exact_real(imag);
+            unsigned half = binary_div(imag, MAKE_FIXNUM(negative ? -2 : 2));
+            if (half == TOK_ERROR)
+                return TOK_ERROR;
+            gc_protect(&half);
+            unsigned root = sqrt_value(half, name);
+            if (root == TOK_ERROR)
+                return TOK_ERROR;
+            gc_protect(&root);
+            unsigned part = negative ? prim_minus(1, &root) : root;
+            return part == TOK_ERROR ? TOK_ERROR : store_complex(root, part);
+        }
         double a, b;
         get_complex_parts(arg, &a, &b);
+        if (is_zero_number(imag) && negative_exact_real(real)) {
+            GC_GUARD;
+            unsigned root = sqrt_value(real, name);
+            if (root == TOK_ERROR)
+                return TOK_ERROR;
+            unsigned part = CELL_CDR(root);
+            gc_protect(&part);
+            if (signbit(b))
+                part = prim_minus(1, &part);
+            if (part == TOK_ERROR)
+                return TOK_ERROR;
+            unsigned zero = store_inexact(0.0);
+            return store_complex(zero, part);
+        }
+        if (a == 0 && b == 0)
+            return store_inexact_rectangular(a, b);
         double complex result = csqrt(complex_math_arg(a, b));
-        return make_complex_inexact(creal(result), cimag(result));
+        return store_inexact_rectangular(creal(result), cimag(result));
     }
 
-    bool negative_exact = IS_RATIONAL(arg)
-                              ? is_negative_number(CELL_CAR(arg))
-                              : IS_EXACT_INT(arg) && is_negative_number(arg);
-    if (negative_exact) {
+    if (negative_exact_real(arg)) {
         // Negate in the exact tower before finding the magnitude's root.
         // Going through double first can turn a nearby non-square into a
         // square, or overflow a finite bignum whose square root is finite.
@@ -1127,6 +1207,8 @@ static unsigned exact_special_case(unsigned prim_id, unsigned argc,
             break;
         case PSIN:
         case PTAN:
+        case PLOG1P:
+        case PEXPM1:
         case PASIN:
         case PATAN:
             if (is_exact_small_integer(argv[0], 0))
@@ -1173,9 +1255,7 @@ unsigned apply_math_primitive(unsigned prim_id, unsigned argc,
     const unary_number_math_entry *unary_func =
         find_unary_number_math(prim_id);
     if (unary_func) {
-        return apply_unary_number_math(argv[0], unary_func->real_func,
-                                       unary_func->complex_func,
-                                       unary_func->name);
+        return apply_unary_number_math(argv[0], unary_func);
     }
 
     switch (prim_id) {

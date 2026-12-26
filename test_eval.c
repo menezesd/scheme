@@ -3421,9 +3421,12 @@ TEST(eval_complex_transcendentals_avoid_intermediate_overflow)
         "(< (imag-part (asin (make-rectangular 2.0 -0.0))) 0)",
         "(> (imag-part (acos (make-rectangular -2.0 -0.0))) 0)",
         "(< (imag-part (acos (make-rectangular -2.0 0.0))) 0)",
-        "(let ((z (log -0.0)))"
-        "  (and (= (real-part z) -inf.0)"
-        "       (< (abs (- (imag-part z) 3.141592653589793)) 1e-14)))",
+        "(and (real? (log -0.0)) (= (log -0.0) -inf.0))",
+        "(let ((z (log (make-rectangular -0.0 0.0)))"
+        "      (w (log (make-rectangular -0.0 -0.0))))"
+        "  (and (= (real-part z) -inf.0) (= (real-part w) -inf.0)"
+        "       (< (abs (- (imag-part z) 3.141592653589793)) 1e-14)"
+        "       (< (abs (+ (imag-part w) 3.141592653589793)) 1e-14)))",
         "(= (sqrt1pm1 +inf.0) +inf.0)",
         "(< (abs (- (/ (imag-part (sqrt1pm1 1.0+1e-20i))"
         "              3.5355339059327375e-21) 1)) 1e-14)",

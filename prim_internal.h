@@ -258,17 +258,22 @@ static inline unsigned make_complex_result(double real, double imag, bool exact)
     return store_complex(real_part, imag_part);
 }
 
-// Create inexact complex result (convenience for division etc.)
-static inline unsigned make_complex_inexact(double real, double imag)
+// Preserve an explicit inexact zero, including its side of a branch cut.
+static inline unsigned store_inexact_rectangular(double real, double imag)
 {
-    if (imag == 0.0)
-        return store_inexact(real);
     GC_GUARD;
     unsigned real_part = store_inexact(real);
     gc_protect(&real_part);
     unsigned imag_part = store_inexact(imag);
     gc_protect(&imag_part);
     return store_complex(real_part, imag_part);
+}
+
+// Arithmetic operations that simplify a zero imaginary component.
+static inline unsigned make_complex_inexact(double real, double imag)
+{
+    return imag == 0.0 ? store_inexact(real)
+                       : store_inexact_rectangular(real, imag);
 }
 
 // Shared by make-polar and the numeric reader. Preserve exact zero angles

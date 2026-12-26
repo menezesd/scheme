@@ -2522,6 +2522,27 @@
       (map (lambda (z) (exact? (real-part (acos z))))
            (list 2 2.0 3/2 -2 2+0.0i 2-0.0i)))
 
+(test "sqrt preserves exact roots on the imaginary axis"
+      '(1+i 1-i 1/2+1/2i 1/2-1/2i 2-2i #t #t)
+      (list (sqrt +2i) (sqrt -2i) (sqrt +1/2i) (sqrt -1/2i)
+            (sqrt -0.0-8i)
+            (let ((n (expt 2 700)))
+              (= (sqrt (make-rectangular 0 (* 2 n n))) (make-rectangular n n)))
+            (let ((n (/ 1 (expt 2 700))))
+              (= (sqrt (make-rectangular 0 (* -2 n n)))
+                 (make-rectangular n (- n))))))
+(test "complex operations retain signed zero components"
+      '("2.0-0.0i" "0.0-1/2i" "0.0-0.0i" "1.0-0.0i" "0.0+0.0i")
+      (map write-to-string
+           (list (sqrt 4-0.0i) (sqrt -1/4-0.0i) (log 1-0.0i)
+                 (exp 0-0.0i) (expm1 0+0.0i))))
+(test "log1p and expm1 preserve exact zero"
+      '(#t #t #t #t #t)
+      (list (exact? (expm1 0)) (exact? (log1p 0))
+            (exact? (real-part (log1p -2)))
+            (exact? (real-part (log1p -1+i)))
+            (exact? (real-part (log1p -1-i)))))
+
 ; complex number predicates
 (test "finite? complex" #t (finite? (make-rectangular 3 4)))
 (test "infinite? complex" #t (infinite? (make-rectangular (exp 1000) 0)))
