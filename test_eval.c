@@ -15,6 +15,7 @@
 #include "reader.h"
 #include "test_framework.h"
 #include "types.h"
+#include "vm_internal.h"
 #include "writer.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,6 +208,26 @@ static int is_stat_entry(unsigned entry, const char *name)
 // ============================================================================
 // Basic Evaluation Tests
 // ============================================================================
+
+TEST(translate_final_lookup)
+{
+    unsigned symbol = CELL_ID(atom_from_string("terminal-lookup"));
+    code_object *code = code_new();
+    ASSERT(code);
+    // Fill the allocation exactly so sanitizers also check the lookahead.
+    unsigned size = instruction_size(OP_LOOKUP);
+    ASSERT(size == 4 && code->code_cap % size == 0);
+    while (code->code_len < code->code_cap) {
+        code_emit(code, OP_LOOKUP);
+        code_emit(code, symbol);
+        code_emit(code, UINT_MAX);
+        code_emit(code, UINT_MAX);
+    }
+    ASSERT(vm_translate(code));
+    ASSERT(code->fast[code->fast[code->code_len - size]] == FAST_LOOKUP_STEADY);
+    code_free(code);
+    PASS();
+}
 
 TEST(eval_integer)
 {
@@ -9118,6 +9139,7 @@ int main(void)
     init_keywords();
 
     // Basic evaluation
+    RUN_TEST(translate_final_lookup);
     RUN_TEST(eval_integer);
     RUN_TEST(eval_direct_fixnum_expression);
     RUN_TEST(compiled_direct_fixnum_expression);

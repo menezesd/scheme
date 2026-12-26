@@ -883,9 +883,10 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
             emit_slow(t, ip);
             break;
         }
-        unsigned user = code->code[next];
+        // A final lookup must fall through to the slow end-of-code handler.
         if (next < code->code_len && !t->is_target[next] &&
-            (user == OP_CALL || user == OP_TAILCALL)) {
+            (code->code[next] == OP_CALL || code->code[next] == OP_TAILCALL)) {
+            unsigned user = code->code[next];
             unsigned argc = code->code[next + 1];
             next += instruction_size(user);
             emit2(t,
