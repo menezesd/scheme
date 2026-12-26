@@ -359,6 +359,38 @@
            (string=? sibling (vector->string model 1 7)))))
   gen-slice-mutations)
 
+;; Duplicate starts and nested intervals exercise both sides of the view tree.
+;; A vector models the underlying characters independently of byte offsets.
+(check "nested slices agree with the parent after repeated Unicode edits"
+  (lambda (edits)
+    (let* ((parent (make-string 32 #\a))
+           (model (make-vector 32 #\a))
+           (ranges '((0 32) (4 28) (4 7) (4 4) (0 9) (9 12) (7 28)
+                     (7 21) (15 19) (0 2) (31 32) (5 9) (12 16)))
+           (slices (map (lambda (r) (string-slice parent (car r) (cadr r)))
+                        ranges))
+           (nested (string-slice (cadr slices) 3 20)))
+      (let loop ((rest edits))
+        (if (null? rest)
+            (and (string=? parent (vector->string model))
+                 (string=? nested (vector->string model 7 24))
+                 (every (lambda (s r)
+                          (string=? s (vector->string model (car r) (cadr r))))
+                        slices ranges))
+            (let* ((edit (car rest))
+                   (i (car edit))
+                   (ch (cdr edit)))
+              (if (and (<= 7 i) (< i 24))
+                  (string-set! nested (- i 7) ch)
+                  (string-set! parent i ch))
+              (vector-set! model i ch)
+              (loop (cdr rest)))))))
+  (lambda ()
+    (list-tabulate 24
+      (lambda (i)
+        (cons (random-integer 32)
+              (vector-ref '#(#\λ #\雪 #\b #\𝄞) (random-integer 4)))))))
+
 (define (gen-overlapping-string-copy)
   (let* ((count (random-integer 9))
          (limit (+ 1 (- 8 count))))
