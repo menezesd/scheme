@@ -4,6 +4,7 @@
  */
 
 #include "prim_internal.h"
+#include "utf8.h"
 #include "unicode_char_tables.h"
 #include "unicode_grapheme_tables.h"
 #include "unicode_norm_tables.h"
@@ -279,6 +280,118 @@ static unsigned integer_to_char_value(unsigned arg, const char *name)
     return make_char((int)code);
 }
 
+// Break class and independent flags encoded by gen_unicode_grapheme.py.
+enum {
+    GB_CLASS = 7, GB_CONTROL = 1, GB_EXTEND = 2, GB_SPACING = 3, GB_PREPEND = 4,
+    GB_PICTOGRAPHIC = 8, GB_CONSONANT = 16, GB_LINKER = 32, GB_INDIC_EXTEND = 64
+};
+
+static unsigned grapheme_property(uint32_t code)
+{
+    size_t lo = 0, hi = UNICODE_GRAPHEME_RANGE_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (unicode_grapheme_ranges[mid].end < code)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < UNICODE_GRAPHEME_RANGE_COUNT &&
+                   unicode_grapheme_ranges[lo].start <= code
+               ? unicode_grapheme_ranges[lo].property : 0;
+}
+
+enum hangul_class { H_NONE, H_L, H_V, H_T, H_LV, H_LVT };
+
+static enum hangul_class hangul_class(uint32_t c)
+{
+    if (c < 0x1100 || c > 0xD7FB)
+        return H_NONE;
+    if (c <= 0x115F || (c >= 0xA960 && c <= 0xA97C))
+        return H_L;
+    if (c <= 0x11A7 || (c >= 0xD7B0 && c <= 0xD7C6))
+        return H_V;
+    if (c <= 0x11FF || c >= 0xD7CB)
+        return H_T;
+    if (c >= 0xAC00 && c <= 0xD7A3)
+        return (c - 0xAC00) % 28 == 0 ? H_LV : H_LVT;
+    return H_NONE;
+}
+
+static bool hangul_join(enum hangul_class left, enum hangul_class right)
+{
+    return (left == H_L && right != H_NONE && right != H_T) ||
+           ((left == H_LV || left == H_V) && (right == H_V || right == H_T)) ||
+           ((left == H_LVT || left == H_T) && right == H_T);
+}
+
+// Unicode 15.1 extended grapheme boundaries, expressed as character indices.
+// The input bytes stay in place across collections while the string is rooted.
+static unsigned grapheme_boundaries(unsigned input)
+{
+    GC_GUARD;
+    unsigned head = 0, tail = 0;
+    gc_protect(&input);
+    gc_protect(&head);
+    gc_protect(&tail);
+    const char *s = require_string_ptr(input, "%string-grapheme-boundaries");
+    if (!s)
+        return TOK_ERROR;
+
+    enum { NO_CONSONANT, CONSONANT, LINKED } indic = NO_CONSONANT;
+    bool emoji_prefix = false, emoji_zwj = false, odd_regional = false;
+    enum hangul_class previous_hangul = H_NONE;
+    unsigned previous_class = 0;
+    uint32_t previous = 0;
+    size_t bytes = strlen(s), offset = 0;
+    int64_t index = 0;
+    while (offset < bytes) {
+        uint32_t c;
+        const char *error = NULL;
+        if (!scheme_utf8_decode_next(s, bytes, &offset, &c, &error)) {
+            show_error("%%string-grapheme-boundaries: %s", error);
+            return TOK_ERROR;
+        }
+        unsigned flags = grapheme_property(c);
+        unsigned cls = flags & GB_CLASS;
+        if (c == '\r' || c == '\n')
+            cls = GB_CONTROL;
+        enum hangul_class hangul = hangul_class(c);
+        bool regional = c >= 0x1F1E6 && c <= 0x1F1FF;
+        bool zwj = c == 0x200D;
+
+        // CR/LF and controls take precedence over every other join rule.
+        bool join;
+        if (previous_class == GB_CONTROL || cls == GB_CONTROL)
+            join = previous == '\r' && c == '\n';
+        else
+            join = hangul_join(previous_hangul, hangul) ||
+                   cls == GB_EXTEND || cls == GB_SPACING || zwj ||
+                   previous_class == GB_PREPEND ||
+                   (indic == LINKED && (flags & GB_CONSONANT)) ||
+                   (emoji_zwj && (flags & GB_PICTOGRAPHIC)) ||
+                   (regional && odd_regional);
+        if (!index || !join)
+            list_append(&head, &tail, store(index));
+
+        if (flags & GB_CONSONANT)
+            indic = CONSONANT;
+        else if (flags & GB_LINKER)
+            indic = indic == NO_CONSONANT ? NO_CONSONANT : LINKED;
+        else if (!(flags & GB_INDIC_EXTEND))
+            indic = NO_CONSONANT;
+        emoji_zwj = zwj && emoji_prefix;
+        emoji_prefix = (flags & GB_PICTOGRAPHIC) || (cls == GB_EXTEND && emoji_prefix);
+        odd_regional = regional && !odd_regional;
+        previous = c;
+        previous_class = cls;
+        previous_hangul = hangul;
+        index++;
+    }
+    list_append(&head, &tail, store(index));
+    return head;
+}
+
 unsigned apply_char_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
 {
     const char *pred_name = char_predicate_name(prim_id);
@@ -316,23 +429,10 @@ unsigned apply_char_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
         int c;
         if (!expect_char_value(argv[0], &c, "%char-grapheme-property"))
             return TOK_ERROR;
-        uint32_t code = (uint32_t)c;
-        // The generated ranges combine the break class and independent
-        // emoji/Indic flags, so one search supplies all scanner properties.
-        size_t lo = 0, hi = UNICODE_GRAPHEME_RANGE_COUNT;
-        while (lo < hi) {
-            size_t mid = lo + (hi - lo) / 2;
-            if (unicode_grapheme_ranges[mid].end < code)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        unsigned property =
-            lo < UNICODE_GRAPHEME_RANGE_COUNT &&
-                    unicode_grapheme_ranges[lo].start <= code
-                ? unicode_grapheme_ranges[lo].property : 0;
-        return store(property);
+        return store(grapheme_property((uint32_t)c));
     }
+    case PSTRGRAPHEMEBOUNDARIES:
+        return grapheme_boundaries(argv[0]);
     case PCHARCOMBINING: {
         int c;
         if (!expect_char_value(argv[0], &c, "%char-combining?"))

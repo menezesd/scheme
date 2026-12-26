@@ -6100,6 +6100,13 @@
       (list ((string-padder 'fill-with "é") "x" 3)
             ((string-padder) "éx" 2)
             ((string-padder 'where 'trailing 'fill-with "é") "x" 3)))
+(test "string-padder clips long slices at character boundaries"
+      '("é👩‍💻" "👩‍💻🇺🇸" "")
+      (let* ((str (string-append "λ" (repeat-string "é👩‍💻🇺🇸" 500) "ø"))
+             (view (string-slice str 1 (- (string-length str) 1))))
+        (list ((string-padder 'where 'trailing) view 2)
+              ((string-padder) view 2)
+              ((string-padder) "" 0))))
 (test "string-padder handles extended graphemes"
       '("☝️☝️x" "👩‍💻👩‍💻x" "🇺🇸🇺🇸x" "👩‍💻x")
       (list ((string-padder 'fill-with "☝️") "x" 3)

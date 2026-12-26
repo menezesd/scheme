@@ -445,6 +445,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     // Bound only while the standard library loads (main.c)
     [PUNICODEASSIGNED] = PRIM("%unicode-assigned?", 1, 1, BOOTSTRAP),
     [PCHARCOMBINING] = PRIM("%char-combining?", 1, 1, BOOTSTRAP),
+    [PSTRGRAPHEMEBOUNDARIES] = PRIM("%string-grapheme-boundaries", 1, 1, BOOTSTRAP),
     [PCHARGRAPHEME] = PRIM("%char-grapheme-property", 1, 1, BOOTSTRAP),
     [PUNICODEPUNCTUATION] = PRIM("%unicode-punctuation?", 1, 1, BOOTSTRAP),
     [PUNICODESYMBOL] = PRIM("%unicode-symbol?", 1, 1, BOOTSTRAP),

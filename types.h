@@ -839,6 +839,7 @@ enum primitive_id {
     PUTF8TOSTRING,
     PRAISENOW, // raise dispatcher (handled specially by vm.c / eval.c)
     PCHARCOMBINING,
+    PSTRGRAPHEMEBOUNDARIES,
     PCHARGRAPHEME,
     PUNICODEASSIGNED,
     PUNICODEPUNCTUATION,

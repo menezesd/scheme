@@ -4039,6 +4039,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PCHARUPPER:
     case PCHARLOWER:
     case PCHARCOMBINING:
+    case PSTRGRAPHEMEBOUNDARIES:
     case PCHARGRAPHEME:
     case PUNICODEASSIGNED:
     case PUNICODEPUNCTUATION:
