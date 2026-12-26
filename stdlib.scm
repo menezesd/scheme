@@ -2960,8 +2960,13 @@
         (filter (lambda (y) (not (eq x y)))
                 (%require-proper-list "delete" lst)))))
 
-; delete-duplicates - remove duplicate elements
-(define %delete-duplicates-equal? equal?)
+; Use a membership table only for the built-in predicates. Other
+; comparators can be asymmetric and can observe the order of calls.
+(define (%list-table-maker cmp)
+  (cond ((eq? cmp eq?) make-strong-eq-hash-table)
+        ((eq? cmp eqv?) make-strong-eqv-hash-table)
+        ((eq? cmp equal?) make-equal-hash-table)
+        (else #f)))
 
 (define (delete-duplicates lst . maybe-eq)
   (if (> (length maybe-eq) 1)
@@ -2970,13 +2975,12 @@
       '()
       (begin
         (%require-proper-list "delete-duplicates" lst)
-        (let ((eq (%require-procedure
-                   "delete-duplicates"
-                   (if (null? maybe-eq) equal? (car maybe-eq)))))
-          (if (eq? eq %delete-duplicates-equal?)
-              ; Built-in equal? is pure, so a table avoids comparing each
-              ; element against every earlier one. Preserve the first object.
-              (let ((table (make-equal-hash-table)))
+        (let* ((eq (%require-procedure
+                    "delete-duplicates"
+                    (if (null? maybe-eq) equal? (car maybe-eq))))
+               (make-table (%list-table-maker eq)))
+          (if make-table
+              (let ((table (make-table)))
                 (let loop ((rest lst) (seen '()))
                   (if (null? rest)
                       (reverse seen)
@@ -3398,12 +3402,15 @@
       '()
       (begin
         (%require-proper-list "delete-duplicates!" lst)
-        (let ((eq (%require-procedure
-                   "delete-duplicates!"
-                   (if (null? maybe-eq) equal? (car maybe-eq)))))
-          (if (and (eq? eq %delete-duplicates-equal?)
-                   (%delete-duplicates-stable-keys? lst))
-              (let ((table (make-equal-hash-table)) (end (length lst)))
+        (let* ((eq (%require-procedure
+                    "delete-duplicates!"
+                    (if (null? maybe-eq) equal? (car maybe-eq))))
+               (make-table (%list-table-maker eq)))
+          ; Rewiring pairs can change structural equality, but never
+          ; changes the identity of a key compared by eq? or eqv?.
+          (if (and make-table
+                   (or (not (eq? eq equal?)) (%delete-duplicates-stable-keys? lst)))
+              (let ((table (make-table)) (end (length lst)))
                 ; A duplicate is removed during the pass for its first
                 ; occurrence. Record that pass for each pair; survivors use
                 ; END, after all removal passes. Traverse right-to-left to
