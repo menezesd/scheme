@@ -615,6 +615,14 @@ unsigned atom_from_string(const char *s);
 // List Utilities
 // ============================================================================
 
+// Brent's cycle detector moves its checkpoint after 1, 3, 7, ... steps.
+// These counts have only one-bits below their highest set bit. Adding one
+// clears them all. Call after advancing and checking for a cycle.
+static inline bool list_checkpoint_due(unsigned steps)
+{
+    return (steps & (steps + 1u)) == 0;
+}
+
 // Count list length
 unsigned list_length(unsigned lst);
 

@@ -1970,9 +1970,13 @@ TEST(pair_chain_validation_preserves_lengths_and_finds_offset_cycles)
     gc_protect(&tail);
     unsigned list = tail;
     gc_protect(&list);
-    for (unsigned i = 1; i < 129; i++)
-        list = alloc_cons(0, list);
     unsigned length;
+    // Stop before, at and after checkpoints as well as cycling through them.
+    for (unsigned i = 1; i < 129; i++) {
+        ASSERT(list_length_checked(list, &length, "test"));
+        ASSERT_EQ(length, i);
+        list = alloc_cons(0, list);
+    }
     ASSERT(list_length_checked(list, &length, "test"));
     ASSERT_EQ(length, 129);
     ASSERT(proper_list_silent(list));

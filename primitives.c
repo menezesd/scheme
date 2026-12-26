@@ -607,7 +607,7 @@ static unsigned make_char_vector_from_string_range(unsigned *argv)
 
 static unsigned make_string_from_char_list(unsigned lst, const char *name)
 {
-    unsigned count = 0, checkpoint = lst, checkpoint_end = 1;
+    unsigned count = 0, checkpoint = lst;
     size_t total = 0;
     const char *encoding_error = NULL;
     bool non_character = false;
@@ -632,10 +632,8 @@ static unsigned make_string_from_char_list(unsigned lst, const char *name)
             show_error("%s: circular list", name);
             return TOK_ERROR;
         }
-        if (++count == checkpoint_end) {
+        if (list_checkpoint_due(++count))
             checkpoint = it;
-            checkpoint_end = 2 * checkpoint_end + 1;
-        }
     }
     // Preserve the precedence of shape, element-type, and encoding errors,
     // in MIT's words: it measures the list with length first.

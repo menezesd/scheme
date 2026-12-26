@@ -3302,17 +3302,14 @@ static bool walk_pair_chain(unsigned lst, unsigned *tail_out,
     // Brent's cycle detection follows one cdr per step. The checkpoint
     // stays fixed for windows of 1, 2, 4, ... steps.
     unsigned checkpoint = lst;
-    unsigned checkpoint_end = 1;
     unsigned len = 0, last = 0;
     while (IS_PAIR(lst)) {
         last = lst;
         lst = cdr(lst);
         if (lst == checkpoint)
             return false;
-        if (++len == checkpoint_end) {
+        if (list_checkpoint_due(++len))
             checkpoint = lst;
-            checkpoint_end = 2 * checkpoint_end + 1;
-        }
     }
     if (last_out)
         *last_out = last;

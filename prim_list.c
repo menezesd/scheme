@@ -173,21 +173,17 @@ unsigned prim_sort_fixnums(unsigned argc, unsigned *argv)
     unsigned count = 0;
     // Brent's cycle check shares the validation traversal and uses no
     // allocation; malformed and cyclic inputs both take the fallback.
-    unsigned checkpoint = argv[0], distance = 0, stride = 1;
+    unsigned checkpoint = argv[0];
     for (unsigned p = argv[0]; p;) {
         int64_t value;
         if (!IS_PAIR(p) || !exact_int64_value(car(p), &value) ||
             !FITS_FIXNUM(value) || ++count > 100000000u)
             return CELL_ATOM_FALSE;
         p = cdr(p);
-        distance++;
-        if (p && p == checkpoint)
+        if (p == checkpoint)
             return CELL_ATOM_FALSE;
-        if (distance == stride) {
+        if (list_checkpoint_due(count))
             checkpoint = p;
-            stride *= 2;
-            distance = 0;
-        }
     }
     if (count == 0)
         return 0;
@@ -488,7 +484,7 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
 {
     kind = effective_match(kind, key);
     unsigned checkpoint = lst;
-    unsigned steps = 0, limit = 1;
+    unsigned steps = 0;
     while (IS_PAIR(lst)) {
         unsigned x = car(lst);
         if (assoc) {
@@ -507,11 +503,8 @@ static unsigned list_search(unsigned key, unsigned lst, match_kind kind,
             show_error("%s: circular list", name);
             return TOK_ERROR;
         }
-        if (++steps == limit) {
+        if (list_checkpoint_due(++steps))
             checkpoint = lst;
-            limit <<= 1;
-            steps = 0;
-        }
     }
     if (lst) {
         error_wrong_type(lst, 0, name); // the improper tail, as MIT reports
