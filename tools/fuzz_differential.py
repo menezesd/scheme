@@ -781,6 +781,10 @@ class Gen:
         for _ in range(n):
             t = self.r.choice(PRINTABLE[:4] + [ILIST, STR])
             name = self.fresh()
+            # A nested initializer can evict an earlier binder from recent.
+            # Parallel let requires distinct names even then (unlike let*).
+            while any(name == bound for bound, _ in binds):
+                name = self.fresh()
             binds.append([name, self.gen(t, env, b)])
             e2 = self.bind(e2, name, t)
         body = [self.gen(ty, e2, b)]
