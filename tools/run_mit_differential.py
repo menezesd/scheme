@@ -401,6 +401,8 @@ PROBES = [
     "(assoc 2.0 '((1 a) (2 b)))",
     "(member 2.0 '(1 2 3))",
     "(assoc \"a\" '((\"a\" . 1)))",
+    '(list (string-match-forward "雪λ😀" "雪λ😁") (string-match-backward "é雪λ" "ĩ雪λ"))',
+    '(list (string-find-next-char-ci "😀ΣςKſẞß" #\\k 1) (string-find-previous-char-ci "😀ΣςKſẞß" #\\σ 0 3))',
     "(substring \"hello\" 1 3)",
     "(string-copy \"hello\" 1)",
     "(string-append \"a\" \"b\" \"c\")",

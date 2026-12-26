@@ -951,6 +951,7 @@ enum primitive_id {
     PREVLIST2VEC,
     PREVLIST2STR,
     PSTRMATCHLENGTH,
+    PSTRFINDCHARCI,
     PRIM_COUNT // Total number of primitives
 };
 

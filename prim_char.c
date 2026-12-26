@@ -92,6 +92,8 @@ static bool lookup_full_mapping(const unicode_full_case_entry *entries,
 
 uint32_t unicode_simple_foldcase(uint32_t code)
 {
+    if (code < 0x80)
+        return code >= 'A' && code <= 'Z' ? code + ('a' - 'A') : code;
     return lookup_simple_mapping(unicode_simple_fold_table,
                                  UNICODE_SIMPLE_FOLD_COUNT, code);
 }

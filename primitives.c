@@ -1104,6 +1104,48 @@ static unsigned string_length_value(unsigned str, const char *name)
     return store(len);
 }
 
+// Use char-ci=?'s simple fold. Folding the entire string can expand a
+// character and would change both the matches and their indices.
+static unsigned string_find_char_ci(unsigned *argv)
+{
+    const char *name = "%string-find-char-ci";
+    const char *s = require_string_ptr(argv[0], name);
+    int target;
+    int64_t start, end;
+    size_t first, last;
+    if (!s || !expect_char_value(argv[1], &target, name) ||
+        !expect_nonneg_int64(argv[2], &start, name) ||
+        !expect_nonneg_int64(argv[3], &end, name) ||
+        !utf8_range_offsets(s, start, end, &first, &last, name))
+        return TOK_ERROR;
+
+    uint32_t folded = unicode_simple_foldcase((uint32_t)target);
+    bool backward = !IS_FALSE(argv[4]);
+    while (first < last) {
+        size_t pos = first;
+        if (backward) {
+            // The range is validated. Skip only continuation bytes.
+            pos = last - 1;
+            while (pos > first && ((unsigned char)s[pos] & 0xc0) == 0x80)
+                pos--;
+        }
+        size_t next = pos;
+        int ch;
+        if (!utf8_decode_next(s, last, &next, &ch, name))
+            return TOK_ERROR;
+        if (unicode_simple_foldcase((uint32_t)ch) == folded)
+            return store(backward ? end - 1 : start);
+        if (backward) {
+            last = pos;
+            end--;
+        } else {
+            first = next;
+            start++;
+        }
+    }
+    return ctx.atom_false;
+}
+
 // Two different characters can share a leading byte or a continuation
 // byte. Count only complete matches, at the boundary just crossed.
 static unsigned string_match_length(unsigned *argv)
@@ -2073,6 +2115,8 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
         return make_char_vector_from_string_range(argv);
     case PSTRSEARCHRANGE:
         return prim_string_search_range(argv);
+    case PSTRFINDCHARCI:
+        return string_find_char_ci(argv);
     case PSTRMATCHLENGTH:
         return string_match_length(argv);
     case PSTRAFFIX:
@@ -4039,6 +4083,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTR2LIST:
     case PSTRRANGETOVEC:
     case PSTRSEARCHRANGE:
+    case PSTRFINDCHARCI:
     case PSTRMATCHLENGTH:
     case PSTRAFFIX:
     case PVECRANGETOSTR:
