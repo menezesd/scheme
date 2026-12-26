@@ -113,24 +113,27 @@ distclean: clean
 run: $(TARGET)
 	./$(TARGET)
 
-# Run Scheme tests
-# Require a successful process exit and the suite's success marker.
-test: $(TARGET)
+# Require both a successful process exit and the suite's success marker.
+test test-interpreter: $(TARGET)
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
-	./$(TARGET) < test.scm >"$$tmp" 2>&1; rc=$$?; \
-	grep -E '(^===|PASS|FAIL|^Tests:|passed|FAILED)' "$$tmp"; \
-	grep -q '^All tests passed!' "$$tmp" || rc=1; \
-	rm -f "$$tmp"; exit $$rc
+	trap 'rm -f "$$tmp"' EXIT; \
+	./$(TARGET) $(if $(filter test-interpreter,$@),--interpreter) < test.scm >"$$tmp" 2>&1; rc=$$?; \
+	grep -E '(^===|PASS|FAIL|^Tests:|passed)' "$$tmp"; \
+	[ $$rc -eq 0 ] && grep -qx 'All tests passed!' "$$tmp"
 
 # The same tests with all bytecode translated for the fast loop from its first
 # run (vm_translate.c), and with none.
 test-translate: $(TARGET)
-	@for at in 1 0; do \
-		out=$$(VESPER_TRANSLATE_AT=$$at ./$(TARGET) < test.scm 2>&1); \
-		case "$$out" in \
-		*"All tests passed!"*) echo "VESPER_TRANSLATE_AT=$$at ok" ;; \
-		*) echo "$$out" | grep -E '(FAIL|^Tests:)'; exit 1 ;; \
-		esac; \
+	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	for at in 1 0; do \
+		if VESPER_TRANSLATE_AT=$$at ./$(TARGET) < test.scm >"$$tmp" 2>&1 && \
+		   grep -qx 'All tests passed!' "$$tmp"; then \
+			echo "VESPER_TRANSLATE_AT=$$at ok"; \
+		else \
+			echo "VESPER_TRANSLATE_AT=$$at failed"; \
+			grep 'FAIL' "$$tmp"; tail -n 20 "$$tmp"; exit 1; \
+		fi; \
 	done
 
 # The procedures of the standard library are compiled when first called, or
@@ -138,7 +141,7 @@ test-translate: $(TARGET)
 test-stdlib: $(TARGET)
 	@out=$$(echo "(eval '(define x 'compiled) system-global-environment)" \
 	             "(display (eval 'x system-global-environment))" | \
-	        ./$(TARGET) /dev/stdin 2>&1); \
+	        ./$(TARGET) /dev/stdin 2>&1) || { echo "$$out"; exit 1; }; \
 	if [ "$$out" = compiled ]; then echo "stdlib compiles ok"; \
 	else echo "$$out"; exit 1; fi
 	@# Assigning apply in the library excludes it from primitive integration.
@@ -159,13 +162,6 @@ test-stdlib: $(TARGET)
 			echo "stdlib with unintegrated apply $$mode failed: $$out"; exit 1; \
 		fi; \
 	done
-
-test-interpreter: $(TARGET)
-	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-test.XXXXXX") || exit 1; \
-	./$(TARGET) --interpreter < test.scm >"$$tmp" 2>&1; rc=$$?; \
-	grep -E '(^===|PASS|FAIL|^Tests:|passed|FAILED)' "$$tmp"; \
-	grep -q '^All tests passed!' "$$tmp" || rc=1; \
-	rm -f "$$tmp"; exit $$rc
 
 # C unit tests
 TEST_SRCS = test_bignum.c test_reader.c test_context.c test_macros.c test_eval.c test_pattern.c test_unicode_norm.c test_unicode_case.c
