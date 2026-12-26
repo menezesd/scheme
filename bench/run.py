@@ -1,47 +1,64 @@
 #!/usr/bin/env python3
-"""Time the programs in bench/ and check that they print what MIT Scheme does.
+"""Time Scheme benchmarks and check stdout on every trial.
 
-    bench/run.py [--vesper PATH] [--against PATH] [--mit] [-n RUNS] [NAME ...]
-
-Each program runs RUNS times and the run that took the least processor time
-counts (what else the machine is doing affects that less than elapsed time);
-what a script that does nothing takes is listed as "startup" and is not
-subtracted.
---against names another vesper binary (a build of an earlier commit, say) and
-adds a column with the speedup over it; the two take turns, so that a change
-in the machine's speed affects both alike. --mit also times one run of each under
-mit-scheme's interpreter and reports any program whose output differs.
+Times are child CPU milliseconds. Startup is measured separately and
+excluded from totals. Comparisons alternate the two Vesper builds.
 """
 import argparse
 import math
 import pathlib
 import resource
 import shutil
+import statistics
 import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 
 
-def run_once(command):
+def run_once(command, timeout, label):
+    context = f"{label} ({' '.join(map(str, command))})"
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    done = subprocess.run(command, stdin=subprocess.DEVNULL,
-                          capture_output=True)
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        detail = (exc.stderr or b"").decode(errors="replace")
+        sys.exit(f"{context} timed out after {timeout:g}s\n{detail}".rstrip())
+    except OSError as exc:
+        sys.exit(f"{context}: {exc}")
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     seconds = (after.ru_utime - before.ru_utime
                + after.ru_stime - before.ru_stime)
     if done.returncode != 0:
-        sys.exit(f"{' '.join(map(str, command))} exited with "
-                 f"{done.returncode}:\n{done.stdout.decode()}"
-                 f"{done.stderr.decode()}")
-    return seconds, done.stdout.decode()
+        sys.exit(f"{context} exited with {done.returncode}:\n"
+                 f"{done.stdout.decode(errors='replace')}"
+                 f"{done.stderr.decode(errors='replace')}")
+    try:
+        return seconds, done.stdout.decode()
+    except UnicodeDecodeError as exc:
+        sys.exit(f"{context}: invalid UTF-8 on stdout: {exc}")
 
 
-def best_of(runs, *commands):
-    """The fastest time and the output of each command, run by turns."""
-    results = [[run_once(command) for command in commands]
-               for _ in range(runs)]
-    return [min(column) for column in zip(*results)]
+def measure(name, commands, runs, timeout):
+    """Alternate builds and validate each result before selecting any time."""
+    samples = [[] for command in commands]
+    expected = None
+    for trial in range(1, runs + 1):
+        for index, command in enumerate(commands):
+            build = "against" if index else "vesper"
+            label = f"{name}: {build} trial {trial}"
+            seconds, output = run_once(command, timeout, label)
+            if expected is None:
+                expected = output
+            elif output != expected:
+                sys.exit(f"{label}: output differs from vesper trial 1")
+            samples[index].append(seconds)
+    return samples, expected
+
+
+def spread(samples):
+    return f" [{min(samples) * 1000:7.1f}, {max(samples) * 1000:7.1f}]"
 
 
 def main():
@@ -51,10 +68,21 @@ def main():
     parser.add_argument("--vesper", default=HERE.parent / "vesper")
     parser.add_argument("--interpreter", action="store_true",
                         help="use vesper's CPS interpreter")
-    parser.add_argument("--mit", action="store_true")
+    parser.add_argument("--mit", action="store_true",
+                        help="time and check one MIT Scheme run per benchmark")
+    parser.add_argument("--timeout", type=float, default=120, metavar="SECONDS",
+                        help="wall time limit per invocation (default 120)")
+    parser.add_argument("--median", action="store_true",
+                        help="use median CPU time instead of minimum")
+    parser.add_argument("--spread", action="store_true",
+                        help="show [min, max] CPU milliseconds per build")
     parser.add_argument("-n", "--runs", type=int, default=3)
     parser.add_argument("--against", metavar="PATH")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and positive")
 
     programs = sorted(HERE.glob("*.scm"))
     if args.names:
@@ -68,39 +96,51 @@ def main():
         sys.exit("mit-scheme not found")
     flags = ["--interpreter"] if args.interpreter else []
     before = args.against
-    total, ratios, wrong = 0, [], []
-    print(f"{'':10} {'ms':>8}" + (f" {'before':>8} {'speedup':>8}" if before else "")
-          + (f" {'MIT':>8}" if mit else ""))
+    total, ratios = 0, []
+    select = statistics.median if args.median else min
+    heading = "median ms" if args.median else "ms"
+    width = max(8, len(heading))
+    interval = " [    min,     max]" if args.spread else ""
+    header = f"{'':10} {heading:>{width}}{interval}"
+    if before:
+        header += f" {'before':>8}{interval} {'speedup':>8}"
+    print(header + (f" {'MIT':>8}" if mit else ""))
+    binaries = [args.vesper] + ([before] if before else [])
     for program in [None] + programs:
         name = program.stem if program else "startup"
-        binaries = [args.vesper] + ([before] if before else [])
-        (seconds, output), *other = best_of(
-            args.runs,
-            *([binary, *flags, program or "/dev/null"] for binary in binaries))
-        line = f"{name:10} {seconds * 1000:8.1f}"
+        commands = [[binary, *flags, program or "/dev/null"] for binary in binaries]
+        samples, output = measure(name, commands, args.runs, args.timeout)
+        seconds = select(samples[0])
+        line = f"{name:10} {seconds * 1000:{width}.1f}"
+        if args.spread:
+            line += spread(samples[0])
         if before:
-            (old_seconds, old_output), = other
-            line += f" {old_seconds * 1000:8.1f} {old_seconds / seconds:7.2f}x"
-            if program:
-                ratios.append(old_seconds / seconds)
-                if old_output != output:
-                    line += "  output changed"
-                    wrong.append(name)
+            old_seconds = select(samples[1])
+            line += f" {old_seconds * 1000:8.1f}"
+            if args.spread:
+                line += spread(samples[1])
+            if seconds > 0 and old_seconds > 0:
+                ratio = old_seconds / seconds
+                line += f" {ratio:7.2f}x"
+                if program:
+                    ratios.append(ratio)
+            else:
+                line += f" {'n/a':>8}"
         if mit:
             command = [mit, "--quiet", "--no-init-file"]
             command += (["--load", program] if program else []) + ["--eval", "(exit)"]
-            mit_seconds, mit_output = run_once(command)
+            mit_seconds, mit_output = run_once(command, args.timeout,
+                                               f"{name}: MIT trial 1")
+            if mit_output.split() != output.split():
+                sys.exit(f"{name}: MIT trial 1: output differs from vesper trial 1")
             line += f" {mit_seconds * 1000:8.1f}"
-            if program and mit_output.split() != output.split():
-                line += "  output differs"
-                wrong.append(name)
         print(line, flush=True)
         total += seconds if program else 0
-    print(f"{'total':10} {total * 1000:8.1f}")
+    print(f"{'total':10} {total * 1000:{width}.1f}")
     if ratios:
         mean = math.exp(sum(map(math.log, ratios)) / len(ratios))
         print(f"geometric mean speedup {mean:.2f}x")
-    return 1 if wrong else 0
+    return 0
 
 
 if __name__ == "__main__":

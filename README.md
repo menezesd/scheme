@@ -707,6 +707,8 @@ Runs eight test suites:
 
 ```bash
 make bench
+bench/run.py -n 5 --median --spread --timeout 60 fib sort
+python3 -m unittest bench.test_run              # test the runner without building Vesper
 bench/run.py --against ../old/vesper fib sort  # compare two builds
 bench/run.py --mit                             # and with MIT's interpreter
 bench/run.py --against ../old/vesper hash-pop unicode-scan vector-sort
@@ -715,8 +717,22 @@ bench/run.py --against ../old/vesper char-set record-layout string-edits string-
 ```
 
 `bench/` holds small programs that each stress one part of the system.
-`--against` alternates runs of the two binaries, so that a change in the
-machine's speed affects both alike, and reports any difference in output.
+By default the runner reports the minimum CPU time in milliseconds over
+three trials. Use `-n` with a positive integer to change the count.
+`--median` uses the median instead for each build, including totals and
+speedups. `--spread` adds the minimum and maximum in brackets. Startup is
+shown separately and excluded from totals and the geometric mean.
+
+Every Vesper trial must print exactly the same stdout as the first trial
+of that benchmark. `--against` alternates the two binaries and checks both
+against that same output. `--mit` runs MIT Scheme once per benchmark and
+compares whitespace-separated words. Without a reference, these checks
+can detect inconsistent results but cannot establish correctness.
+
+Each invocation has a wall-clock limit of 120 seconds. Set `--timeout`
+to a positive number of seconds for longer or shorter runs. A timeout,
+process error or output mismatch stops the run with a nonzero exit status
+and identifies the benchmark, build and trial.
 
 ## Configuration
 
