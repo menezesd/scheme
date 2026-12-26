@@ -278,6 +278,31 @@ static const char *string_search_next(string_search_cursor *cursor)
     return NULL;
 }
 
+// Search disjoint windows of candidate *starts* from right to left.
+// Each window includes enough trailing bytes to complete its last possible
+// match. Doubling the window from at least one pattern length bounds the
+// total bytes scanned (including overlap) by a constant times the range.
+static const char *string_search_last(string_search_cursor cursor)
+{
+    const char *first = cursor.scan;
+    size_t window = cursor.length < 64 ? 64 : cursor.length;
+    while (cursor.candidate_end > first) {
+        size_t remaining = (size_t)(cursor.candidate_end - first);
+        cursor.scan = remaining > window ? cursor.candidate_end - window : first;
+        const char *begin = cursor.scan;
+        cursor.limit = cursor.candidate_end + (cursor.length - 1);
+        cursor.matched = 0;
+        const char *found, *last = NULL;
+        while ((found = string_search_next(&cursor)) != NULL)
+            last = found;
+        if (last)
+            return last;
+        cursor.candidate_end = begin;
+        window *= 2;
+    }
+    return NULL;
+}
+
 // UTF-8 is self-synchronizing: a valid string cannot begin inside a character,
 // so bytewise affix comparisons agree with characterwise comparisons.
 unsigned prim_string_affix(unsigned *argv)
@@ -338,7 +363,7 @@ unsigned prim_string_search_range(unsigned *argv)
         show_error("%%string-search-range: %s", error);
         return TOK_ERROR;
     }
-    size_t pattern_bytes = strlen(pattern);
+    size_t pattern_bytes = scheme_utf8_byte_length(pattern);
     const char *scan = text + first;
     const char *limit = text + last;
     const char *match = NULL;
@@ -368,13 +393,16 @@ unsigned prim_string_search_range(unsigned *argv)
     }
     string_search_cursor cursor = {pattern, pattern_bytes, scan, limit,
                                    limit - pattern_bytes + 1, prefix, 0};
-    const char *found;
-    while ((found = string_search_next(&cursor)) != NULL) {
-        match = found;
-        if (all) {
-            size_t distance;
-            if (!scheme_utf8_count_range(count_from, (size_t)(found - count_from),
-                                         &distance, NULL, &error)) {
+    bool ascii = last - first == (size_t)(end - start);
+    if (!all) {
+        match = stop_at_first ? string_search_next(&cursor)
+                              : string_search_last(cursor);
+    } else {
+        const char *found;
+        while ((found = string_search_next(&cursor)) != NULL) {
+            size_t distance = (size_t)(found - count_from);
+            if (!ascii && !scheme_utf8_count_range(count_from, distance,
+                                                   &distance, NULL, &error)) {
                 show_error("%%string-search-range: %s", error);
                 free(prefix_heap);
                 return TOK_ERROR;
@@ -386,8 +414,6 @@ unsigned prim_string_search_range(unsigned *argv)
             index_cell = store((int64_t)match_index);
             results = alloc_cons(index_cell, results);
         }
-        if (stop_at_first)
-            break;
     }
     free(prefix_heap);
     if (all) {
@@ -402,14 +428,22 @@ unsigned prim_string_search_range(unsigned *argv)
     }
     if (!match)
         return ctx.atom_false;
-    size_t index;
-    if (!scheme_utf8_count_range(text + first, (size_t)(match - (text + first)),
-                                 &index, NULL,
-                                 &error)) {
+    // Count only the shorter side. The matched pattern's character count
+    // is already known, so neither direction has to decode it again.
+    size_t before = (size_t)(match - scan);
+    if (ascii)
+        return store(start + (int64_t)before);
+    const char *suffix = match + pattern_bytes;
+    size_t after = (size_t)(limit - suffix);
+    size_t distance;
+    if (!scheme_utf8_count_range(before <= after ? scan : suffix,
+                                 before <= after ? before : after,
+                                 &distance, NULL, &error)) {
         show_error("%%string-search-range: %s", error);
         return TOK_ERROR;
     }
-    return store((int64_t)((size_t)start + index));
+    return store(before <= after ? start + (int64_t)distance
+                                 : end - (int64_t)(pattern_chars + distance));
 }
 
 typedef struct {
