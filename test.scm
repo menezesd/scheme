@@ -9661,6 +9661,23 @@
         (list (%sort-fixnums one #f)
               (%sort-fixnums (cons 1 tail) #t)
               (%sort-fixnums '(1 2 . 3) #f))))
+(test "native string sort rejects cyclic and improper inputs"
+      '(#f #f #f)
+      (let ((one (list "a")) (tail (list "b" "c")))
+        (set-cdr! one one)
+        (set-cdr! (cdr tail) tail)
+        (list (%sort-strings one #f)
+              (%sort-strings (cons "a" tail) #t)
+              (%sort-strings '("a" . "b") #f))))
+(test "list-sort validates native comparator inputs"
+      '(error error error error)
+      (let ((cycle (list "x")))
+        (set-cdr! cycle cycle)
+        (map (lambda (thunk) (guard (e (#t 'error)) (thunk)))
+             (list (lambda () (list-sort string<? cycle))
+                   (lambda () (list-sort string<? '("a" . "b")))
+                   (lambda () (list-sort string<? '#("a")))
+                   (lambda () (list-sort < '#(1)))))))
 (test "sort honors rebound numeric comparators"
       '((3 2 1) #(3 2 1) (1 2 3) (1 2 3))
       (let ((original-less <) (original-greater >))

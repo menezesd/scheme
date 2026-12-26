@@ -232,6 +232,15 @@ static uint32_t string_sort_prefix(const char *s)
     return prefix;
 }
 
+static bool string_entry_before(const string_sort_entry *a,
+                                const string_sort_entry *b, bool descending)
+{
+    if (a->prefix != b->prefix)
+        return descending ? a->prefix > b->prefix : a->prefix < b->prefix;
+    int cmp = strcmp(a->text, b->text);
+    return descending ? cmp > 0 : cmp < 0;
+}
+
 static void merge_sort_strings(string_sort_entry *items,
                                string_sort_entry *scratch, size_t n,
                                bool descending)
@@ -241,20 +250,21 @@ static void merge_sort_strings(string_sort_entry *items,
     size_t half = n / 2;
     merge_sort_strings(items, scratch, half, descending);
     merge_sort_strings(items + half, scratch, n - half, descending);
+    if (!string_entry_before(&items[half], &items[half - 1], descending))
+        return;
+
+    // Save only the left run. Until it runs out, the write position stays
+    // strictly before the unread right run. Ties always take the left entry.
+    memcpy(scratch, items, half * sizeof(*items));
     size_t left = 0, right = half, out = 0;
     while (left < half && right < n) {
-        uint32_t a = items[right].prefix, b = items[left].prefix;
-        int cmp = a == b ? strcmp(items[right].text, items[left].text)
-                         : (a > b ? 1 : -1);
-        if (descending ? cmp > 0 : cmp < 0)
-            scratch[out++] = items[right++];
+        if (string_entry_before(&items[right], &scratch[left], descending))
+            items[out++] = items[right++];
         else
-            scratch[out++] = items[left++];
+            items[out++] = scratch[left++];
     }
-    while (left < half)
-        scratch[out++] = items[left++];
-    // Any rest of the right run is already in place.
-    memcpy(items, scratch, out * sizeof(*items));
+    if (left < half)
+        memcpy(items + out, scratch + left, (half - left) * sizeof(*items));
 }
 
 static const char *sortable_string_text(unsigned value)
@@ -278,7 +288,7 @@ static unsigned sort_string_vector(unsigned vec, bool descending)
     unsigned result = make_vector_slice(vec, 0, n);
     if (result == TOK_ERROR || !n)
         return result;
-    string_sort_entry *items = malloc(2 * (size_t)n * sizeof(*items));
+    string_sort_entry *items = checked_malloc_array(n + n / 2, sizeof(*items));
     if (!items)
         return CELL_ATOM_FALSE;
     unsigned *data = vector_data_ptr(result);
@@ -305,15 +315,20 @@ unsigned prim_sort_strings(unsigned argc, unsigned *argv)
     bool descending = argv[1] != CELL_ATOM_FALSE;
     if (IS_VECTOR(list))
         return sort_string_vector(list, descending);
-    unsigned count = 0;
-    for (unsigned p = list; p; p = cdr(p)) {
+    unsigned count = 0, checkpoint = list;
+    for (unsigned p = list; p;) {
         if (!IS_PAIR(p) || !sortable_string_text(car(p)) ||
             ++count > 100000000u)
             return CELL_ATOM_FALSE;
+        p = cdr(p);
+        if (p == checkpoint)
+            return CELL_ATOM_FALSE;
+        if (list_checkpoint_due(count))
+            checkpoint = p;
     }
     if (count == 0)
         return 0;
-    string_sort_entry *items = malloc(2 * (size_t)count * sizeof(*items));
+    string_sort_entry *items = checked_malloc_array(count + count / 2, sizeof(*items));
     if (!items)
         return CELL_ATOM_FALSE;
 

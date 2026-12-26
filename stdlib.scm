@@ -4171,52 +4171,55 @@
 (define list-sort
   (let ((native-less <) (native-greater >)
         (native-string-less string<?) (native-string-greater string>?))
-   (define (list-sort less? lst . maybe-key)
-  (if (not (procedure? less?))
-      (error "list-sort: expected comparison procedure"))
-  (%require-proper-list "list-sort" lst)
-  (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
-      (error "list-sort: too many arguments"))
-  ; Native sorts for the common comparators, when every element suits them.
-  (or (and (null? maybe-key)
-           (cond ((or (eq? less? native-less) (eq? less? native-greater))
-                  (%sort-fixnums lst (eq? less? native-greater)))
-                 ((or (eq? less? native-string-less) (eq? less? native-string-greater))
-                  (%sort-strings lst (eq? less? native-string-greater)))
-                 (else #f)))
-  (let ((key (if (null? maybe-key) (lambda (x) x) (car maybe-key))))
-    (if (not (procedure? key))
-        (error "list-sort: expected key procedure"))
-    ; With no key argument the wrapper would be (less? (identity a)
-    ; (identity b)) - three procedure calls per comparison instead of one,
-    ; on the innermost loop of the sort. Use less? directly instead.
-    (let ((compare (if (null? maybe-key)
-                       less?
-                       (lambda (a b) (less? (key a) (key b))))))
-      ; Sort the first n elements of xs, returning (sorted . remaining).
-      ; Counting once and recursing on lengths avoids copying each half out
-      ; (a cons plus a reverse per element per level). The tail comes back
-      ; in the result rather than through a mutable variable so that a
-      ; continuation captured in `compare` can be re-entered safely.
-      (let ()
-        (define (sort-n xs n)
-          (cond ((= n 1)
-                 (cons (list (car xs)) (cdr xs)))
-                ((= n 2)
-                 (let ((a (car xs)) (b (cadr xs)))
-                   (cons (if (compare b a) (list b a) (list a b))
-                         (cddr xs))))
-                (else
-                 (let* ((half (quotient n 2))
-                        (left (sort-n xs half))
-                        (right (sort-n (cdr left) (- n half))))
-                   (cons (%merge-nocheck compare (car left) (car right))
-                         (cdr right))))))
-        (let ((n (length lst)))
-          (if (= n 0)
-              '()
-              (car (sort-n lst n)))))))))
-   list-sort))
+    (define (general-sort less? lst maybe-key)
+      (%require-proper-list "list-sort" lst)
+      (if (and (pair? maybe-key) (pair? (cdr maybe-key)))
+          (error "list-sort: too many arguments"))
+      (let ((key (if (null? maybe-key) (lambda (x) x) (car maybe-key))))
+        (if (not (procedure? key))
+            (error "list-sort: expected key procedure"))
+        ; With no key argument the wrapper would be (less? (identity a)
+        ; (identity b)) - three procedure calls per comparison instead of one,
+        ; on the innermost loop of the sort. Use less? directly instead.
+        (let ((compare (if (null? maybe-key)
+                           less?
+                           (lambda (a b) (less? (key a) (key b))))))
+          ; Sort the first n elements of xs, returning (sorted . remaining).
+          ; Counting once and recursing on lengths avoids copying each half out
+          ; (a cons plus a reverse per element per level). The tail comes back
+          ; in the result rather than through a mutable variable so that a
+          ; continuation captured in `compare` can be re-entered safely.
+          (let ()
+            (define (sort-n xs n)
+              (cond ((= n 1)
+                     (cons (list (car xs)) (cdr xs)))
+                    ((= n 2)
+                     (let ((a (car xs)) (b (cadr xs)))
+                       (cons (if (compare b a) (list b a) (list a b))
+                             (cddr xs))))
+                    (else
+                     (let* ((half (quotient n 2))
+                            (left (sort-n xs half))
+                            (right (sort-n (cdr left) (- n half))))
+                       (cons (%merge-nocheck compare (car left) (car right))
+                             (cdr right))))))
+            (let ((n (length lst)))
+              (if (= n 0)
+                  '()
+                  (car (sort-n lst n))))))))
+    (lambda (less? lst . maybe-key)
+      (if (not (procedure? less?))
+          (error "list-sort: expected comparison procedure"))
+      ; The native sorts validate the spine while checking the elements.
+      ; They accept vectors too, so restrict this entry point to lists.
+      (or (and (null? maybe-key) (or (pair? lst) (null? lst))
+               (cond ((or (eq? less? native-less) (eq? less? native-greater))
+                      (%sort-fixnums lst (eq? less? native-greater)))
+                     ((or (eq? less? native-string-less)
+                          (eq? less? native-string-greater))
+                      (%sort-strings lst (eq? less? native-string-greater)))
+                     (else #f)))
+          (general-sort less? lst maybe-key)))))
 
 (define vector-sort
   (let ((native-less <) (native-greater >)
