@@ -1,5 +1,7 @@
 # Object files
 *.o
+*.o.d
+/test_*.d
 
 # Binaries
 lisp

@@ -41,13 +41,14 @@ all: $(TARGET)
 # are only a comment are left empty: a line of a string must not begin with ;.
 stdlib_data.h: stdlib.scm
 	@echo "Generating stdlib_data.h from stdlib.scm"
-	@{ \
+	@set -e; tmp="$@.$$$$.tmp"; trap 'rm -f "$$tmp"' EXIT; \
+	{ \
 		echo "// Auto-generated from stdlib.scm - do not edit"; \
 		echo "static const char stdlib_scm[] ="; \
 		sed 's/^ *;.*//; s/\\/\\\\/g; s/"/\\"/g; s/^/    "/; s/$$/\\n"/' stdlib.scm; \
 		echo ";"; \
 		echo "static const size_t stdlib_scm_len = sizeof(stdlib_scm) - 1;"; \
-	} > $@
+	} > "$$tmp"; mv "$$tmp" "$@"
 
 unicode-tables:
 	@mkdir -p .unicode
@@ -72,73 +73,33 @@ unicode-tables:
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-# Object file dependencies
-$(OBJS): $(HEADERS)
-main.o: main.c $(HEADERS) stdlib_data.h
-lineedit.o: lineedit.c lineedit.h
-context.o: context.c context.h feature_table.h types.h
-reader.o: reader.c reader.h context.h types.h
-writer.o: writer.c writer.h context.h types.h
-env.o: env.c env.h primitive_table.h context.h types.h
-primitive_table.o: primitive_table.c primitive_table.h types.h
-feature_table.o: feature_table.c feature_table.h
-utf8.o: utf8.c utf8.h context.h types.h
-primitives.o: primitives.c primitives.h feature_table.h utf8.h prim_internal.h context.h reader.h writer.h types.h
-prim_numeric.o: prim_numeric.c prim_internal.h context.h types.h
-prim_compare.o: prim_compare.c prim_internal.h context.h types.h unicode_char_tables.h
-prim_list.o: prim_list.c prim_internal.h context.h types.h
-prim_string.o: prim_string.c prim_internal.h utf8.h context.h types.h unicode_norm_tables.h unicode_char_tables.h
-prim_type.o: prim_type.c prim_internal.h context.h types.h
-prim_char.o: prim_char.c prim_internal.h context.h types.h unicode_char_tables.h unicode_norm_tables.h unicode_grapheme_tables.h
-prim_vector.o: prim_vector.c prim_internal.h context.h types.h
-prim_record.o: prim_record.c prim_internal.h context.h types.h
-prim_math.o: prim_math.c prim_internal.h context.h types.h
-prim_io.o: prim_io.c prim_internal.h context.h reader.h writer.h types.h
-prim_port.o: prim_port.c prim_internal.h context.h types.h
-prim_numtower.o: prim_numtower.c prim_internal.h context.h types.h
-macros.o: macros.c macros.h context.h types.h
-eval.o: eval.c eval.h eval_internal.h context.h env.h primitives.h macros.h reader.h types.h
-eval_forms.o: eval_forms.c eval_internal.h context.h env.h macros.h types.h
-eval_cont.o: eval_cont.c eval_internal.h context.h env.h types.h
-bignum.o: bignum.c bignum.h
-compile.o: compile.c bytecode.h compile_internal.h context.h env.h macros.h types.h
-code_object.o: code_object.c bytecode.h compile_internal.h context.h types.h
-optimize.o: optimize.c bytecode.h compile_internal.h context.h writer.h types.h
-vm.o: vm.c bytecode.h compiled_pattern.h context.h env.h primitives.h macros.h \
-      prim_internal.h utf8.h vm_internal.h writer.h types.h
-vm_translate.o: vm_translate.c bytecode.h compile_internal.h context.h env.h \
-      eval_internal.h macros.h prim_internal.h primitives.h vm_internal.h types.h
-vm_fast.o: vm_fast.c bytecode.h context.h env.h eval_internal.h \
-      prim_internal.h primitives.h utf8.h vm_internal.h types.h
-compiled_pattern.o: compiled_pattern.c compiled_pattern.h context.h types.h
-
-# The instrumented builds use separate objects and must also rebuild when
-# generated Unicode tables change.
-prim_compare.debug.o prim_compare.san.o prim_compare.ubsan.o: unicode_char_tables.h
-prim_char.debug.o prim_char.san.o prim_char.ubsan.o: unicode_char_tables.h unicode_norm_tables.h unicode_grapheme_tables.h
-prim_string.debug.o prim_string.san.o prim_string.ubsan.o: unicode_norm_tables.h unicode_char_tables.h
+# Each build records its own transitive includes. Bootstrap the generated
+# header before main.c is compiled on a clean checkout.
+DEPFLAGS = -MMD -MP -MF $@.d -MT $@
+ALL_OBJS = $(OBJS) $(DEBUG_OBJS) $(SAN_OBJS) $(UBSAN_OBJS)
+main.o main.debug.o main.san.o main.ubsan.o: stdlib_data.h
 
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-%.debug.o: %.c $(HEADERS) stdlib_data.h
-	$(CC) $(DEBUG_CFLAGS) -c $< -o $@
+%.debug.o: %.c
+	$(CC) $(DEBUG_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(DEBUG_TARGET): $(DEBUG_OBJS)
 	$(CC) $(DEBUG_CFLAGS) -o $@ $(DEBUG_OBJS) $(DEBUG_LDFLAGS)
 
 debug: $(DEBUG_TARGET)
 
-%.san.o: %.c $(HEADERS) stdlib_data.h
-	$(CC) $(SAN_CFLAGS) -c $< -o $@
+%.san.o: %.c
+	$(CC) $(SAN_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(SAN_TARGET): $(SAN_OBJS)
 	$(CC) $(SAN_CFLAGS) -o $@ $(SAN_OBJS) $(SAN_LDFLAGS)
 
 sanitize: $(SAN_TARGET)
 
-%.ubsan.o: %.c $(HEADERS) stdlib_data.h
-	$(CC) $(UBSAN_CFLAGS) -c $< -o $@
+%.ubsan.o: %.c
+	$(CC) $(UBSAN_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(UBSAN_TARGET): $(UBSAN_OBJS)
 	$(CC) $(UBSAN_CFLAGS) -o $@ $(UBSAN_OBJS) $(UBSAN_LDFLAGS)
@@ -211,34 +172,20 @@ INTERP_OBJS = $(filter-out main.o lineedit.o,$(OBJS))
 test-c: $(TEST_BINS)
 	@for t in $(TEST_BINS); do ./$$t || exit 1; done
 
-# test_framework.h defines the assertion macros every test binary uses, so a
-# change to it has to relink them all.
-test_bignum: test_bignum.c bignum.o test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_bignum.c bignum.o $(LDFLAGS)
+# Rebuild pre-existing outputs when the compilation rules change.
+COMPILED = $(ALL_OBJS) $(TEST_BINS) test_bignum_ubsan
+DEPS = $(addsuffix .d,$(COMPILED))
+$(COMPILED): Makefile
+-include $(DEPS)
 
-test_bignum_ubsan: test_bignum.c bignum.ubsan.o test_framework.h
-	$(CC) $(UBSAN_CFLAGS) -o $@ test_bignum.c bignum.ubsan.o $(UBSAN_LDFLAGS)
+test_bignum: test_bignum.c bignum.o
+	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ test_bignum.c bignum.o $(LDFLAGS)
 
-test_reader: test_reader.c $(INTERP_OBJS) test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_reader.c $(INTERP_OBJS) $(LDFLAGS)
+test_bignum_ubsan: test_bignum.c bignum.ubsan.o
+	$(CC) $(UBSAN_CFLAGS) $(DEPFLAGS) -o $@ test_bignum.c bignum.ubsan.o $(UBSAN_LDFLAGS)
 
-test_context: test_context.c $(INTERP_OBJS) test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_context.c $(INTERP_OBJS) $(LDFLAGS)
-
-test_macros: test_macros.c $(INTERP_OBJS) test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_macros.c $(INTERP_OBJS) $(LDFLAGS)
-
-test_eval: test_eval.c $(INTERP_OBJS) test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_eval.c $(INTERP_OBJS) $(LDFLAGS)
-
-test_pattern: test_pattern.c $(INTERP_OBJS) test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_pattern.c $(INTERP_OBJS) $(LDFLAGS)
-
-test_unicode_norm: test_unicode_norm.c $(INTERP_OBJS) unicode_norm_test_data.h test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_unicode_norm.c $(INTERP_OBJS) $(LDFLAGS)
-
-test_unicode_case: test_unicode_case.c $(INTERP_OBJS) unicode_case_test_data.h test_framework.h
-	$(CC) $(CFLAGS) -o $@ test_unicode_case.c $(INTERP_OBJS) $(LDFLAGS)
+$(filter-out test_bignum,$(TEST_BINS)): %: %.c $(INTERP_OBJS)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -o $@ $*.c $(INTERP_OBJS) $(LDFLAGS)
 
 # Run property tests in both execution engines.
 test-prop: $(TARGET)
@@ -513,11 +460,11 @@ bench: $(TARGET)
 	@python3 bench/run.py
 
 clean:
-	rm -f $(OBJS) $(DEBUG_OBJS) $(SAN_OBJS) $(UBSAN_OBJS) $(TARGET) \
+	rm -f $(ALL_OBJS) $(DEPS) $(TARGET) \
 	      $(DEBUG_TARGET) $(SAN_TARGET) $(UBSAN_TARGET) $(TEST_BINS) \
 	      test_bignum_ubsan
 	rm -f *.plist
-	rm -rf tools/__pycache__
+	rm -rf tools/__pycache__ bench/__pycache__
 
 # Format code (requires clang-format)
 format:
