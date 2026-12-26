@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check numeric results and finite character-set sizes against Python.
 
-The seed is fixed so failures are reproducible. Both execution engines run
+Use --seed to vary the default reproducible workload. Both engines run
 the same program, and Python supplies the expected values independently.
 """
 
+import argparse
 import fractions
 import math
 import random
@@ -77,9 +78,8 @@ def integer_cases(rng):
     return cases
 
 
-def iota_cases():
+def iota_cases(rng):
     """Compare exact sequences, including bignum starts and steps, with Python."""
-    rng = random.Random(389247)
     cases = []
     for _ in range(300):
         count = rng.randrange(65)
@@ -100,9 +100,8 @@ def iota_cases():
     return cases
 
 
-def character_set_cases():
+def character_set_cases(rng):
     """Model scalar-range set operations using Python's integer sets."""
-    rng = random.Random(812603)
     cases = []
     for _ in range(128):
         base = rng.choice((0, 256, 0xD7E0, 0xE000, 0x10FFE0))
@@ -376,9 +375,8 @@ def inexact_complex_cases(rng):
     return cases
 
 
-def complex_quotient_cases():
+def complex_quotient_cases(rng):
     """Compare complex division to exact rational component arithmetic."""
-    rng = random.Random(46833)
     cases = []
     for _ in range(400):
         values = [math.ldexp(rng.uniform(-1, 1), rng.randrange(-900, 901))
@@ -414,9 +412,8 @@ def complex_quotient_cases():
     return cases
 
 
-def rational_sqrt_cases():
+def rational_sqrt_cases(rng):
     """Finite nonsquare ratios follow sqrt of their rounded binary64 value."""
-    rng = random.Random(2194)
     ratios = [fractions.Fraction(
         1068917717299572421583860639523295140348214065968831176988175932017, 4)]
     while len(ratios) < 257:
@@ -482,9 +479,8 @@ def tiny_rational_sqrt_rounding_cases():
     return cases
 
 
-def extreme_rational_sqrt_cases():
+def extreme_rational_sqrt_cases(rng):
     """Generate extreme ratios checked against exact rounding intervals."""
-    rng = random.Random(67034)
     cases = []
     for _ in range(160):
         denominator = (rng.getrandbits(60) | 1) << rng.randrange(1200, 2350)
@@ -502,9 +498,8 @@ def extreme_rational_sqrt_cases():
     return cases
 
 
-def extreme_integer_sqrt_cases():
+def extreme_integer_sqrt_cases(rng):
     """Check large integer roots against exact rounding intervals."""
-    rng = random.Random(17591)
     cases = []
     for _ in range(160):
         bits = rng.randrange(1025, 2043)
@@ -566,17 +561,34 @@ def run(mode, cases, path):
     print(f"PASS: {name} matched {len(cases)} numeric oracle cases")
 
 
+def make_cases(seed):
+    # Keep the original independent streams when no seed is supplied.
+    # A custom seed varies every stream, including the edge-case generators.
+    def stream(default):
+        return random.Random(default if seed is None else f"{seed}:{default}")
+
+    rng = stream(492105)
+    return (integer_cases(rng) + iota_cases(stream(389247))
+            + character_set_cases(stream(812603))
+            + gcd_cases(rng) + float_cases(rng) + integer_float_cases(rng)
+            + comparison_cases(rng)
+            + float_text_cases(rng)
+            + complex_radix_cases(rng)
+            + inexact_complex_cases(rng)
+            + complex_quotient_cases(stream(46833))
+            + rational_sqrt_cases(stream(2194)) + large_integer_sqrt_rounding_cases()
+            + tiny_rational_sqrt_rounding_cases()
+            + extreme_rational_sqrt_cases(stream(67034))
+            + extreme_integer_sqrt_cases(stream(17591)))
+
+
 def main():
-    rng = random.Random(492105)
-    cases = (integer_cases(rng) + iota_cases() + character_set_cases()
-             + gcd_cases(rng) + float_cases(rng) + integer_float_cases(rng)
-             + comparison_cases(rng)
-             + float_text_cases(rng)
-             + complex_radix_cases(rng)
-             + inexact_complex_cases(rng) + complex_quotient_cases()
-             + rational_sqrt_cases() + large_integer_sqrt_rounding_cases()
-             + tiny_rational_sqrt_rounding_cases() + extreme_rational_sqrt_cases()
-             + extreme_integer_sqrt_cases())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, help="select a reproducible alternate workload")
+    args = parser.parse_args()
+    if args.seed is not None:
+        print(f"Numeric oracle seed {args.seed}", flush=True)
+    cases = make_cases(args.seed)
     source = "".join(f"(write {expression}) (newline)\n"
                      for expression, _ in cases)
     try:

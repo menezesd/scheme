@@ -36,6 +36,7 @@ make test-c   # Run the C unit tests
 make test-prop # Run property_tests.scm in both execution engines
 make test-unicode-grapheme # Check Unicode 15.1 grapheme boundaries in both engines
 make test-numeric-oracle # Check exact arithmetic, float rounding, and complex radices in both engines
+python3 tools/test_numeric_oracle.py --seed 17  # Repeat with an alternate set of cases
 make test-port-readiness # Check nonblocking UTF-8 reads on a blocking pipe in both engines
 make test-r5rs # Run the R5RS conformance tests in both engines
 make test-stress # Run the stress tests (stress_tests.scm)
