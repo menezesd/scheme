@@ -5835,6 +5835,14 @@
            '("+1d3" "-1s2+1f-3i" "+1l2@0")))
 (test "malformed precision markers" '(#f #f #f #f #f)
       (map string->number '("1d" "1.0s-" "1e2f3" "0x1d2" "1f.5")))
+(test "numeric placeholders select inexact components unless forced exact"
+      '(100.0 1.0 0.023 1/3 16.0 4 10.0+3i 1+20.0i #t #t)
+      (list 1## 1#.#e-1 .23#d-1 #e1#/3# #x1# #e#b10# 1#+3i 1+2#i
+            (inexact? (string->number "1#")) (exact? #e1.#)))
+(test "numeric placeholders require previous digits and a trailing position"
+      '(#f #f #f #f #f #f #f #f #f)
+      (map string->number '("+#" ".#" "1#0" "1#.0" "1.#2" "1e2#"
+                            "1#e#2" "#x1#d" "1/2#3")))
 (test "escaped identifier preserves case and spaces" 9
       (let ((|Hello World| 9)) |Hello World|))
 (test "escaped identifier scalar escape" 11
@@ -6865,6 +6873,8 @@
 (test "reader: 5. is inexact 5" 5.0 (read (open-input-string "5.")))
 (test "reader: ...x is one identifier" "...x" (symbol->string (read (open-input-string "...x"))))
 (test "reader: 1/-2 is a symbol" #t (symbol? (read (open-input-string "1/-2"))))
+(test "reader rejects zero denominators with placeholders" 'error
+      (guard (e (#t 'error)) (read (open-input-string "1#/0#"))))
 (test "reader: 1/0 is an error" 'error (guard (e (#t 'error)) (read (open-input-string "1/0"))))
 (test "string->number: 1i needs a sign" #f (string->number "1i"))
 (test "string->number: 1/2i needs a sign" #f (string->number "1/2i"))

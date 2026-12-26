@@ -1199,8 +1199,8 @@ static unsigned parse_decimal_real(const char *s)
     return complete ? store_inexact(value) : ctx.atom_false;
 }
 
-static unsigned parse_real_component(const char *s, int radix,
-                                      reader_exactness exactness)
+static unsigned parse_real_digits(const char *s, int radix,
+                                  reader_exactness exactness)
 {
     size_t len = strlen(s);
     // A component must be real. Below radix 19, 'i' cannot be a digit and
@@ -1237,6 +1237,54 @@ static unsigned parse_real_component(const char *s, int radix,
             inexact = -0.0;
         return store_inexact(inexact);
     }
+    return value;
+}
+
+// A trailing run of # stands for unknown low digits. A decimal point
+// doesn't start a fresh run of known digits, but a denominator does.
+// Leave radix, sign and decimal syntax validation to parse_real_digits.
+static bool fill_digit_placeholders(char *s, int radix)
+{
+    bool digits = false, unknown = false;
+    for (char *p = s; *p; p++) {
+        if (*p == '#') {
+            if (!digits)
+                return false;
+            *p = '0';
+            unknown = true;
+        } else if (*p == '/') {
+            digits = unknown = false;
+        } else if (radix == 10 && decimal_exponent_marker(*p)) {
+            return strchr(p, '#') == NULL;
+        } else if (*p != '.') {
+            if (unknown)
+                return false;
+            if (isdigit((unsigned char)*p) ||
+                (radix > 10 && isalpha((unsigned char)*p)))
+                digits = true;
+        }
+    }
+    return true;
+}
+
+static unsigned parse_real_component(const char *s, int radix,
+                                      reader_exactness exactness)
+{
+    if (!strchr(s, '#'))
+        return parse_real_digits(s, radix, exactness);
+
+    char *copy = checked_string_copy(s);
+    if (!copy) {
+        show_error("numeric literal: out of memory");
+        return TOK_ERROR;
+    }
+    unsigned value = ctx.atom_false;
+    if (fill_digit_placeholders(copy, radix)) {
+        if (exactness == READER_EXACTNESS_UNSPECIFIED)
+            exactness = READER_EXACTNESS_INEXACT;
+        value = parse_real_digits(copy, radix, exactness);
+    }
+    free(copy);
     return value;
 }
 
@@ -1749,8 +1797,8 @@ static unsigned read_string_literal(void)
     return x;
 }
 
-// True for [+-]<digits>/<digits> with an all-zero denominator. Such a token
-// is numeric syntax with no value; read it as an error, not as a symbol.
+// A decimal rational with an all-zero denominator, including placeholders,
+// is numeric syntax with no value and raises a read error.
 static bool token_is_zero_denominator_rational(const char *s)
 {
     if (*s == '+' || *s == '-')
@@ -1759,9 +1807,13 @@ static bool token_is_zero_denominator_rational(const char *s)
         return false;
     while (isdigit((unsigned char)*s))
         s++;
+    while (*s == '#')
+        s++;
     if (*s++ != '/' || *s != '0')
         return false;
     while (*s == '0')
+        s++;
+    while (*s == '#')
         s++;
     return *s == '\0';
 }

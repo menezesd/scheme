@@ -160,6 +160,8 @@ PROBES = [
     "(list 1s2 1F-2 1.2D+3 1l0 #e1.2d-1 1d+2-1s-1i #x1d-2i)",
     """(map string->number '("1s0" ".2D-1" "1L+2@0" "1.0s-" "1e2f3"))""",
     """(map string->symbol '("+1d3" "-1s2+1f-3i" "+1l2@0"))""",
+    "(list 1## 1#.#e-1 .23#d-1 #e1#/3# #x1# #e#b10# 1#+3i 1+2#i)",
+    """(map string->number '("1.#" "#e1.#" "1#" "1/2#" "1#0" "1#.0" "1e2#" "#x1#d"))""",
     "(list 1/2@0 #x10@0 .5@0 1@-0.0)",
     '(map string->number \'("2@1" "1@1/2" "#e1@0" "#i2@0" "#x10@1" "1@2@3" "1@+i"))',
     "(list (make-polar 1/2 0) (make-polar +inf.0 0) (make-polar 0 1) (make-polar 0.0 -1) (make-polar 2 -0.0))",
