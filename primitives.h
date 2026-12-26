@@ -3,6 +3,9 @@
 
 #include "types.h"
 
+// eqv? extends eq? by comparing numbers of the same type by value (R7RS 6.1)
+bool values_eqv(unsigned a, unsigned b);
+
 // Apply a primitive function by ID
 unsigned apply_primitive(unsigned prim_id, unsigned args);
 unsigned apply_primitive_argv(unsigned prim_id, unsigned argc,

@@ -9944,6 +9944,16 @@
                (integer->char #x200B) (integer->char #x3000)
                (integer->char #x85))))
 (test "make-vector fills with #f by default, as in MIT" #(#f #f) (make-vector 2))
+(test "equal? and structural tables distinguish separate NaNs"
+      '(#t #f #f #t #f found missing 2)
+      (let* ((a (string->number "+nan.0")) (b (string->number "+nan.0"))
+             (h (make-equal-hash-table)))
+        (hash-table-set! h (list a) 'found)
+        (list (equal? a a) (equal? a b) (equal? (vector a) (vector b))
+              (equal? (list a) (list a)) (equal? 0.0 -0.0)
+              (hash-table-ref/default h (list a) 'missing)
+              (hash-table-ref/default h (list b) 'missing)
+              (length (delete-duplicates (list a b a))))))
 (test "distinct NaNs are not eqv?, the same NaN object is"
       '(#f #t #f)
       (let ((x (/ 0. 0.)))

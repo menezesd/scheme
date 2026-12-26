@@ -3977,13 +3977,6 @@ static bool equal_worklist_push(equal_worklist *work, unsigned a, unsigned b)
     return equal_worklist_push_at(work, a, b, 0);
 }
 
-static bool equal_bignum_values(unsigned a, unsigned b)
-{
-    bignum *left = get_bignum(a);
-    bignum *right = get_bignum(b);
-    return left && right && bn_cmp(left, right) == 0;
-}
-
 static bool equal_string_contents(unsigned a, unsigned b)
 {
     const char *sa = GET_STRING_PTR(a);
@@ -4036,13 +4029,13 @@ static bool deep_equal_seen(unsigned a, unsigned b, equal_seen_set *seen)
         case BT_NUM:
         case BT_CHAR:
         case BT_ATOM:
-        case BT_INEXACT:
         case BT_FUNCTION:
         case BT_BUILTIN:
             result = CELL_ID(a) == CELL_ID(b);
             break;
+        case BT_INEXACT:
         case BT_BIGNUM:
-            result = equal_bignum_values(a, b);
+            result = values_eqv(a, b);
             break;
         case BT_RATIONAL:
         case BT_COMPLEX:
@@ -4154,7 +4147,6 @@ bool deep_equal(unsigned a, unsigned b)
     case BT_NUM:
     case BT_CHAR:
     case BT_ATOM:
-    case BT_INEXACT:
     case BT_FUNCTION:
     case BT_BUILTIN:
         return CELL_ID(a) == CELL_ID(b);
@@ -4162,8 +4154,9 @@ bool deep_equal(unsigned a, unsigned b)
         return equal_string_contents(a, b);
     case BT_BYTEVEC:
         return equal_bytevector_contents(a, b);
+    case BT_INEXACT:
     case BT_BIGNUM:
-        return equal_bignum_values(a, b);
+        return values_eqv(a, b);
     default:
         break;
     }

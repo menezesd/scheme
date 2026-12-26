@@ -26,6 +26,7 @@
  */
 
 #include "prim_internal.h"
+#include "primitives.h"
 
 unsigned prim_append(unsigned argc, unsigned *argv)
 {

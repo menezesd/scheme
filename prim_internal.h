@@ -75,9 +75,6 @@ static inline bool eq_compares_payload(unsigned x)
     }
 }
 
-// eqv? extends eq? by comparing numbers of the same type by value (R7RS 6.1)
-bool values_eqv(unsigned a, unsigned b);
-
 // ============================================================================
 // Numeric Tower Classification
 // ============================================================================

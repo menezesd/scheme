@@ -956,6 +956,14 @@ PROBES.extend([
     "(list (any (lambda (a b) (and (> a b) a)) '(1 5 2) '(2 3 4)) (every < '(1 2) '(2 3) '(3 4)) (count < '(1 5 2) '(2 3 4)) (filter-map (lambda (a b) (and (odd? (+ a b)) (+ a b))) '(1 2 3) '(4 5 5)) (append-map list '(a b) '(1 2)))",
     "(let ((k #f) (results '())) (let ((r (map (lambda (a b) (if (= a 2) (call/cc (lambda (c) (set! k c) (* a b))) a)) '(1 2 3) '(1 1 1)))) (set! results (cons r results)) (if (= (length results) 1) (k 9)) results))",
     "(list (lset-intersection eqv? '(1 2 3 2 4) '(2 3) '(3 2 5)) (lset-difference eq? '(a b c d) '(b) '(c)) (lset-union eqv? '(1 2 3 4) '(5 1) '(4)) (lset-union equal? (list \"x\") (list \"y\" (string #\\x))) (lset-adjoin eqv? '(1 2 3) 2 3 4))",
+    """(let* ((a (string->number "+nan.0")) (b (string->number "+nan.0"))
+               (h (make-equal-hash-table)))
+          (hash-table-set! h (list a) 'found)
+          (list (equal? a a) (equal? a b) (equal? (vector a) (vector b))
+                (equal? (list a) (list a)) (equal? 0.0 -0.0)
+                (hash-table-ref/default h (list a) 'missing)
+                (hash-table-ref/default h (list b) 'missing)
+                (length (delete-duplicates (list a b a)))))""",
     """(let ((a (string->number "+nan.0")) (b (string->number "+nan.0"))
               (h (make-strong-eqv-hash-table)))
           (hash-table-set! h a 'found)
