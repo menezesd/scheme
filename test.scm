@@ -6933,6 +6933,23 @@
   (letrec ((a 1) (b 2) (c 3) (d 4)) (list a b c d)))
 (test "letrec body mixes defines and expressions" 6
   (letrec ((z 1)) (define a 5) (set! a (+ a 0)) (define b (+ a z)) b))
+(test "a nested thunk keeps its internal syntax private"
+      '(inner outer)
+      (let-syntax ((local-name (syntax-rules () ((_) 'outer))))
+        (define (make-thunk)
+          (lambda ()
+            (define-syntax local-name (syntax-rules () ((_) 'inner)))
+            (local-name)))
+        (list ((make-thunk)) (local-name))))
+(test "a thunk may call a shadowed lambda"
+      '(7 (called 5 6))
+      (list (let ((lambda +))
+              (define (f) (lambda 3 4))
+              (f))
+            (let-syntax ((lambda (syntax-rules ()
+                                   ((_ a b) (list 'called a b)))))
+              (define (f) (lambda 5 6))
+              (f))))
 (test "shadowed keyword head is applied" 6 ((lambda (if) (if 1 2 3)) +))
 (test "letrec-bound keyword head is applied" 42 (letrec ((or (lambda (a b) (* a b)))) (or 6 7)))
 

@@ -771,6 +771,22 @@ static bool aliases_reach_real_bindings(unsigned bindings)
     return true;
 }
 
+// An empty formal list normally still needs a private frame: a local
+// define-syntax can write to it. When the only expression is itself a
+// lambda, all such definitions belong to that inner procedure instead.
+// Omitting these empty frames keeps chains of thunks from walking an
+// ever longer environment at each step. A shadowed lambda may be a macro
+// introducing definitions, so it must take the ordinary path.
+static bool body_is_single_lambda(unsigned body, unsigned env)
+{
+    if (!IS_PAIR(body) || cdr(body) || !IS_PAIR(car(body)) ||
+        !IS_ATOM(caar(body)))
+        return false;
+    int64_t id = CELL_ID(caar(body));
+    return atom_core_form(id) == CF_LAMBDA &&
+           (core_alias_unbound_fast(id) || lookup_silent(id, env) == TOK_ERROR);
+}
+
 // The body of a procedure inside the code being expanded - a lambda's, or
 // that of (define (name . formals) ...). Expanded now, against frames naming
 // its formals, it need not be expanded again: *expanded is set and the
@@ -791,7 +807,9 @@ static unsigned expand_procedure(unsigned params, unsigned body,
     gc_protect(&body);
     gc_protect(&syn_env);
     *expanded = false;
-    unsigned binder_env = extend_env_with_binder_names(syn_env, params);
+    unsigned binder_env = !params && body_is_single_lambda(body, syn_env)
+                              ? syn_env
+                              : extend_env_with_binder_names(syn_env, params);
     if (binder_env == TOK_ERROR)
         return TOK_ERROR;
     gc_protect(&binder_env);
