@@ -529,6 +529,9 @@ static inline const char *atom_name(int64_t id)
 // memory; the table then is as it was.
 bool atom_marks_fit(uint8_t **marks, size_t *cap, int64_t id);
 
+// Reserve a private atom id without allocating a Scheme cell or triggering GC.
+int new_uninterned_atom_id(const char *name);
+
 // Create a fresh symbol whose name cannot be used to recover its identity.
 unsigned make_uninterned_symbol(const char *name);
 bool atom_is_uninterned(unsigned atom);

@@ -395,6 +395,19 @@ test-diff: $(TARGET)
 # roughly never, so a cell held across one survives by luck. Several intervals,
 # because each one lands collections at different points.
 test-gcstress: $(TARGET)
+	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-macro-gc.XXXXXX") || exit 1; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	printf '%s\n' '(define system-global-environment #f)' \
+	              '(define user-initial-environment #f)' >"$$tmp" || exit 1; \
+	for n in 1 2 7 17; do \
+		for mode in "" "--interpreter"; do \
+			out=$$(VESPER_GC_STRESS_MAJOR=$$n ./$(TARGET) $$mode \
+			       --stdlib "$$tmp" macro_gc_tests.scm) && \
+			[ "$$out" = "$$(printf '(got 11 7)\n(12 14)')" ] || { \
+				echo "macro startup failed ($$mode, interval $$n): $$out"; exit 1; \
+			}; \
+		done; \
+	done
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-gcstress.XXXXXX") || exit 1; \
 	trap 'rm -f "$$tmp"' EXIT; \
 	for spec in "VESPER_GC_STRESS=1" "VESPER_GC_STRESS=17" \

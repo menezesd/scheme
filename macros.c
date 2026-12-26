@@ -1615,7 +1615,7 @@ int64_t macros_toplevel_defines_marker_id(void)
 {
     static int64_t marker_id = 0;
     if (!marker_id)
-        marker_id = CELL_ID(make_uninterned_symbol("##toplevel-defines##"));
+        marker_id = new_uninterned_atom_id("##toplevel-defines##");
     return marker_id;
 }
 
@@ -2086,6 +2086,7 @@ static unsigned collect_free_ids_let(unsigned tmpl, unsigned bindings,
     unsigned body = cddr(tmpl);
 
     GC_GUARD;
+    gc_protect(&closure_env);
     gc_protect(&binding_list);
     gc_protect(&body);
     gc_protect(&bindings);
@@ -2114,6 +2115,7 @@ static unsigned collect_free_ids_let(unsigned tmpl, unsigned bindings,
             collect_free_ids(val, val_bindings, collected, ellipsis_id,
                              closure_env);
 
+        binding = car(binding_cursor);
         if (is_letstar && !is_letrec && IS_ATOM(car(binding)))
             body_bindings = add_lexical_bound(body_bindings, car(binding));
     }
@@ -2136,6 +2138,7 @@ static unsigned collect_free_ids_named_let(unsigned tmpl, unsigned bindings,
     unsigned body = cdddr(tmpl);
 
     GC_GUARD;
+    gc_protect(&closure_env);
     gc_protect(&name);
     gc_protect(&binding_list);
     gc_protect(&body);
@@ -2174,6 +2177,7 @@ static unsigned collect_free_ids_quasiquote(unsigned tmpl, unsigned bindings,
         return collected;
 
     GC_GUARD;
+    gc_protect(&closure_env);
     gc_protect(&tmpl);
     gc_protect(&bindings);
     gc_protect(&collected);
@@ -2245,6 +2249,7 @@ static unsigned collect_free_ids(unsigned tmpl, unsigned bindings,
         return collected;
 
     GC_GUARD;
+    gc_protect(&closure_env);
     gc_protect(&tmpl);
     gc_protect(&bindings);
     gc_protect(&collected);
@@ -2340,7 +2345,6 @@ static unsigned collect_free_ids(unsigned tmpl, unsigned bindings,
             if (head_kw == ctx.kw_set && set_form_like(tmpl) && structural) {
                 collected = collect_free_ids(cadr(tmpl), bindings, collected,
                                              ellipsis_id, closure_env);
-                gc_protect(&collected);
                 unsigned expr = cddr(tmpl);
                 if (IS_PAIR(expr)) {
                     return collect_free_ids(car(expr), bindings, collected,
@@ -2356,7 +2360,7 @@ static unsigned collect_free_ids(unsigned tmpl, unsigned bindings,
                 if (IS_ATOM(target)) {
                     collected = collect_free_ids(target, bindings, collected,
                                                  ellipsis_id, closure_env);
-                    gc_protect(&collected);
+                    target = cadr(tmpl);
                 }
                 // Every body form, not just the first: (define (f a) e1 e2)
                 // is a procedure whose later forms need the same renaming,
@@ -2887,7 +2891,7 @@ static unsigned rename_in_template(unsigned tmpl, int64_t old_id,
                 gc_protect(&new_body);
                 unsigned result_tail = alloc_cons(new_body, cddr(tmpl));
                 gc_protect(&result_tail);
-                return alloc_cons(head, result_tail);
+                return alloc_cons(car(tmpl), result_tail);
             }
         }
         if (template_case_form(tmpl) &&
@@ -4804,7 +4808,7 @@ enum { SC_USE = 0, SC_MACRO = 1 };
 static int64_t private_marker_id(int64_t *slot, const char *name)
 {
     if (!*slot)
-        *slot = CELL_ID(make_uninterned_symbol(name));
+        *slot = new_uninterned_atom_id(name);
     return *slot;
 }
 

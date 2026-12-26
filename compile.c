@@ -1430,6 +1430,7 @@ static unsigned collect_template_free_vars_let(unsigned tmpl,
     unsigned body = cddr(tmpl);
 
     GC_GUARD;
+    gc_protect(&env);
     gc_protect(&binding_list);
     gc_protect(&body);
     gc_protect(&pattern_vars);
@@ -1457,7 +1458,7 @@ static unsigned collect_template_free_vars_let(unsigned tmpl,
                                        ellipsis, env);
 
         if (is_letstar && !is_letrec)
-            body_vars = add_template_bound_var(body_vars, car(binding));
+            body_vars = add_template_bound_var(body_vars, car(car(bl)));
     }
     gc_unprotect(1);
 
@@ -1479,6 +1480,7 @@ static unsigned collect_template_free_vars_named_let(unsigned tmpl,
     unsigned body = cdddr(tmpl);
 
     GC_GUARD;
+    gc_protect(&env);
     gc_protect(&name);
     gc_protect(&binding_list);
     gc_protect(&body);
@@ -1519,6 +1521,7 @@ static unsigned collect_template_free_vars_quasiquote(unsigned tmpl,
         return collected;
 
     GC_GUARD;
+    gc_protect(&env);
     gc_protect(&tmpl);
     gc_protect(&pattern_vars);
     gc_protect(&collected);
@@ -1591,6 +1594,7 @@ static unsigned collect_template_free_vars(unsigned tmpl, unsigned pattern_vars,
         return collected;
 
     GC_GUARD;
+    gc_protect(&env);
     gc_protect(&tmpl);
     gc_protect(&pattern_vars);
     gc_protect(&collected);
@@ -2636,7 +2640,7 @@ static int64_t pending_defines_marker_id(void)
 {
     static int64_t marker_id = 0;
     if (!marker_id)
-        marker_id = CELL_ID(make_uninterned_symbol("##pending-defines##"));
+        marker_id = new_uninterned_atom_id("##pending-defines##");
     return marker_id;
 }
 
@@ -2697,7 +2701,6 @@ static void collect_syntax_free_vars(compile_ctx *cctx, unsigned rules,
     while (r) {
         unsigned rule = car(r);
         unsigned pattern = car(rule);
-        unsigned tmpl = cadr(rule);
         if (IS_PAIR(pattern))
             pattern = cdr(pattern);
 
@@ -2706,7 +2709,7 @@ static void collect_syntax_free_vars(compile_ctx *cctx, unsigned rules,
         gc_protect(&pattern_vars);
         pattern_vars = add_template_syntax_bounds(pattern_vars, syntax_bindings);
         unsigned free_vars = collect_template_free_vars(
-            tmpl, pattern_vars, 0, ellipsis_id, cctx->env);
+            cadr(car(r)), pattern_vars, 0, ellipsis_id, cctx->env);
         gc_protect(&free_vars);
 
         unsigned fv = free_vars;
@@ -2748,9 +2751,9 @@ static void collect_syntax_free_vars(compile_ctx *cctx, unsigned rules,
 
             unsigned val = lookup_silent(var_id, cctx->env);
             if (val != TOK_ERROR) {
+                gc_protect(&val);
                 unsigned gensym_atom = do_gensym();
                 gc_protect(&gensym_atom);
-                gc_protect(&val);
                 // So a renamed case is still seen as case
                 macros_note_alias(CELL_ID(gensym_atom), var_id,
                                   IS_SYNTAX(val));
@@ -2799,7 +2802,7 @@ static void collect_syntax_free_vars(compile_ctx *cctx, unsigned rules,
                     gensym_bindings = alloc_cons(bind_entry, gensym_bindings);
                     gc_unprotect(3);
                 }
-                gc_unprotect(2); // gensym_atom, val
+                gc_unprotect(2); // val, gensym_atom
             }
 next_free_var:
             gc_unprotect(1); // var_atom

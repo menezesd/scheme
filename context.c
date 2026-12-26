@@ -3245,9 +3245,14 @@ int intern(const char *s)
     return id;
 }
 
+int new_uninterned_atom_id(const char *name)
+{
+    return new_atom(name, true);
+}
+
 unsigned make_uninterned_symbol(const char *name)
 {
-    int id = new_atom(name, true);
+    int id = new_uninterned_atom_id(name);
     unsigned symbol = alloc();
     CELL_TYPE(symbol) = BT_ATOM;
     CELL_ID(symbol) = id;
