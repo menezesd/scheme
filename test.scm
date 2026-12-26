@@ -693,6 +693,14 @@
             (string-contains-right "λa雪a雪z" "a雪" 0 5)
             (string-contains "λa雪a雪z" "a雪" 0 2)
             (string-contains "λa雪a雪z" "雪" 2 4)))
+(test "contains takes a complete slice as its pattern and handles empty ranges"
+      '(1 3 2 4 #f)
+      (let ((pattern (string-slice "x雪λy" 1 3)))
+        (list (string-contains "a雪λ雪λ" pattern)
+              (string-contains-right "a雪λ雪λ" pattern 1 5)
+              (string-contains "a雪λ雪λ" "" 2 4)
+              (string-contains-right "a雪λ雪λ" "" 2 4)
+              (string-contains "a雪λ雪λ" pattern 2 2))))
 (test "bounded string search handles overlapping matches and slices"
       '(1 3 #f 2 4)
       (let* ((text (string-copy "λaaaaa雪"))
