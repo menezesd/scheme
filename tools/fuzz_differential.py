@@ -1722,6 +1722,8 @@ def compare(results, mit, use_stderr, expect_clean=False):
         b = [mit_normalize(l) for l in results["mit"].out.strip().split("\n")]
         if results["mit"].timeout:
             return ("mit", "mit timed out")
+        if results["mit"].code != 0:
+            return ("mit", "mit exited with status %s" % results["mit"].code)
         if len(a) != len(b) or not all(mit_equivalent(x, y) for x, y in zip(a, b)):
             return ("mit", "vesper and MIT disagree")
     return None
@@ -1883,21 +1885,24 @@ def run_batch(seed, indices, args, workdir):
     prelude = MIT_PRELUDE if args.mit else PRELUDE
     programs = {i: make_program(seed, i, args.mit, args.avoid, args.depth)
                 for i in indices}
+    # The trailing marker catches a clean early exit in the final program,
+    # even when both engines stop at the same point.
+    end = indices[-1] + 1
     source = prelude + "".join(
         "(%%begin %d)\n%s" % (i, program_source(programs[i])) for i in indices)
+    source += "(%%begin %d)\n" % end
     results = run_all(source, args.mit, args.timeout, workdir)
     why = compare(results, args.mit, args.stderr, expect_clean=True)
+    secs = {n: split_sections(r.out) for n, r in results.items()}
     if why is None:
-        missing = [i for i in indices
-                   if any("@@%d\n" % i not in r.out + "\n" for n, r in results.items()
-                          if n != "mit")]
-        if not missing:
+        missing = next((i for i in [*indices, end]
+                        if any(i not in sections for sections in secs.values())), None)
+        if missing is None:
             return []
-        why = ("abort", "output stops before program %d" % missing[0])
+        why = ("abort", "output stops before batch marker %d" % missing)
     # Narrow down to the programs whose sections differ, or - when an engine
     # stopped early - everything from the first missing section on.
     suspects = []
-    secs = {n: split_sections(r.out) for n, r in results.items()}
     for i in indices:
         outs = [secs[n].get(i) for n in secs]
         if any(o is None for o in outs) or len(set(outs)) > 1 or args.stderr \
@@ -1917,9 +1922,9 @@ def run_batch(seed, indices, args, workdir):
         allforms = []
         for i in indices:
             allforms += [["%begin", str(i)]] + programs[i]
-        w, _ = check_program(allforms, args.mit, args.timeout, workdir, args.stderr)
-        if w:
-            found.append((indices[0], allforms, (w[0], w[1] + " (whole batch)")))
+        allforms.append(["%begin", str(end)])
+        # Keep the original evidence even if replaying the batch succeeds.
+        found.append((indices[0], allforms, (why[0], why[1] + " (whole batch)")))
     return found
 
 
@@ -1962,7 +1967,7 @@ def main(argv=None):
     ap.add_argument("--shrink-runs", type=int, default=300,
                     help="maximum engine runs spent shrinking one program")
     ap.add_argument("--max-failures", type=int, default=5,
-                    help="stop after this many divergent programs")
+                    help="report at most this many divergent programs")
     ap.add_argument("--save", metavar="DIR",
                     help="write each minimised failing program to DIR")
     ap.add_argument("--print-program", type=int, metavar="N",
@@ -1974,6 +1979,15 @@ def main(argv=None):
     ap.add_argument("--known-bugs", action="store_true",
                     help="describe the known divergences being avoided and exit")
     args = ap.parse_args(argv)
+    for option in ("count", "batch", "jobs", "max_failures"):
+        if getattr(args, option) < 1:
+            ap.error("--%s must be positive" % option.replace("_", "-"))
+    for option in ("start", "depth", "shrink_runs", "print_program"):
+        value = getattr(args, option)
+        if value is not None and value < 0:
+            ap.error("--%s must be nonnegative" % option.replace("_", "-"))
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be finite and positive")
     args.avoid = frozenset() if args.no_avoid else frozenset(KNOWN_BUGS)
     if args.known_bugs:
         for name, text in KNOWN_BUGS.items():

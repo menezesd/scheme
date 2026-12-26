@@ -62,6 +62,36 @@ class DifferentialComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'timed out'):
                 runner.run_scheme(lambda path: ['scheme', path], '7', timeout=1)
 
+    def test_fuzzer_rejects_invalid_workloads(self):
+        for option, value in [("--batch", "-1"), ("--count", "0"),
+                              ("--jobs", "0"), ("--start", "-1"),
+                              ("--timeout", "nan"), ("--timeout", "inf"),
+                              ("--depth", "-1"), ("--max-failures", "0")]:
+            with self.subTest(option=option, value=value):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        fuzzer.main([option, value])
+                self.assertEqual(error.exception.code, 2)
+
+    def test_fuzzer_keeps_incomplete_batch_when_replay_succeeds(self):
+        args = SimpleNamespace(mit=False, stderr=False, timeout=1,
+                               depth=1, avoid=frozenset())
+        partial = fuzzer.Result("@@7\n42\n", "", 0, False, 0.1)
+        with patch.object(fuzzer, "run_all", return_value={"vm": partial, "cps": partial}), \
+             patch.object(fuzzer, "check_program", return_value=(None, {})):
+            failures = fuzzer.run_batch("1", [7], args, ".")
+        self.assertEqual(len(failures), 1)
+        index, forms, why = failures[0]
+        self.assertEqual(index, 7)
+        self.assertEqual(forms[-1], ["%begin", "8"])
+        self.assertEqual(why[0], "abort")
+
+    def test_fuzzer_checks_mit_status_even_with_identical_output(self):
+        good = fuzzer.Result("42", "", 0, False, 0.1)
+        bad = fuzzer.Result("42", "", 1, False, 0.1)
+        why = fuzzer.compare({"vm": good, "cps": good, "mit": bad}, True, False)
+        self.assertEqual(why[0], "mit")
+
     def test_fuzzer_reducer_tracks_mit_disagreement(self):
         result = lambda out: SimpleNamespace(out=out)
         engines = {'vm': result('1.0\n<error>\n'),
