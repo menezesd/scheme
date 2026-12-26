@@ -1923,16 +1923,11 @@ static unsigned string_to_number_value(unsigned str, int radix,
     char *s = require_string_ptr(str, name);
     if (!s)
         return TOK_ERROR;
-    // Parsing can allocate between components. Own a stable copy of the
-    // text independently of the Scheme string and its backing storage.
-    char *copy = checked_string_copy(s);
-    if (!copy) {
-        show_error("%s: out of memory", name);
-        return TOK_ERROR;
-    }
-    unsigned parsed = parse_number_string(copy, radix);
-    free(copy);
-    return parsed;
+    // Parsing can collect between components. The UTF-8 buffer of a
+    // live string or slice stays in place while its cell moves.
+    GC_GUARD;
+    gc_protect(&str);
+    return parse_number_string(s, radix);
 }
 
 static unsigned apply_arithmetic_primitive(unsigned prim_id, unsigned argc,

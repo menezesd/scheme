@@ -386,6 +386,10 @@
              (imag-part (sqrt (make-rectangular -4.0 -0.0)))
              (expt 0.0+0.0i 2)
              (expt 0.0+0.0i 0)))
+(check "complex parsing keeps the temporary slice alive between components"
+       1/3+2/7i
+       (string->number (string-slice (string-copy "x1/3+2/7iy") 1 9)))
+
 (check "nonfinite complex text survives collections" '(#t #t)
        (list (infinite? (real-part (string->number "+inf.0+1/3i")))
              (nan? (imag-part (string->number "1/3+nan.0i")))))
