@@ -3028,36 +3028,23 @@
 
 ;;; SRFI-1 set operations on lists
 
-; The C list search equivalent to elt=, or #f for any other predicate.
-; The standard equivalences are symmetric and have no observable side
-; effects, so the search may compare in either order.
-(define (%lset-memproc elt=)
-  (cond ((eq? elt= eqv?) memv)
-        ((eq? elt= equal?) %member)
-        ((eq? elt= eq?) memq)
-        (else #f)))
+; Index only built-in equivalences. Custom predicates can be asymmetric
+; and effectful, so retain their argument order and short-circuiting.
+(define (%lset-index maker lst)
+  (let ((table (maker (length lst))))
+    (for-each (lambda (x) (hash-table-set! table x #t)) lst)
+    table))
 
-(define (%lset-member? elt lst elt=)
-  (let ((mem (%lset-memproc elt=)))
-    (if mem
-        (if (mem elt lst) #t #f)
-        (let loop ((lst lst))
-          (cond ((null? lst) #f)
-                ((elt= (car lst) elt) #t)
-                (else (loop (cdr lst))))))))
+; A single index for membership in any of LISTS.
+(define (%lset-index-all maker lists)
+  (let ((table (%lset-index maker (car lists))))
+    (for-each (lambda (lst)
+                (for-each (lambda (x) (hash-table-set! table x #t)) lst))
+              (cdr lists))
+    table))
 
-; (elt= a b) with a from LEFT and b from RIGHT (SRFI-1 lset<=, lset=).
 (define (%lset-subset? left right elt=)
-  (let ((mem (%lset-memproc elt=)))
-    (if mem
-        (every (lambda (a) (mem a right)) left)
-        (every (lambda (a) (any (lambda (b) (elt= a b)) right)) left))))
-
-; Is ELT, from the first list, in LST?  (elt= elt b) for each b in LST.
-(define (%lset-contains? lst elt elt= mem)
-  (if mem
-      (mem elt lst)
-      (any (lambda (b) (elt= elt b)) lst)))
+  (every (lambda (a) (any (lambda (b) (elt= a b)) right)) left))
 
 (define (%lset-require-lists who lists)
   (%require-proper-list who lists)
@@ -3066,79 +3053,120 @@
 
 (define (lset<= elt= . lists)
   (%lset-require-lists "lset<=" lists)
-  (if (null? lists)
-      #t
-      (let loop ((lists lists))
-        (or (null? (cdr lists))
-            (and (%lset-subset? (car lists) (cadr lists) elt=)
-                 (loop (cdr lists)))))))
+  (let ((maker (%list-table-maker elt=)))
+    (let loop ((lists lists))
+      (or (null? lists) (null? (cdr lists))
+          (and (or (null? (car lists))
+                   (if maker
+                       (let ((table (%lset-index maker (cadr lists))))
+                         (every (lambda (x) (hash-table-exists? table x))
+                                (car lists)))
+                       (%lset-subset? (car lists) (cadr lists) elt=)))
+               (loop (cdr lists)))))))
+
+; Mark each distinct key of the first set once per subsequent operand.
+; The spine of LISTS supplies a fresh marker even for repeated operands.
+(define (%lset-equal? table lists)
+  (or (null? lists)
+      (let loop ((lst (car lists)) (missing (hash-table-size table)))
+        (if (null? lst)
+            (and (zero? missing) (%lset-equal? table (cdr lists)))
+            (let ((mark (hash-table-ref/default table (car lst) #f)))
+              (cond ((not mark) #f)
+                    ((eq? mark lists) (loop (cdr lst) missing))
+                    (else
+                     (hash-table-set! table (car lst) lists)
+                     (loop (cdr lst) (- missing 1)))))))))
 
 (define (lset= elt= . lists)
   (%lset-require-lists "lset=" lists)
-  (if (null? lists)
-      #t
-      (let loop ((lists lists))
-        (or (null? (cdr lists))
-            (and (%lset-subset? (car lists) (cadr lists) elt=)
-                 (%lset-subset? (cadr lists) (car lists)
-                                (if (%lset-memproc elt=)
-                                    elt=
-                                    (lambda (b a) (elt= a b))))
-                 (loop (cdr lists)))))))
+  (or (null? lists) (null? (cdr lists))
+      (let ((maker (%list-table-maker elt=)))
+        (if maker
+            (%lset-equal? (%lset-index maker (car lists)) (cdr lists))
+            (let loop ((lists lists))
+              (or (null? (cdr lists))
+                  (and (%lset-subset? (car lists) (cadr lists) elt=)
+                       (%lset-subset? (cadr lists) (car lists)
+                                      (lambda (b a) (elt= a b)))
+                       (loop (cdr lists)))))))))
 
-(define (lset-adjoin elt= list . elts)
-  (%require-proper-list "member" list)   ; as MIT reports it
-  (let loop ((elts elts) (result list))
+; A single adjoin only needs one search. For custom predicates, compare
+; each existing element to the candidate, in that order.
+(define (%lset-member? elt lst elt=)
+  (cond ((eq? elt= eqv?) (memv elt lst))
+        ((eq? elt= equal?) (%member elt lst))
+        ((eq? elt= eq?) (memq elt lst))
+        (else
+         (let loop ((lst lst))
+           (cond ((null? lst) #f)
+                 ((elt= (car lst) elt) #t)
+                 (else (loop (cdr lst))))))))
+
+; Grow one index along with RESULT. Adjoin shares its original tail,
+; whereas union starts with a fresh copy, including any duplicates.
+(define (%lset-adjoin elt= table result elts)
+  (let loop ((elts elts) (result result))
     (if (null? elts)
         result
         (let ((elt (car elts)))
-          (loop (cdr elts)
-                (if (%lset-member? elt result elt=)
-                    result
-                    (cons elt result)))))))
+          (if (if table
+                  (hash-table-exists? table elt)
+                  (%lset-member? elt result elt=))
+              (loop (cdr elts) result)
+              (begin
+                (if table (hash-table-set! table elt #t))
+                (loop (cdr elts) (cons elt result))))))))
 
-(define (%lset-union2 elt= first second)
-  (let loop ((rest second) (result (list-copy first)))
-    (if (null? rest)
-        result
-        (let ((elt (car rest)))
-          (loop (cdr rest)
-                (if (%lset-member? elt result elt=)
-                    result
-                    (cons elt result)))))))
+(define (lset-adjoin elt= list . elts)
+  (%require-proper-list "member" list)   ; as MIT reports it
+  (let ((maker (and (pair? elts) (pair? (cdr elts)) (%list-table-maker elt=))))
+    (%lset-adjoin elt= (and maker (%lset-index maker list)) list elts)))
 
 (define (lset-union elt= . lists)
   (%lset-require-lists "lset-union" lists)
   (if (null? lists)
       '()
-      (let loop ((lists (cdr lists)) (result (list-copy (car lists))))
-        (if (null? lists)
-            result
-            (loop (cdr lists) (%lset-union2 elt= result (car lists)))))))
+      (let* ((maker (and (pair? (cdr lists)) (%list-table-maker elt=)))
+             (table (and maker (%lset-index maker (car lists)))))
+        (let loop ((lists (cdr lists)) (result (list-copy (car lists))))
+          (if (null? lists)
+              result
+              (loop (cdr lists)
+                    (%lset-adjoin elt= table result (car lists))))))))
 
 (define (lset-intersection elt= first . rest)
   (%require-proper-list "lset-intersection" first)
   (%lset-require-lists "lset-intersection" rest)
-  (let ((mem (%lset-memproc elt=)))
-    (filter
-     (lambda (elt)
-       (let loop ((lists rest))
-         (or (null? lists)
-             (and (%lset-contains? (car lists) elt elt= mem)
-                  (loop (cdr lists))))))
-     first)))
+  (cond ((null? first) '())
+        ((null? rest) (list-copy first))
+        ((%list-table-maker elt=)
+         => (lambda (maker)
+              (if (any null? rest)
+                  '()
+                  (let ((tables (map (lambda (lst) (%lset-index maker lst)) rest)))
+                    (filter (lambda (x)
+                              (let loop ((tables tables))
+                                (or (null? tables)
+                                    (and (hash-table-exists? (car tables) x)
+                                         (loop (cdr tables))))))
+                            first)))))
+        (else
+         (filter (lambda (x)
+                   (every (lambda (lst) (any (lambda (y) (elt= x y)) lst)) rest))
+                 first))))
 
 (define (lset-difference elt= first . rest)
   (%require-proper-list "lset-difference" first)
   (%lset-require-lists "lset-difference" rest)
-  (let ((mem (%lset-memproc elt=)))
-    (filter
-     (lambda (elt)
-       (let loop ((lists rest))
-         (or (null? lists)
-             (and (not (%lset-contains? (car lists) elt elt= mem))
-                  (loop (cdr lists))))))
-     first)))
+  (let ((maker (and (pair? first) (pair? rest) (%list-table-maker elt=))))
+    (if maker
+        (let ((table (%lset-index-all maker rest)))
+          (filter (lambda (x) (not (hash-table-exists? table x))) first))
+        (filter (lambda (x)
+                  (every (lambda (lst) (not (any (lambda (y) (elt= x y)) lst)))
+                         rest))
+                first))))
 
 (define (lset-xor elt= . lists)
   (%lset-require-lists "lset-xor" lists)
@@ -3149,6 +3177,16 @@
               (lambda (a-b a-int-b)
                 (cond ((null? a-b) (lset-difference elt= b a))
                       ((null? a-int-b) (append b a))
+                      ((%list-table-maker elt=)
+                       => (lambda (maker)
+                            ; Test only against the intersection so repeated
+                            ; elements unique to B are all prepended.
+                            (let ((table (%lset-index maker a-int-b)))
+                              (fold (lambda (x ans)
+                                      (if (hash-table-exists? table x)
+                                          ans
+                                          (cons x ans)))
+                                    a-b b))))
                       (else (fold (lambda (xb ans)
                                     (if (member xb a-int-b elt=)
                                         ans
@@ -3161,9 +3199,16 @@
 (define (lset-diff+intersection elt= first . rest)
   (%require-proper-list "lset-diff+intersection" first)
   (%lset-require-lists "lset-diff+intersection" rest)
-  (let ((others (apply lset-union elt= rest)))
-    (values (lset-difference elt= first others)
-            (lset-intersection elt= first others))))
+  (let ((maker (%list-table-maker elt=)))
+    (if maker
+        (cond ((null? first) (values '() '()))
+              ((null? rest) (values (list-copy first) '()))
+              (else
+               (let ((table (%lset-index-all maker rest)))
+                 (partition (lambda (x) (not (hash-table-exists? table x))) first))))
+        (let ((others (apply lset-union elt= rest)))
+          (values (lset-difference elt= first others)
+                  (lset-intersection elt= first others))))))
 
 ; SRFI-1 linear-update procedures are permitted to be pure implementations.
 (define lset-union! lset-union)
