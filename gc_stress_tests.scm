@@ -20,6 +20,17 @@
         (display " - expected ") (write expected)
         (display " got ") (write actual) (newline))))
 
+(check "replaying the last argument preserves the evaluated prefix"
+       '((1 2 3) (1 2 4) (1 2 5))
+       (let ((resume #f) (log '()))
+         (let ((args ((lambda xs xs) 1 2 (call/cc (lambda (k) (set! resume k) 3)))))
+           (set! log (cons (list-copy args) log))
+           (let ((n (caddr args)))
+             (set-car! args 'modified)
+             (if (= n 5)
+                 (reverse log)
+                 (begin (gc-flip) (resume (+ n 1))))))))
+
 ;; Named-let loops go through the compiler's loop optimization, which reads
 ;; the loop parameter list out of the compile context. A stale copy there
 ;; emits SETs against the wrong symbols and the loop never terminates.

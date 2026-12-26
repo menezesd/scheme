@@ -413,6 +413,21 @@ void handle_cont_letrec_init(unsigned val, unsigned data, unsigned env,
     tramp_eval(next_val_expr, env, k2);
 }
 
+// Keep the current source pair in the continuation for backtraces.
+static void eval_next_argument(unsigned fn, unsigned reversed, unsigned rest,
+                               unsigned env, unsigned next)
+{
+    GC_GUARD;
+    gc_protect(&fn);
+    gc_protect(&rest);
+    gc_protect(&env);
+    gc_protect(&next);
+    unsigned inner = alloc_cons(reversed, rest);
+    unsigned data = alloc_cons(fn, inner);
+    unsigned k = make_cont(CONT_EVAL_ARGS, data, env, next);
+    tramp_eval(car(rest), env, k);
+}
+
 void handle_cont_eval_fn(unsigned val, unsigned data, unsigned env,
                          unsigned next)
 {
@@ -498,68 +513,33 @@ void handle_cont_eval_fn(unsigned val, unsigned data, unsigned env,
         return;
     }
 
-    // Protect fn, arg_exprs for GC during allocations
-    // Extract first_arg BEFORE allocations, protect it
-    unsigned first_arg = car(arg_exprs);
-    gc_protect(&fn);
-    gc_protect(&arg_exprs);
-    gc_protect(&first_arg);
-    unsigned inner = 0, fn_and_args = 0;
-    gc_protect(&inner);
-    gc_protect(&fn_and_args);
-    inner = alloc_cons(0, arg_exprs);
-    fn_and_args = alloc_cons(fn, inner);
-    unsigned k2 = make_cont(CONT_EVAL_ARGS, fn_and_args, env, next);
-    tramp_eval(first_arg, env, k2);
+    eval_next_argument(fn, 0, arg_exprs, env, next);
 }
 
 void handle_cont_eval_args(unsigned val, unsigned data, unsigned env,
                            unsigned next)
 {
     GC_GUARD;
-    // Protect all parameters - this function allocates and can trigger GC
-    gc_protect(&val);
-    gc_protect(&data);
+    unsigned fn = car(data);
+    unsigned reversed = cadr(data);
+    unsigned remaining = cdr(cddr(data));
+    gc_protect(&fn);
     gc_protect(&env);
     gc_protect(&next);
-
-    unsigned fn = car(data);
-    unsigned evaled_and_rest = cdr(data);
-    unsigned evaled_rev = car(evaled_and_rest);
-    // The frame holds the argument list from the one just evaluated on, not
-    // the ones after it: a source pointer into the call even while its last
-    // argument is evaluated, which is what lets a backtrace find the
-    // procedure the call is in (see cps_capture_backtrace).
-    unsigned remaining = cdr(cdr(evaled_and_rest));
-
-    // Protect fn, evaled_rev, and remaining before allocation
-    gc_protect(&fn);
-    gc_protect(&evaled_rev);
-    gc_protect(&remaining);
-    unsigned new_evaled_rev = alloc_cons(val, evaled_rev);
-
-    if (!remaining) {
-        // Reverse the evaluated args list; protect loop vars across allocs
-        unsigned args = 0;
-        gc_protect(&args);
-        for (unsigned l = new_evaled_rev; l; l = cdr(l)) {
-            gc_protect(&l);
-            args = alloc_cons(car(l), args);
-            gc_unprotect(1); // l
-        }
-        apply_function(fn, args, env, next);
-    } else {
-        gc_protect(&new_evaled_rev);
-        unsigned first_arg = car(remaining);
-        gc_protect(&first_arg);
-        unsigned inner = 0, new_data = 0;
-        gc_protect(&inner);
-        gc_protect(&new_data);
-        inner = alloc_cons(new_evaled_rev, remaining);
-        new_data = alloc_cons(fn, inner);
-        unsigned k2 = make_cont(CONT_EVAL_ARGS, new_data, env, next);
-        tramp_eval(first_arg, env, k2);
+    if (remaining) {
+        gc_protect(&remaining);
+        unsigned prefix = alloc_cons(val, reversed);
+        eval_next_argument(fn, prefix, remaining, env, next);
+        return;
     }
+
+    // The last value is already the tail of the result. Copy only the
+    // prefix, which a captured continuation may reuse on its next entry.
+    gc_protect(&reversed);
+    unsigned args = alloc_cons(val, 0);
+    for (; reversed; reversed = cdr(reversed))
+        args = alloc_cons(car(reversed), args);
+    apply_function(fn, args, env, next);
 }
 
 void handle_cont_apply_func(unsigned val, unsigned data, unsigned env,
