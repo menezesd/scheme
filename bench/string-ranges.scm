@@ -1,0 +1,10 @@
+; Widen small runs, then copy a narrow prefix within the same string.
+(define text (make-string 32000 #\a))
+(do ((i 4 (+ i 4))) ((= i (string-length text)))
+  (string-fill! text #\λ i (+ i 4)))
+(write (string=? (substring text 4 32000) (make-string 31996 #\λ)))
+(newline)
+(do ((i 4 (+ i 4))) ((= i (string-length text)))
+  (string-copy! text i text 0 4))
+(write (string=? text (make-string 32000 #\a)))
+(newline)

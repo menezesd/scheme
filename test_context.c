@@ -622,6 +622,14 @@ TEST(utf8_sparse_offsets_survive_gc_and_track_view_edits)
     unsigned edit[] = {root, MAKE_FIXNUM(132), replacement};
     ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, edit), CELL_UNSPECIFIC);
     ASSERT(!string_buffer_cache(GET_STRING_PTR(root))->indexed);
+    // A prefix read between edits must not evict the cursor at 132.
+    size_t prefix;
+    ASSERT(scheme_utf8_byte_offset_for_index(GET_STRING_PTR(root), 4, false,
+                                             &prefix, NULL));
+    ASSERT_EQ(prefix, 8);
+    ASSERT(scheme_utf8_char_at(GET_STRING_PTR(root), 133, &code));
+    ASSERT_EQ(code, 0x03BB);
+    ASSERT(!string_buffer_cache(GET_STRING_PTR(root))->indexed);
     ASSERT(scheme_utf8_char_at(GET_STRING_PTR(root), 901, &code));
     ASSERT_EQ(code, 0x03BB);
     root = 0;

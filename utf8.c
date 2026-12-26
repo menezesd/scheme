@@ -245,6 +245,15 @@ static size_t cached_offset(const char *s, string_utf8_cache *cache,
     size_t offset = points ? points->cursor : cache->offset;
     size_t distance = index > target ? index - target : target - index;
     if (distance >= CHECKPOINT_STRIDE) {
+        // A short prefix is cheap to read directly. Keep the cursor at
+        // the distant edit so copying that prefix to successive positions
+        // does not rebuild a checkpoint table after every width change.
+        if (target <= 8) {
+            size_t prefix = 0;
+            for (size_t i = 0; i < target; i++)
+                prefix += utf8_sequence_length((unsigned char)s[prefix]);
+            return prefix;
+        }
         if (target < distance) {
             index = offset = 0;
             distance = target;
