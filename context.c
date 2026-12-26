@@ -4390,7 +4390,7 @@ static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned),
     }
     case BT_HASHTABLE: {
         hash_table_data *ht = (hash_table_data *)CELL_PTR(cell);
-        if (!hash_table_data_well_formed(ht) || ht->rehash_pending)
+        if (!hash_table_data_well_formed(ht) || !ht->size || ht->rehash_pending)
             return;
         hash_weakness mode = ht->weakness;
         // Weak keys are resolved later. Queue every weak table so that
