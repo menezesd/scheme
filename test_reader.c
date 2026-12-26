@@ -1553,6 +1553,32 @@ TEST(port_pushback_spans_history_wrap)
     PASS();
 }
 
+TEST(line_chunks_preserve_pushback_and_reader_positions)
+{
+    char data[] = "123456789012345678901234567890 42\n17\nxyz";
+    FILE *port = fmemopen(data, sizeof(data) - 1, "r");
+    ASSERT(port != NULL);
+    char buf[64];
+    ASSERT_EQ(reader_port_line_chunk(port, buf, 30), 30);
+    ASSERT(reader_port_unget_bytes(port, data + 14, 16));
+    ASSERT_EQ(reader_port_line_chunk(port, buf, 12), 12);
+    ASSERT_EQ(memcmp(buf, data + 14, 12), 0);
+    ASSERT_EQ(reader_port_pending_bytes(port), 4);
+    ASSERT_EQ(reader_port_line_chunk(port, buf, 5), 5);
+    ASSERT_EQ(memcmp(buf, data + 26, 5), 0);
+    ASSERT(deep_equal(read_obj_repl(port), MAKE_FIXNUM(42)));
+    ASSERT_EQ(reader_get_line(), 1);
+    ASSERT_EQ(reader_get_col(), 33);
+    ASSERT_EQ(reader_port_line_chunk(port, buf, sizeof(buf)), 1);
+    ASSERT_EQ(buf[0], '\n');
+    ASSERT(deep_equal(read_obj_repl(port), MAKE_FIXNUM(17)));
+    ASSERT_EQ(reader_get_line(), 2);
+    ASSERT_EQ(reader_get_col(), 2);
+    reader_forget_port(port);
+    fclose(port);
+    PASS();
+}
+
 TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten)
 {
     FILE *first = fmemopen((void *)"ab", 2, "r");
@@ -2194,6 +2220,7 @@ int main(void)
     RUN_TEST(first_character_read_can_be_unread_before_a_datum_read);
     RUN_TEST(port_byte_sequence_pushback_is_atomic);
     RUN_TEST(port_pushback_spans_history_wrap);
+    RUN_TEST(line_chunks_preserve_pushback_and_reader_positions);
     RUN_TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten);
     RUN_TEST(port_offset_tracking_still_detects_external_reads);
     RUN_TEST(read_obj_from_memory_reports_consumed_bytes_and_fold_case);

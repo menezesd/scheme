@@ -1140,37 +1140,35 @@ unsigned apply_io_primitive(unsigned prim_id, unsigned argc, unsigned *argv)
         size_t cap = sizeof(small);
         size_t len = 0;
 
-        int c;
         for (;;) {
-            c = reader_port_getc(fport);
-            if (c == EOF || c == '\n')
+            size_t room = cap - len;
+            size_t got = reader_port_line_chunk(fport, buf + len, room);
+            len += got;
+            if (got && buf[len - 1] == '\n') {
+                len--;
                 break;
-            if (c == 0) {
+            }
+            if (got && !buf[len - 1]) {
                 free(heap);
                 show_error("read-line: null character in string");
                 return TOK_ERROR;
             }
-            if (len + 1 >= cap) {
-                if (!grow_read_buffer(&heap, small, len, &cap, "read-line",
-                                      "line too long")) {
+            if (got < room) {
+                if (ferror(fport)) {
                     free(heap);
+                    show_error("read-line: read failed");
                     return TOK_ERROR;
                 }
-                buf = heap;
+                if (!len)
+                    return CELL_EOF_OBJECT;
+                break;
             }
-            buf[len++] = (char)c;
-        }
-
-        if (c == EOF && ferror(fport)) {
-            free(heap);
-            show_error("read-line: read failed");
-            return TOK_ERROR;
-        }
-
-        // EOF with no characters read -> return eof-object
-        if (c == EOF && len == 0) {
-            free(heap);
-            return CELL_EOF_OBJECT;
+            if (!grow_read_buffer(&heap, small, len, &cap, "read-line",
+                                  "line too long")) {
+                free(heap);
+                return TOK_ERROR;
+            }
+            buf = heap;
         }
 
         const char *utf8_error = NULL;

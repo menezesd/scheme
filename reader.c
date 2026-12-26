@@ -79,9 +79,10 @@ static input_state reader = {.line = 1, .fold_case = true};
 static void input_advance(input_state *input, int c)
 {
     if (c == '\n') {
-        input->line++;
+        if (input->line < INT_MAX)
+            input->line++;
         input->col = 0;
-    } else {
+    } else if (input->col < INT_MAX) {
         input->col++;
     }
 }
@@ -2954,22 +2955,60 @@ size_t reader_port_pending_bytes(FILE *port)
     return input ? (size_t)input->pending : 0;
 }
 
-int reader_port_getc(FILE *port)
+// Create the state before fetching, so its initial ftell precedes the
+// bytes that reader_port_note_bytes_read will count.
+static input_state *port_input_for_read(FILE *port)
 {
     input_state *input = port_input(port);
-    if (input && input->pending)
-        return input_reread(input);
-    // Create the state before fetching, so its one ftell sees the stream
-    // where it is now and the byte below can be counted on top of it.
-    if (!input)
-        input = &port_state_create(port)->input;
+    return input ? input : &port_state_create(port)->input;
+}
 
+int reader_port_getc(FILE *port)
+{
+    input_state *input = port_input_for_read(port);
+    if (input->pending)
+        return input_reread(input);
     int c = getc_unlocked(port);
     if (c != EOF) {
         input_note(input, c);
         reader_port_note_bytes_read(port, 1);
     }
     return c;
+}
+
+size_t reader_port_line_chunk(FILE *port, char *buf, size_t capacity)
+{
+    input_state *input = port_input_for_read(port);
+    size_t used = 0;
+    while (used < capacity && input->pending) {
+        int c = input_reread(input);
+        buf[used++] = (char)c;
+        if (c == '\n' || c == 0)
+            return used;
+    }
+
+    size_t start = used;
+    while (used < capacity) {
+        int c = getc_unlocked(port);
+        if (c == EOF)
+            break;
+        buf[used++] = (char)c;
+        if (c == '\n' || c == 0)
+            break;
+    }
+    reader_port_note_bytes_read(port, used - start);
+
+    // Only the final byte could be a newline. Advance over any prefix
+    // that would already have fallen out of the pushback history.
+    if (used - start > READER_PUSHBACK_CAP) {
+        size_t skip = used - start - READER_PUSHBACK_CAP;
+        input->col = skip > (size_t)(INT_MAX - input->col)
+                         ? INT_MAX : input->col + (int)skip;
+        start += skip;
+    }
+    for (; start < used; start++)
+        input_note(input, (unsigned char)buf[start]);
+    return used;
 }
 
 int reader_port_peekc(FILE *port)

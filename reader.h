@@ -54,6 +54,10 @@ size_t reader_port_pending_bytes(FILE *port);
 int reader_port_getc(FILE *port);
 int reader_port_peekc(FILE *port);
 
+// Read up to capacity bytes through the first newline or NUL, inclusive.
+// A short result without either terminator means EOF or a stream error.
+size_t reader_port_line_chunk(FILE *port, char *buf, size_t capacity);
+
 // Put back the most recently read byte, preserving reader pushback state.
 // Returns false if the byte cannot be restored.
 bool reader_port_ungetc(FILE *port, int c);
