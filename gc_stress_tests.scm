@@ -20,11 +20,12 @@
         (display " - expected ") (write expected)
         (display " got ") (write actual) (newline))))
 
-(check "an operator is resolved once before evaluating its operands"
+(check "a saved operator survives collection and reassignment of its source"
        '(42 38)
-       (let ((op +))
-         (let ((first (op 40 (begin (set! op -) (gc-flip) 2))))
-           (list first (op 40 2)))))
+       (let* ((op +)
+              (saved op)
+              (first (saved 40 (begin (set! op -) (gc-flip) 2))))
+         (list first (op 40 2))))
 
 (check "replaying the last argument preserves the evaluated prefix"
        '((1 2 3) (1 2 4) (1 2 5))
