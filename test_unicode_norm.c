@@ -160,10 +160,32 @@ TEST(unicode_targeted_normalization)
     PASS();
 }
 
+TEST(unicode_long_combining_sequences)
+{
+    // Leading marks and marks following a starter form separate runs.
+    // Acute and grave both have class 230 and must keep their order.
+    uint32_t input[193], expected[193];
+    for (size_t base = 0; base <= 97; base += 97) {
+        for (size_t i = 0; i < 32; i++) {
+            input[base + 3 * i] = 0x0301;
+            input[base + 3 * i + 1] = 0x0327;
+            input[base + 3 * i + 2] = 0x0300;
+            expected[base + i] = 0x0327;
+            expected[base + 32 + 2 * i] = 0x0301;
+            expected[base + 33 + 2 * i] = 0x0300;
+        }
+    }
+    input[96] = expected[96] = 'x';
+    assert_normalized_codepoints(input, 193, expected, 193, PSTRNFD);
+    assert_normalized_codepoints(expected, 193, expected, 193, PSTRNFKD);
+    PASS();
+}
+
 int main(void)
 {
     init_heap();
     RUN_TEST(unicode_normalization_fixture);
     RUN_TEST(unicode_targeted_normalization);
+    RUN_TEST(unicode_long_combining_sequences);
     TEST_SUMMARY("unicode normalization");
 }

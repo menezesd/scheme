@@ -577,25 +577,62 @@ static bool decompose_codepoint(uint32_t codepoint, bool compatibility,
     return true;
 }
 
-static void reorder_combining_marks(codepoint_buffer *buf)
+// Keep equal classes in input order. Insertion sort handles the usual short
+// sequences, but a long run of marks can otherwise cost quadratic time.
+static bool sort_marks(uint32_t *marks, size_t count)
 {
-    size_t segment_start = 0;
-    for (size_t i = 0; i <= buf->length; i++) {
-        if (i == buf->length || unicode_combining_class(buf->data[i]) == 0) {
-            for (size_t j = segment_start + 1; j < i; j++) {
-                uint32_t ch = buf->data[j];
-                uint8_t ccc = unicode_combining_class(ch);
-                size_t k = j;
-                while (k > segment_start &&
-                       unicode_combining_class(buf->data[k - 1]) > ccc) {
-                    buf->data[k] = buf->data[k - 1];
-                    k--;
-                }
-                buf->data[k] = ch;
+    if (count <= 32) {
+        for (size_t j = 1; j < count; j++) {
+            uint32_t ch = marks[j];
+            uint8_t ccc = unicode_combining_class(ch);
+            size_t k = j;
+            while (k && unicode_combining_class(marks[k - 1]) > ccc) {
+                marks[k] = marks[k - 1];
+                k--;
             }
-            segment_start = i + 1;
+            marks[k] = ch;
         }
+        return true;
     }
+
+    // The input is already part of a buffer of at least this size.
+    uint32_t *sorted = checked_malloc_size(count * sizeof(*sorted));
+    if (!sorted)
+        return false;
+    size_t offsets[UINT8_MAX + 1] = {0};
+    for (size_t i = 0; i < count; i++)
+        offsets[unicode_combining_class(marks[i])]++;
+    size_t next = 0;
+    for (size_t c = 0; c <= UINT8_MAX; c++) {
+        size_t frequency = offsets[c];
+        offsets[c] = next;
+        next += frequency;
+    }
+    for (size_t i = 0; i < count; i++)
+        sorted[offsets[unicode_combining_class(marks[i])]++] = marks[i];
+    memcpy(marks, sorted, count * sizeof(*sorted));
+    free(sorted);
+    return true;
+}
+
+static bool reorder_combining_marks(codepoint_buffer *buf)
+{
+    size_t start = 0;
+    uint8_t previous = 0;
+    bool unordered = false;
+    for (size_t i = 0; i <= buf->length; i++) {
+        uint8_t ccc = i == buf->length ? 0 : unicode_combining_class(buf->data[i]);
+        if (ccc == 0) {
+            if (unordered && !sort_marks(buf->data + start, i - start))
+                return false;
+            start = i + 1;
+            unordered = false;
+        } else if (ccc < previous) {
+            unordered = true;
+        }
+        previous = ccc;
+    }
+    return true;
 }
 
 static void compose_codepoints(codepoint_buffer *buf)
@@ -713,7 +750,11 @@ static unsigned normalized_string_value(unsigned arg, bool compatibility,
         }
     }
 
-    reorder_combining_marks(&decomposed);
+    if (!reorder_combining_marks(&decomposed)) {
+        cp_buffer_free(&decomposed);
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
     if (compose)
         compose_codepoints(&decomposed);
 
