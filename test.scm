@@ -5055,6 +5055,22 @@
               ((error-object? exn) #t)
               (else #f))
         (record-a-x record-b-instance)))
+(test "large record validation compares field names by identity"
+      '(#t "define-record-type: duplicate field name"
+           "define-record-type: constructor field is not a record field")
+      (let* ((names (map (lambda (_) (string->uninterned-symbol "x")) (iota 256)))
+             (specs (map (lambda (name) (list name (gensym))) names)))
+        (define (check fields specs)
+          (guard (e ((error-object? e) (error-object-message e)))
+            (validate-record-type-spec 'r 'make-r fields 'r? specs)))
+        (list (check (reverse names) specs)
+              (check names (append specs (list (cadr specs))))
+              (check (append names '(x)) specs))))
+(test "record duplicate checks keep memq behavior on improper lists"
+      '(#t error)
+      (list (record-duplicates? '(a a . b))
+            (guard (e ((error-object? e) 'error))
+              (record-duplicates? '(a b b . c)))))
 (test "record rejects duplicate fields"
       #t
       (guard (exn
@@ -8718,6 +8734,11 @@
   (begin (define (f x) (* x 2)) (define (g x) (+ x 1))))
 (import (prefix (test-lib renames) tl:))
 (import (rename (test-lib renames) (f tl-f)))
+(test "rename rejects a collision with an unchanged base export"
+      '("import: conflicting renamed identifiers" ((rename (scheme base) (car cdr))))
+      (guard (e ((error-object? e)
+                 (list (error-object-message e) (error-object-irritants e))))
+        (%import-set-bindings '(rename (scheme base) (car cdr)))))
 (test "define-library export rename and import prefix/rename" '(4 3 4 3 5)
       (list (tl:f 2) (tl:h 2) (tl-f 2) (h 2)
             (let () (import (only (test-lib renames) f) (except (test-lib renames) f)) (h 4))))

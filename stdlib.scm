@@ -3764,10 +3764,23 @@
         ((pred (car lst)) #t)
         (else (record-any pred (cdr lst)))))
 
+; Keep memq for short lists and its original short-circuit and error
+; behavior for improper or circular inputs.
+(define (%record-name-index names)
+  (and (proper-list? names)
+       (>= (length names) 128)
+       (%lset-index make-strong-eq-hash-table names)))
+
+(define (%record-duplicates? names index)
+  (if index
+      (< (hash-table-size index) (length names))
+      (let loop ((rest names))
+        (cond ((null? rest) #f)
+              ((memq (car rest) (cdr rest)) #t)
+              (else (loop (cdr rest)))))))
+
 (define (record-duplicates? lst)
-  (cond ((null? lst) #f)
-        ((memq (car lst) (cdr lst)) #t)
-        (else (record-duplicates? (cdr lst)))))
+  (%record-duplicates? lst (%record-name-index lst)))
 
 (define (record-field-spec-name spec)
   (if (and (pair? spec) (symbol? (car spec)))
@@ -3808,12 +3821,15 @@
   (if (record-duplicates? constructor-fields)
       (error "define-record-type: duplicate constructor field"
              constructor-fields))
-  (let ((field-names (map record-field-spec-name field-specs)))
-    (if (record-duplicates? field-names)
+  (let* ((field-names (map record-field-spec-name field-specs))
+         (field-index (%record-name-index field-names)))
+    (if (%record-duplicates? field-names field-index)
         (error "define-record-type: duplicate field name" field-names))
     (for-each
      (lambda (field)
-       (if (not (memq field field-names))
+       (if (not (if field-index
+                    (hash-table-exists? field-index field)
+                    (memq field field-names)))
            (error "define-record-type: constructor field is not a record field"
                   field)))
      constructor-fields)
