@@ -1235,7 +1235,7 @@ static unsigned string_set_value(unsigned str, unsigned index,
     // buffer keeps its cached character count, so a loop of width-changing
     // sets does not rescan the whole string each time.
     size_t end_byte = start_byte + removed;
-    size_t old_byte_len = end_byte + strlen(s + end_byte);
+    size_t old_byte_len = string_buffer_edit_length(s, end_byte);
     if (encoded_len > SIZE_MAX - (old_byte_len - removed) - 1) {
         show_error("%s: result too large", name);
         return TOK_ERROR;

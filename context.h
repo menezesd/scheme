@@ -734,8 +734,10 @@ typedef struct {
 
 string_utf8_cache *string_buffer_cache(const char *string);
 void string_cache_reset_offsets(string_utf8_cache *cache);
+// Byte length given a known prefix of end bytes, reusing the last splice.
+size_t string_buffer_edit_length(const char *string, size_t end);
 // Replace bytes [at, at + removed) of the registered, mutable string buffer
-// string (byte_len bytes long) with inserted bytes, resizing it with realloc
+// string (byte_len bytes long) with inserted bytes, growing it with realloc
 // rather than copying it. Returns the buffer, which may have moved, or NULL
 // (leaving string unchanged) if memory is exhausted. The buffer keeps its
 // registry node and cached count, but resets offsets and generation.

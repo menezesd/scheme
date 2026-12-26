@@ -1051,15 +1051,16 @@ static inline bool strport_sync_source(string_port *sp)
         return false;
     char *s = GET_STRING_PTR(sp->source_string);
     // Re-deriving the offsets scans the source from its start, which made
-    // every read O(n). Skip it while the source buffer is unchanged.
-    if (s && s == sp->synced_source && sp->synced_epoch == string_buffer_epoch)
+    // every read O(n). Check the epoch or generation before comparing
+    // synced_source, since a moving splice can end its lifetime.
+    if (s && sp->synced_epoch == string_buffer_epoch && s == sp->synced_source)
         return true;
     // The type tag alone is not enough: corrupted string cells can contain
     // arbitrary pointers, and the UTF-8 helpers dereference the buffer.
     uint64_t generation;
     if (!s || !string_buffer_generation(s, &generation))
         return false;
-    if (s == sp->synced_source && generation == sp->synced_generation) {
+    if (generation == sp->synced_generation && s == sp->synced_source) {
         sp->synced_epoch = string_buffer_epoch;
         return true;
     }

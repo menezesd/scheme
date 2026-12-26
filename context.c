@@ -632,31 +632,42 @@ void string_register(char *string)
                           "string_register: malloc failed");
 }
 
+// Consecutive splices usually edit one buffer. Keep its sizes here to
+// avoid enlarging every registry node. Equal-width writes preserve both,
+// and replacing or collecting the buffer unregisters it first.
+static struct {
+    ptr_registry_node *node;
+    size_t length;
+    size_t capacity; // excludes the terminator
+} last_splice;
+
+size_t string_buffer_edit_length(const char *string, size_t end)
+{
+    if (last_splice.node && last_splice.node->ptr == string)
+        return last_splice.length;
+    return end + strlen(string + end);
+}
+
+// Cache the node, whose address survives a moving splice. Both caches
+// must drop it before the registry can recycle it.
+static ptr_registry_node *last_string_node;
+
 void string_unregister(char *string)
 {
+    if (last_splice.node && last_splice.node->ptr == string)
+        last_splice.node = NULL;
+    if (last_string_node && last_string_node->ptr == string)
+        last_string_node = NULL;
     string_buffer_epoch++;
     ptr_registry_unregister(&string_registry, string);
 }
 
-// The registry node of a string buffer, or NULL. A program that looks at one
-// character of a string tends to look at the next.
 static ptr_registry_node *string_node(const char *string)
 {
-    static struct {
-        const char *string;
-        ptr_registry_node *node;
-        uint64_t epoch;
-    } last;
-    if (last.string != string || last.epoch != string_buffer_epoch || !string) {
-        ptr_registry_node *node =
+    if (!last_string_node || last_string_node->ptr != string)
+        last_string_node =
             (ptr_registry_node *)ptr_registry_find(&string_registry, string);
-        if (!node)
-            return NULL;
-        last.string = string;
-        last.node = node;
-        last.epoch = string_buffer_epoch;
-    }
-    return last.node;
+    return last_string_node;
 }
 
 bool string_is_registered(const char *string)
@@ -688,34 +699,45 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
         return NULL;
     size_t new_len = byte_len - removed + inserted;
     size_t tail = byte_len - at - removed + 1; // including the terminator
-    // Detach the node before realloc can free the old address.
-    ptr_registry_node *node = ptr_registry_detach(&string_registry, string);
     char *result = string;
-    if (inserted <= removed) {
-        memmove(string + at + inserted, string + at + removed, tail);
-        char *shrunk = checked_realloc_size(string, new_len + 1);
-        if (shrunk)
-            result = shrunk;
-    } else {
-        result = checked_realloc_size(string, new_len + 1);
+    ptr_registry_node *node = string_node(string);
+    size_t capacity = node && node == last_splice.node
+                          ? last_splice.capacity : byte_len;
+    if (new_len > capacity) {
+        // Grow geometrically, falling back to the exact request under
+        // memory pressure. Detach before realloc can free the old address.
+        size_t extra = new_len / 4;
+        capacity = extra <= SIZE_MAX - 1 - new_len ? new_len + extra : new_len;
+        if (node)
+            ptr_registry_detach(&string_registry, string);
+        result = checked_realloc_size(string, capacity + 1);
+        if (!result && capacity != new_len) {
+            capacity = new_len;
+            result = checked_realloc_size(string, capacity + 1);
+        }
         if (!result) {
             if (node)
                 ptr_registry_attach(&string_registry, node);
             return NULL;
         }
-        memmove(result + at + inserted, result + at + removed, tail);
+        if (node) {
+            node->ptr = result;
+            ptr_registry_attach(&string_registry, node);
+        }
     }
+    memmove(result + at + inserted, result + at + removed, tail);
     memcpy(result + at, bytes, inserted);
-    // Invalidate borrowed ports and the cursor even if realloc stayed put.
+    // Invalidate borrowed ports and the cursor even when reusing capacity.
     string_buffer_epoch++;
     if (node) {
-        node->ptr = result;
         string_cache_reset_offsets(&node->utf8);
         node->generation = string_buffer_epoch;
-        ptr_registry_attach(&string_registry, node);
     } else {
         string_register(result);
     }
+    last_splice.node = node;
+    last_splice.length = new_len;
+    last_splice.capacity = capacity;
     return result;
 }
 

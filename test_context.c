@@ -629,6 +629,27 @@ TEST(utf8_sparse_offsets_survive_gc_and_track_view_edits)
     PASS();
 }
 
+TEST(string_splice_forgets_unregistered_buffer_sizes)
+{
+    char *buffer = checked_string_copy_len("abcd", 4);
+    ASSERT(buffer != NULL);
+    string_register(buffer);
+    buffer = string_buffer_splice(buffer, 4, 1, 1, "λ", 2);
+    ASSERT(buffer != NULL);
+    ASSERT(string_is_registered(buffer));
+    ASSERT_EQ(string_buffer_edit_length(buffer, 3), 5);
+    string_unregister(buffer);
+    ASSERT(!string_is_registered(buffer));
+
+    // Reuse the allocation and registry slot with a shorter string.
+    memcpy(buffer, "ab", 3);
+    string_register(buffer);
+    ASSERT_EQ(string_buffer_edit_length(buffer, 1), 2);
+    string_unregister(buffer);
+    free(buffer);
+    PASS();
+}
+
 TEST(utf8_cursor_distinguishes_reused_buffer_addresses)
 {
     char *buffer = checked_string_copy_len("a𝄞b", sizeof("a𝄞b") - 1);
@@ -9142,6 +9163,7 @@ int main(void)
     RUN_TEST(utf8_cursors_survive_interleaved_scans);
     RUN_TEST(utf8_sparse_offsets_follow_scattered_reads);
     RUN_TEST(utf8_sparse_offsets_survive_gc_and_track_view_edits);
+    RUN_TEST(string_splice_forgets_unregistered_buffer_sizes);
     RUN_TEST(utf8_cursor_distinguishes_reused_buffer_addresses);
     RUN_TEST(string_copy_of_existing_range_keeps_buffers_registered);
     RUN_TEST(string_copy_ascii_overlap_keeps_source_buffer_and_updates_view);
