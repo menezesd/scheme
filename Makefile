@@ -148,10 +148,15 @@ test-stdlib: $(TARGET)
 	for mode in '' --interpreter; do \
 		out=$$(echo "(write (fluid-let ((apply (lambda args 'user)))" \
 		            "(list (guard (e (#t e)) 'normal)" \
-		            "(guard (e (#t e)) (raise 'caught)) (apply + '()))))" | \
+		            "(guard (e (#t e)) (raise 'caught))" \
+		            "((cut list 1 <...>) 2)" \
+		            "(call-with-port (open-input-string \"x\") read)" \
+		            "(call-with-values (lambda ()" \
+		            "  (with-timings (lambda () (values 1 2)) list)) list)" \
+		            "(apply + '()))))" | \
 		        ./$(TARGET) $$mode --stdlib "$$tmp" /dev/stdin) || { echo "$$out"; exit 1; }; \
-		if [ "$$out" != '(normal caught user)' ]; then \
-			echo "guard with unintegrated apply $$mode failed: $$out"; exit 1; \
+		if [ "$$out" != '(normal caught (1 2) x (1 2) user)' ]; then \
+			echo "stdlib with unintegrated apply $$mode failed: $$out"; exit 1; \
 		fi; \
 	done
 

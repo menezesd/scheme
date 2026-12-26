@@ -1526,6 +1526,25 @@
           (delete-file path)
           result)))
 
+(test "port wrappers forward zero, one and multiple values on normal return"
+      '(() (x) (a b c) #f)
+      (let* ((path (temporary-file-path))
+             (port (open-input-string ""))
+             (out (call-with-values
+                    (lambda ()
+                      (with-output-to-file path
+                        (lambda () (write 'x) (values))))
+                    list))
+             (in (call-with-values
+                   (lambda () (with-input-from-file path read))
+                   list))
+             (many (call-with-values
+                     (lambda ()
+                       (call-with-port port (lambda (p) (values 'a 'b 'c))))
+                     list)))
+        (delete-file path)
+        (list out in many (input-port-open? port))))
+
 (test "with-output-to-file restores on continuation escape" "after"
       (let ((old (current-output-port))
             (p (open-output-string))

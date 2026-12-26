@@ -2071,6 +2071,8 @@
   (let ((port (open-output-file filename)))
     (call-with-port port proc)))
 
+; As in dynamic-wind, the port wrappers can hold any number of values in
+; one binding while they record a normal return.
 ; with-input-from-file temporarily redirects current-input-port
 ; The port to restore is captured each time the extent is entered, so a
 ; continuation that re-enters after the outer port changed restores the
@@ -2084,11 +2086,9 @@
         (set! old-port (current-input-port))
         (set-current-input-port! new-port))
       (lambda ()
-        (call-with-values
-          thunk
-          (lambda results
-            (set! returned? #t)
-            (apply values results))))
+        (let ((result (thunk)))
+          (set! returned? #t)
+          result))
       (lambda ()
         (set-current-input-port! old-port)
         (if returned?
@@ -2104,11 +2104,9 @@
         (set! old-port (current-output-port))
         (set-current-output-port! new-port))
       (lambda ()
-        (call-with-values
-          thunk
-          (lambda results
-            (set! returned? #t)
-            (apply values results))))
+        (let ((result (thunk)))
+          (set! returned? #t)
+          result))
       (lambda ()
         (set-current-output-port! old-port)
         (if returned?
@@ -6668,11 +6666,9 @@
     (dynamic-wind
       (lambda () #f)
       (lambda ()
-        (call-with-values
-          (lambda () (proc port))
-          (lambda results
-            (set! returned? #t)
-            (apply values results))))
+        (let ((result (proc port)))
+          (set! returned? #t)
+          result))
       (lambda ()
         (if returned?
             (close-port port))))))
@@ -8106,14 +8102,13 @@
 (define (with-timings thunk receiver)
   (let ((process-start (process-time-clock))
         (real-start (real-time-clock)))
-    (call-with-values thunk
-      (lambda results
-        (let ((process-end (process-time-clock))
-              (real-end (real-time-clock)))
-          (receiver (- process-end process-start)
-                    0
-                    (- real-end real-start))
-          (apply values results))))))
+    (let ((result (thunk)))
+      (let ((process-end (process-time-clock))
+            (real-end (real-time-clock)))
+        (receiver (- process-end process-start)
+                  0
+                  (- real-end real-start))
+        result))))
 
 ;;; --- Tracing ----------------------------------------------------------------
 ;;; (trace name) rebinds the variable name to a wrapper that reports each call
