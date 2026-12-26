@@ -5824,6 +5824,17 @@
       (read (open-input-string "#e1.50")))
 (test "reader exact decimal exponent" 125
       (read (open-input-string "#e1.25e2")))
+(test "decimal precision markers and signed exponents"
+      '(100.0 0.01 1200.0 1.0 3/25 100.0-0.1i 29-2i)
+      (list 1s2 1F-2 1.2D+3 1l0 #e1.2d-1 1d+2-1s-1i #x1d-2i))
+(test "signed precision-marker symbols round trip"
+      '("+1d3" "-1s2+1f-3i" "+1l2@0")
+      (map (lambda (s)
+             (symbol->string
+              (read (open-input-string (write-to-string (string->symbol s))))))
+           '("+1d3" "-1s2+1f-3i" "+1l2@0")))
+(test "malformed precision markers" '(#f #f #f #f #f)
+      (map string->number '("1d" "1.0s-" "1e2f3" "0x1d2" "1f.5")))
 (test "escaped identifier preserves case and spaces" 9
       (let ((|Hello World| 9)) |Hello World|))
 (test "escaped identifier scalar escape" 11

@@ -12,6 +12,13 @@ bool lowered_optional_max_arity(unsigned params, unsigned *max);
 // Read and return the next token from input
 unsigned read_token(void);
 
+// The reader and symbol writer must agree on signed decimal spellings.
+static inline bool decimal_exponent_marker(char c)
+{
+    return c == 'e' || c == 'E' || c == 's' || c == 'S' || c == 'f' ||
+           c == 'F' || c == 'd' || c == 'D' || c == 'l' || c == 'L';
+}
+
 // Parse a decimal literal as an exact number (e.g. "1.5" => 3/2).
 // Sets *handled to false if the string is not a plain decimal literal.
 unsigned read_exact_decimal_number(const char *s, bool *handled);

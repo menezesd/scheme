@@ -1010,7 +1010,7 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
     }
 
     int64_t exponent = 0;
-    if (*p == 'e' || *p == 'E') {
+    if (decimal_exponent_marker(*p)) {
         saw_decimal_syntax = true;
         p++;
         bool exp_neg = false;
@@ -1176,11 +1176,27 @@ static unsigned parse_decimal_real(const char *s)
     if (!isdigit((unsigned char)digits[0]) &&
         !(digits[0] == '.' && isdigit((unsigned char)digits[1])))
         return ctx.atom_false;
-    if (strpbrk(s, "xXpP"))
+    if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
         return ctx.atom_false;
+
+    // Scheme's precision markers all select binary64 here. Keep ordinary
+    // decimals allocation-free and only rewrite the non-C spellings.
+    char *copy = NULL;
+    const char *marker = strpbrk(s, "sSfFdDlL");
+    if (marker) {
+        copy = checked_string_copy(s);
+        if (!copy) {
+            show_error("numeric literal: out of memory");
+            return TOK_ERROR;
+        }
+        copy[marker - s] = 'e';
+        s = copy;
+    }
     char *end;
     double value = strtod(s, &end);
-    return *end == '\0' ? store_inexact(value) : ctx.atom_false;
+    bool complete = *end == '\0';
+    free(copy);
+    return complete ? store_inexact(value) : ctx.atom_false;
 }
 
 static unsigned parse_real_component(const char *s, int radix,
@@ -1335,7 +1351,7 @@ unsigned parse_number_string(const char *s, int default_radix)
         if (s[i] != '+' && s[i] != '-')
             continue;
         // In hexadecimal, e is a digit, so #x1e-2i has a separator here.
-        if (radix == 10 && (s[i - 1] == 'e' || s[i - 1] == 'E'))
+        if (radix == 10 && decimal_exponent_marker(s[i - 1]))
             continue;
         separator = s + i;
     }

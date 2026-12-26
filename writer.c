@@ -788,7 +788,7 @@ static bool decimal_real_syntax(const char *s, size_t len)
     }
     if (int_digits + frac_digits == 0)
         return false;
-    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+    if (i < len && decimal_exponent_marker(s[i])) {
         i++;
         if (i < len && (s[i] == '+' || s[i] == '-'))
             i++;
@@ -816,8 +816,8 @@ static bool decimal_number_syntax(const char *s)
         return decimal_real_syntax(s, len);
     size_t separator = 0;
     for (size_t i = 1; i < len - 1; i++) {
-        if ((s[i] == '+' || s[i] == '-') && s[i - 1] != 'e' &&
-            s[i - 1] != 'E')
+        if ((s[i] == '+' || s[i] == '-') &&
+            !decimal_exponent_marker(s[i - 1]))
             separator = i;
     }
     if (separator ? !decimal_real_syntax(s, separator)
