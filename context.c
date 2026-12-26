@@ -99,10 +99,10 @@ typedef struct ptr_registry_node {
     union {
         unsigned len;
         string_utf8_cache utf8;
-        struct ptr_registry_node *views; // head for a root string cell
         struct {
-            struct ptr_registry_node *prev, *next;
-        } sibling;
+            struct view_interval *views;
+            size_t view_count; // includes empty slices
+        };
     };
     union {
         uint64_t generation;
@@ -221,9 +221,10 @@ static ptr_registry_node *ptr_registry_register(ptr_registry *registry,
     node->ptr = ptr;
     if (registry == &string_registry)
         node->utf8 = (string_utf8_cache){0};
-    else if (registry == &string_view_roots)
+    else if (registry == &string_view_roots) {
         node->views = NULL;
-    else
+        node->view_count = 0;
+    } else
         node->len = len;
     node->generation = string_buffer_epoch;
     size_t idx = ptr_registry_hash(ptr, registry->bucket_count);
@@ -741,8 +742,101 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
     return result;
 }
 
-// string-slice flattens nested ranges. Index by the original cell, whose
-// buffer may be replaced on any edit. These links do not keep views alive.
+// string-slice flattens nested ranges. Keep an AVL tree of nonempty
+// half-open character intervals per original cell, independent of its
+// replaceable byte buffer. These weak links never keep a view alive.
+typedef struct view_interval {
+    string_view_data *view;
+    struct view_interval *child[2];
+    size_t max_end;
+    int height;
+} view_interval;
+
+static int interval_height(const view_interval *tree)
+{
+    return tree ? tree->height : 0;
+}
+
+static void interval_update(view_interval *tree)
+{
+    tree->height = 1;
+    tree->max_end = tree->view->end;
+    for (int i = 0; i < 2; i++) {
+        const view_interval *child = tree->child[i];
+        if (!child)
+            continue;
+        if (child->height >= tree->height)
+            tree->height = child->height + 1;
+        if (child->max_end > tree->max_end)
+            tree->max_end = child->max_end;
+    }
+}
+
+static view_interval *interval_promote(view_interval *tree, int side)
+{
+    view_interval *top = tree->child[side];
+    tree->child[side] = top->child[!side];
+    top->child[!side] = tree;
+    interval_update(tree);
+    interval_update(top);
+    return top;
+}
+
+static view_interval *interval_balance(view_interval *tree)
+{
+    int diff = interval_height(tree->child[1]) - interval_height(tree->child[0]);
+    if (diff >= -1 && diff <= 1) {
+        interval_update(tree);
+        return tree;
+    }
+    int side = diff > 0;
+    view_interval *heavy = tree->child[side];
+    if (interval_height(heavy->child[!side]) > interval_height(heavy->child[side]))
+        tree->child[side] = interval_promote(heavy, !side);
+    return interval_promote(tree, side);
+}
+
+// External view addresses are stable across GC and distinguish equal starts.
+static int interval_side(const view_interval *tree, const string_view_data *view)
+{
+    if (view->start != tree->view->start)
+        return view->start > tree->view->start;
+    return (uintptr_t)view > (uintptr_t)tree->view;
+}
+
+static view_interval *interval_insert(view_interval *tree, string_view_data *view)
+{
+    if (!tree) {
+        tree = checked_malloc_size(sizeof(*tree));
+        LISP_ASSERT_MSG(tree != NULL, "string_view_register: interval malloc failed");
+        *tree = (view_interval){.view = view, .max_end = view->end, .height = 1};
+        return tree;
+    }
+    int side = interval_side(tree, view);
+    tree->child[side] = interval_insert(tree->child[side], view);
+    return interval_balance(tree);
+}
+
+static view_interval *interval_remove(view_interval *tree, string_view_data *view)
+{
+    if (tree->view == view) {
+        if (!tree->child[0] || !tree->child[1]) {
+            view_interval *child = tree->child[0] ? tree->child[0] : tree->child[1];
+            free(tree);
+            return child;
+        }
+        view_interval *next = tree->child[1];
+        while (next->child[0])
+            next = next->child[0];
+        tree->view = next->view;
+        tree->child[1] = interval_remove(tree->child[1], next->view);
+    } else {
+        int side = interval_side(tree, view);
+        tree->child[side] = interval_remove(tree->child[side], view);
+    }
+    return interval_balance(tree);
+}
+
 void string_view_register(string_view_data *view)
 {
     if (!view || string_view_is_registered(view))
@@ -753,11 +847,9 @@ void string_view_register(string_view_data *view)
         &string_view_roots, &cons_cells[view->parent], 0,
         "string_view_register: root malloc failed");
     node->view_root = root;
-    node->sibling.prev = NULL;
-    node->sibling.next = root->views;
-    if (root->views)
-        root->views->sibling.prev = node;
-    root->views = node;
+    root->view_count++;
+    if (view->start < view->end)
+        root->views = interval_insert(root->views, view);
 }
 
 void string_view_unregister(string_view_data *view)
@@ -768,15 +860,9 @@ void string_view_unregister(string_view_data *view)
     // A dead sibling's parent field can still point into from-space.
     // The shared root node remains valid until the last sibling is swept.
     ptr_registry_node *root = node->view_root;
-    ptr_registry_node *prev = node->sibling.prev;
-    ptr_registry_node *next = node->sibling.next;
-    if (next)
-        next->sibling.prev = prev;
-    if (prev)
-        prev->sibling.next = next;
-    else
-        root->views = next;
-    if (!root->views)
+    if (view->start < view->end)
+        root->views = interval_remove(root->views, view);
+    if (--root->view_count == 0)
         ptr_registry_unregister(&string_view_roots, root->ptr);
     release_registry_node(node);
 }
@@ -832,6 +918,35 @@ static void string_view_refresh(string_view_data *view)
     string_register(copy);
 }
 
+static void refresh_intervals(const view_interval *tree, size_t start, size_t stop,
+                              const char *bytes, size_t width)
+{
+    if (!tree || tree->max_end <= start)
+        return;
+    refresh_intervals(tree->child[0], start, stop, bytes, width);
+    string_view_data *view = tree->view;
+    if (view->start >= stop)
+        return;
+    refresh_intervals(tree->child[1], start, stop, bytes, width);
+    if (view->end <= start)
+        return;
+    if (bytes) {
+        size_t offset, end;
+        size_t relative = start - view->start;
+        const char *error = NULL;
+        if (string_is_registered(view->data) &&
+            scheme_utf8_byte_offset_for_index(
+                view->data, relative, false, &offset, &error) &&
+            scheme_utf8_byte_offset_for_index(
+                view->data, relative + 1, true, &end, &error) &&
+            end - offset == width) {
+            memcpy(view->data + offset, bytes, width);
+            return;
+        }
+    }
+    string_view_refresh(view);
+}
+
 static void refresh_string_views(unsigned parent, size_t start, size_t stop,
                                  const char *bytes, size_t width)
 {
@@ -839,28 +954,8 @@ static void refresh_string_views(unsigned parent, size_t start, size_t stop,
         return;
     const ptr_registry_node *root =
         ptr_registry_find(&string_view_roots, &cons_cells[parent]);
-    if (!root)
-        return;
-    for (ptr_registry_node *node = root->views; node; node = node->sibling.next) {
-        string_view_data *view = node->ptr;
-        if (start >= view->end || stop <= view->start || view->start == view->end)
-            continue;
-        if (bytes) {
-            size_t offset, end;
-            size_t relative = start - view->start;
-            const char *error = NULL;
-            if (string_is_registered(view->data) &&
-                scheme_utf8_byte_offset_for_index(
-                    view->data, relative, false, &offset, &error) &&
-                scheme_utf8_byte_offset_for_index(
-                    view->data, relative + 1, true, &end, &error) &&
-                end - offset == width) {
-                memcpy(view->data + offset, bytes, width);
-                continue;
-            }
-        }
-        string_view_refresh(view);
-    }
+    if (root)
+        refresh_intervals(root->views, start, stop, bytes, width);
 }
 
 void string_views_refresh(unsigned parent, size_t start, size_t end)
