@@ -7436,6 +7436,36 @@ TEST(setvar_updates)
     PASS();
 }
 
+TEST(lookup_tracks_shadowing_aliases_and_collection)
+{
+    GC_GUARD;
+    unsigned x = atom_from_string("lookup-shadow");
+    gc_protect(&x);
+    unsigned y = atom_from_string("lookup-alias");
+    gc_protect(&y);
+    unsigned global = empty_environment();
+    gc_protect(&global);
+    defvar(x, MAKE_FIXNUM(1), global);
+    unsigned env = extend_env_empty(global);
+    gc_protect(&env);
+    defvar(y, MAKE_FIXNUM(0), env);
+    int64_t id = CELL_ID(x);
+    ASSERT_EQ(lookup(id, env), MAKE_FIXNUM(1));
+    setvar(id, MAKE_FIXNUM(2), global);
+    ASSERT_EQ(lookup_silent(id, env), MAKE_FIXNUM(2));
+    defvar(x, MAKE_FIXNUM(3), env);
+    ASSERT_EQ(lookup(id, env), MAKE_FIXNUM(3));
+    ASSERT_EQ(lookup(id, global), MAKE_FIXNUM(2));
+    defvar_alias(x, y, env_find_binding_cell(CELL_ID(y), env), env);
+    ASSERT_EQ(lookup(id, env), MAKE_FIXNUM(0));
+    setvar(CELL_ID(y), MAKE_FIXNUM(4), env);
+    ASSERT_EQ(lookup(id, env), MAKE_FIXNUM(4));
+    gc(0);
+    ASSERT_EQ(lookup(id, env), MAKE_FIXNUM(4));
+    ASSERT_EQ(lookup(id, global), MAKE_FIXNUM(2));
+    PASS();
+}
+
 TEST(lookup_rejects_malformed_environment)
 {
     unsigned x = atom_from_string("malformed-lookup");
@@ -9522,6 +9552,7 @@ int main(void)
     RUN_TEST(defvar_multiple);
     RUN_TEST(defvar_overwrites);
     RUN_TEST(setvar_updates);
+    RUN_TEST(lookup_tracks_shadowing_aliases_and_collection);
     RUN_TEST(lookup_rejects_malformed_environment);
     RUN_TEST(lookup_silent_rejects_malformed_frame);
     RUN_TEST(environment_cycle_is_rejected);

@@ -782,7 +782,8 @@ void env_index_gc_update(unsigned (*collector)(unsigned))
 
 // The scan behind env_find_in_frame, which gives up once it has passed
 // `limit` bindings without finding var: 1 found, 0 not found, -1 gave up.
-static int env_scan_frame(int64_t var, unsigned vars, unsigned vals,
+static inline __attribute__((always_inline))
+int env_scan_frame(int64_t var, unsigned vars, unsigned vals,
                           unsigned *val_cell_out, unsigned *value_out,
                           unsigned limit)
 {
@@ -860,7 +861,8 @@ static bool env_frame_is_user(unsigned frame)
 // ENV_INDEX_MIN_BINDINGS bindings without finding the name hands over to the
 // index, so a small frame - every compile-time and call frame - is walked
 // once rather than counted and then walked.
-static bool env_find_in_frame_indexed(unsigned frame, int64_t var,
+static inline __attribute__((always_inline))
+bool env_find_in_frame_indexed(unsigned frame, int64_t var,
                                       unsigned vars, unsigned vals,
                                       unsigned *val_cell_out,
                                       unsigned *value_out)
@@ -1545,6 +1547,9 @@ static void scan_defined_names(name_scan *sc)
 void env_integrate_primitives(unsigned sys_env, const char *stdlib_source,
                               size_t length)
 {
+    // Replacing the integrated environment can change which cell a
+    // system binding denotes even if the old binding itself is untouched.
+    env_invalidate_cache();
     if (!sys_env) {
         free(integrated_marks);
         integrated_marks = NULL;
@@ -1604,11 +1609,30 @@ const char *env_integrations_changed(void)
     return NULL;
 }
 
+// Share the VM's binding stamps. Collections and shadowing invalidate
+// cells, while assignments are visible by reading the cell on each hit.
+// Aliases and integrated bindings still use the full resolution rules.
+typedef struct {
+    uint64_t stamp;
+    int64_t var;
+    unsigned env;
+    unsigned cell;
+} lookup_slot;
+
 // Internal lookup - returns TOK_ERROR if not found (no error message)
 static unsigned lookup_internal(int64_t var, unsigned env)
 {
     if (!find_first_frame(var, &env))
         return TOK_ERROR;
+    enum { SLOT_COUNT = 256 };
+    static lookup_slot slots[SLOT_COUNT];
+    unsigned origin = env;
+    lookup_slot *slot = &slots[((unsigned)var ^ env) % SLOT_COUNT];
+    if (slot->cell && slot->env == origin && slot->var == var &&
+        slot->stamp == env_binding_stamp(var) &&
+        !IS_BINDING_REF(car(slot->cell)))
+        return car(slot->cell);
+
     while (env) {
         // The stdlib's own link to the system frame (env.h).
         if (env == ctx.global_environment && name_integrated(var))
@@ -1629,6 +1653,10 @@ static unsigned lookup_internal(int64_t var, unsigned env)
                 unsigned integrated = integrated_alias_value(val_cell);
                 if (integrated != TOK_ERROR)
                     return integrated;
+            }
+            if (!IS_BINDING_REF(car(val_cell))) {
+                *slot = (lookup_slot){env_binding_stamp(var), var, origin, val_cell};
+                env_note_binding_cached(var);
             }
             return value;
         }
