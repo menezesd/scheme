@@ -472,6 +472,7 @@ PROBES = [
     "(case 'a ((a) => (lambda (x) (list x x))) (else 'no))",
     "(case 'z ((a) 'no) (else => list))",
     "(cond ((assv 1 '((1 2))) => cadr) (else 'no))",
+    "(guard (e (#t 'caught)) (call-with-current-continuation (lambda (k) (let ((x (expt 0 -4))) (+ x (k 9))))))",
     "(call-with-current-continuation (lambda (k) (+ 1 (k 42))))",
     "(call-with-values (lambda () (values 1 2)) list)",
     "(let-values (((a b) (values 1 2))) (list a b))",

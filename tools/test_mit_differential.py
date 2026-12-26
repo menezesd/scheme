@@ -101,6 +101,23 @@ class DifferentialComparisonTests(unittest.TestCase):
         engines['mit'] = result('1.\n<error>\n')
         self.assertIsNone(fuzzer.signature(engines, mit=True))
 
+    def test_fuzzer_sequences_error_before_callcc_escape(self):
+        # Seed 420040, program 192 reduced to (+ (expt 0 -4) (k 9)).
+        gen = fuzzer.Gen(None, "p192-", mit=True)
+        with patch.object(gen, "fresh", return_value="k"), \
+             patch.object(gen, "chance", return_value=False), \
+             patch.object(gen, "g_int", side_effect=[["expt", "0", "-4"], "9", "1"]), \
+             patch.object(gen, "g_bool", return_value="#t"):
+            expr = gen.callcc_escape({}, 0)
+        forms = [["%p", ["lambda", [], expr]]]
+        with tempfile.TemporaryDirectory() as workdir:
+            results = fuzzer.run_all(fuzzer.MIT_PRELUDE + fuzzer.program_source(forms),
+                                     bool(fuzzer.MIT), 10, workdir)
+        for engine, result in results.items():
+            with self.subTest(engine=engine):
+                self.assertEqual(result.status(), "ok", result.err)
+                self.assertEqual(result.out.strip(), "<error>")
+
     def test_fuzzer_failed_initializers_keep_global_types(self):
         predicates = {fuzzer.INT: 'exact-integer?', fuzzer.RAT: 'rational?',
                       fuzzer.REAL: 'inexact?', fuzzer.BOOL: 'boolean?',

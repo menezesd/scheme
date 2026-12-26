@@ -1114,10 +1114,14 @@ class Gen:
                                                   [k, x]]],
                       self.g_ilist(env, b)],
                      self.g_int(env, b)]]
+        # Evaluate the first operand before the escape can bypass an error
+        # in it (e.g. (expt 0 -4)). Derive the name to preserve the RNG stream.
+        lhs = k + "-lhs"
         return ["call-with-current-continuation",
-                ["lambda", [k], ["+", self.g_int(env, b),
-                                 ["if", self.g_bool(env, b), [k, self.g_int(env, b)],
-                                  self.g_int(env, b)]]]]
+                ["lambda", [k],
+                 ["let", [[lhs, self.g_int(env, b)]],
+                  ["+", lhs, ["if", self.g_bool(env, b), [k, self.g_int(env, b)],
+                              self.g_int(env, b)]]]]]
 
     def callcc_reentry(self, env, b):
         kk, n, c = self.fresh("kk"), self.fresh("n"), self.fresh("c")
