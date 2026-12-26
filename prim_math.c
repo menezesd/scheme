@@ -814,6 +814,18 @@ static unsigned inexact_rational_sqrt(const bignum *num, const bignum *den,
     size_t num_bits = bn_bit_length(num), den_bits = bn_bit_length(den);
     bool large = num_bits >= den_bits;
     size_t half = (large ? num_bits - den_bits : den_bits - num_bits) / 2;
+    // At a bit-length difference of DBL_MAX_EXP the leading bits
+    // decide whether the ratio overflows. For a finite input MIT takes
+    // the square root of the rounded ratio, just as for smaller inputs.
+    if (large && num_bits - den_bits == DBL_MAX_EXP) {
+        double quotient;
+        if (!bn_ratio_to_double(num, den, &quotient)) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+        if (isfinite(quotient))
+            return store_inexact(sqrt(quotient));
+    }
     if ((large && num_bits - den_bits >= DBL_MAX_EXP) ||
         (!large && den_bits - num_bits >= (size_t)(DBL_MANT_DIG - DBL_MIN_EXP))) {
         double result;

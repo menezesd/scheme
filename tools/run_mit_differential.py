@@ -315,6 +315,7 @@ PROBES = [
     "(atan 0+2i)",
     "(imag-part (atan 0+1i))",
     "(imag-part (atan 0-1i))",
+    "(let ((x (/ (+ (expt 2 1026) 1) 7))) (= (sqrt x) (sqrt (inexact x))))",
     "(imag-part (sqrt (make-rectangular -4.0 -0.0)))",
     "(sqrt 1.7e308+1.7e308i)",
     "(log 1.7e308+1.7e308i)",

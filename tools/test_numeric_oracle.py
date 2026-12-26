@@ -426,6 +426,10 @@ def rational_sqrt_cases(rng):
                 math.isqrt(value.denominator) ** 2 == value.denominator):
             continue
         ratios.append(value)
+    # Both ratios fit binary64. The first has a bit-length gap of 1024,
+    # the second 1023. Rounding the root directly gives a different result.
+    ratios.extend((fractions.Fraction((8 << 1023) + 1, 7),
+                   fractions.Fraction((11 << 1023) + 1, 9)))
     return [(f"(inexact (sqrt {value.numerator}/{value.denominator}))",
              math.sqrt(float(value))) for value in ratios]
 
@@ -493,8 +497,12 @@ def extreme_rational_sqrt_cases(rng):
         bits = denominator.bit_length() + rng.randrange(1024, 2043)
         numerator = rng.getrandbits(bits) | (1 << (bits - 1))
         value = fractions.Fraction(numerator, denominator)
+        # A 1024-bit gap can still yield a finite ratio, even before
+        # reduction. Use the same finite-input contract as rational_sqrt_cases.
+        rounded = ratio_float(value)
+        expected = math.sqrt(rounded) if math.isfinite(rounded) else ("sqrt", value)
         cases.append((f"(inexact (sqrt {value.numerator}/{value.denominator}))",
-                      ("sqrt", value)))
+                      expected))
     return cases
 
 
