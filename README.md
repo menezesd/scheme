@@ -710,6 +710,7 @@ make bench
 bench/run.py --against ../old/vesper fib sort  # compare two builds
 bench/run.py --mit                             # and with MIT's interpreter
 bench/run.py --against ../old/vesper hash-pop unicode-scan vector-sort
+bench/run.py --against ../old/vesper duplicates list-sets unicode-index
 ```
 
 `bench/` holds small programs that each stress one part of the system.

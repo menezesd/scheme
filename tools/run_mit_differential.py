@@ -961,6 +961,26 @@ PROBES.extend([
           (hash-table-set! h a 'found)
           (list (hash-table-ref/default h b 'missing)
                 (length (delete-duplicates (list a b a) eqv?))))""",
+    """(let ((a (iota 80)) (b (reverse (iota 80))) (c (iota 80 40)))
+          (list (lset= eqv? a b a) (lset<= eqv? a b c)
+                (length (lset-union eqv? a b c))
+                (lset-intersection eqv? a b c) (lset-difference eqv? a c)
+                (lset-xor eqv? a c)
+                (call-with-values (lambda () (lset-diff+intersection eqv? a c)) list)))""",
+    """(let* ((a (vector 1)) (b (vector 1)) (xs (list a b b a))
+              (removed (cddr xs)) (kept (delete-duplicates! xs eq?)))
+          (list (length kept) (eq? kept xs) (eq? (cadr kept) b) (null? (cdr removed))))""",
+    """(let ((a (list 1)) (b (list 1)))
+          (map (lambda (cmp)
+                 (let ((xs (list a b a #f #f)))
+                   (list (length (delete-duplicates xs cmp))
+                         (length (lset-intersection cmp xs (list b)))
+                         (length (lset-difference cmp xs (list b))))))
+               (list eq? eqv? equal?)))""",
+    r"""(let* ((s (make-string 4096 #\λ)) (x (string-ref s 2000)) (y (string-ref s 3000)))
+           (string-set! s 17 #\a)
+           (string-set! s 3000 #\界)
+           (list x y (string-ref s 17) (string-ref s 3000) (substring s 2999 3002)))""",
     "(list (lset= eq? '(a b) '(b a)) (lset<= eqv? '(1 2) '(2)) (lset<= equal? '(\"a\") '(\"b\" \"a\")))",
     "(list (lset-difference = '(1. 2. 3.) '(2 3)) (lset-intersection (lambda (a b) (> a b)) '(1 2 3) '(1)) (lset-adjoin (lambda (a b) (eq? a b)) '(a b) 'c 'a))",
     "(list (last '(1 2 3)) (last '(1 2 . 3)) (except-last-pair! (list 1 2 3)) (append! (list 1) '(2 . 3)) (dotted-list? '(1 . 2)) (dotted-list? '(1 2)) (dotted-list? (circular-list 1)))",
