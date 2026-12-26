@@ -860,21 +860,23 @@ static void eval_step(void)
                 head_value = TOK_ERROR;
         }
 
-        // Not a special form - evaluate function position first
-        GC_GUARD;
         unsigned arg_exprs = cdr(id);
         if (!list_length_checked(arg_exprs, NULL, "application")) {
             cps_signal_current_error(env, cont);
             return;
         }
+        if (head_value != TOK_ERROR) {
+            // Dispatch already resolved this identifier. Enter the same
+            // handler directly, counting progress as apply_cont_step does.
+            eval_reset_macro_expansion_depth();
+            handle_cont_eval_fn(head_value, arg_exprs, env, cont);
+            return;
+        }
+        GC_GUARD;
         gc_protect(&head);
-        gc_protect(&head_value);
         gc_protect(&env);
         unsigned k = make_cont(CONT_EVAL_FN, arg_exprs, env, cont);
-        if (head_value != TOK_ERROR)
-            tramp_apply(head_value, k);
-        else
-            tramp_eval(head, env, k);
+        tramp_eval(head, env, k);
         return;
     }
 

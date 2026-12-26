@@ -20,6 +20,12 @@
         (display " - expected ") (write expected)
         (display " got ") (write actual) (newline))))
 
+(check "an operator is resolved once before evaluating its operands"
+       '(42 38)
+       (let ((op +))
+         (let ((first (op 40 (begin (set! op -) (gc-flip) 2))))
+           (list first (op 40 2)))))
+
 (check "replaying the last argument preserves the evaluated prefix"
        '((1 2 3) (1 2 4) (1 2 5))
        (let ((resume #f) (log '()))
