@@ -3106,8 +3106,6 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
     return 0;
 }
 
-// (hash-table-set! table key value ...) stores each pair in turn, as MIT 12
-// does.
 // MIT exposes the same immutable name on every symbol->string call.
 // A weak datum preserves identity as long as a caller can observe it,
 // without permanently retaining a Scheme string for each atom.
@@ -3167,6 +3165,7 @@ static unsigned make_string_from_symbol(unsigned sym, const char *name)
     return result;
 }
 
+// MIT stores each complete key/value pair in turn.
 static unsigned hash_table_set_pairs(unsigned argc, unsigned *argv,
                                      const char *name)
 {
@@ -3278,6 +3277,17 @@ static unsigned hash_table_enumerate(unsigned table_arg, const char *name,
     unsigned count, snapshot;
     do {
         count = ht->size;
+        // A collection during snapshot allocation can empty a weak table.
+        // Preserve each operation's result shape without scanning buckets.
+        if (!count) {
+            if (mode == HT_SNAPSHOT)
+                return alloc_vector(0);
+            if (mode == HT_ENTRIES) {
+                unsigned empty[] = {0, 0};
+                return values_from_argv(2, empty);
+            }
+            return 0;
+        }
         if (count > UINT_MAX / stride) {
             show_error("%s: table too large", name);
             return TOK_ERROR;

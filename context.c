@@ -1755,6 +1755,9 @@ static inline bool cell_type_owns_external(int t)
 
 void hash_table_clear_entries(hash_table_data *table)
 {
+    table->pop_limit = 0;
+    if (!table->size)
+        return;
     for (unsigned i = 0; i < table->capacity; i++) {
         hash_entry *entry = table->buckets[i];
         while (entry) {
@@ -1765,7 +1768,6 @@ void hash_table_clear_entries(hash_table_data *table)
         table->buckets[i] = NULL;
     }
     table->size = 0;
-    table->pop_limit = 0;
 }
 
 static void free_external_cell_data(unsigned x)

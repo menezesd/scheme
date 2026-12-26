@@ -11035,6 +11035,20 @@
               (let ((p (hash-table eqv? 1 2)))
                 (call-with-values (lambda () (hash-table-pop! p))
                   (lambda (k v) (list k v (hash-table-size p))))))))
+(test "empty table enumeration after deletion, clear and reuse"
+      '(() () () (() ()) () (7 99))
+      (let ((h (make-strong-eqv-hash-table 1024)))
+        (hash-table-set! h 3 4)
+        (hash-table-delete! h 3)
+        (hash-table-clear! h)
+        (let* ((keys (hash-table-keys h))
+               (vals (hash-table-values h))
+               (alist (hash-table->alist h))
+               (entries (call-with-values (lambda () (hash-table-entries h)) list))
+               (mapped (hash-table-map->list cons h)))
+          (hash-table-set! h 7 99)
+          (list keys vals alist entries mapped
+                (call-with-values (lambda () (hash-table-pop! h)) list)))))
 (test "hash-table-pop! on an empty table"
       '(#t #t)
       (let ((message (ht-report (lambda () (hash-table-pop! (make-equal-hash-table))))))
