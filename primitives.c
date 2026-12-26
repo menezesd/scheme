@@ -1250,7 +1250,7 @@ static unsigned string_set_value(unsigned str, unsigned index,
     CELL_PTR(str) = result;
     scheme_utf8_note_char_replaced(result, (size_t)idx, start_byte,
                                    encoded_len == 1, new_byte_len);
-    string_views_refresh(str, (size_t)idx, (size_t)idx + 1);
+    string_views_replace_char(str, (size_t)idx, encoded, encoded_len);
     return 0;
 }
 

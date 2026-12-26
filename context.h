@@ -752,7 +752,7 @@ bool string_cell_is_view(unsigned value);
 char *string_cell_data(unsigned value);
 bool string_cell_is_immutable(unsigned value);
 void string_views_refresh(unsigned parent, size_t start, size_t end);
-// Propagate an edit that preserves this character's UTF-8 width.
+// Propagate a single character edit, including UTF-8 width changes.
 void string_views_replace_char(unsigned parent, size_t index,
                                const char *bytes, size_t width);
 void string_mark_immutable(char *string);

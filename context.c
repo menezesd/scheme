@@ -633,19 +633,34 @@ void string_register(char *string)
                           "string_register: malloc failed");
 }
 
-// Consecutive splices usually edit one buffer. Keep its sizes here to
-// avoid enlarging every registry node. Equal-width writes preserve both,
-// and replacing or collecting the buffer unregisters it first.
-static struct {
+// Keep sizes for a few active buffers so interleaved edits (including
+// a parent and its slices) can reuse spare capacity without enlarging
+// every registry node. On eviction, strlen recovers the length and
+// the next splice conservatively assumes no spare capacity.
+typedef struct {
     ptr_registry_node *node;
     size_t length;
     size_t capacity; // excludes the terminator
-} last_splice;
+} splice_sizes;
+
+enum { SPLICE_SLOTS = 4 };
+static splice_sizes recent_splices[SPLICE_SLOTS];
+
+static splice_sizes *find_splice(const char *string)
+{
+    for (unsigned i = 0; i < SPLICE_SLOTS; i++) {
+        splice_sizes *sizes = &recent_splices[i];
+        if (sizes->node && sizes->node->ptr == string)
+            return sizes;
+    }
+    return NULL;
+}
 
 size_t string_buffer_edit_length(const char *string, size_t end)
 {
-    if (last_splice.node && last_splice.node->ptr == string)
-        return last_splice.length;
+    splice_sizes *sizes = find_splice(string);
+    if (sizes)
+        return sizes->length;
     return end + strlen(string + end);
 }
 
@@ -655,8 +670,9 @@ static ptr_registry_node *last_string_node;
 
 void string_unregister(char *string)
 {
-    if (last_splice.node && last_splice.node->ptr == string)
-        last_splice.node = NULL;
+    splice_sizes *sizes = find_splice(string);
+    if (sizes)
+        sizes->node = NULL;
     if (last_string_node && last_string_node->ptr == string)
         last_string_node = NULL;
     string_buffer_epoch++;
@@ -702,8 +718,8 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
     size_t tail = byte_len - at - removed + 1; // including the terminator
     char *result = string;
     ptr_registry_node *node = string_node(string);
-    size_t capacity = node && node == last_splice.node
-                          ? last_splice.capacity : byte_len;
+    splice_sizes *sizes = find_splice(string);
+    size_t capacity = sizes ? sizes->capacity : byte_len;
     if (new_len > capacity) {
         // Grow geometrically, falling back to the exact request under
         // memory pressure. Detach before realloc can free the old address.
@@ -733,12 +749,14 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
     if (node) {
         string_cache_reset_offsets(&node->utf8);
         node->generation = string_buffer_epoch;
+        if (!sizes) {
+            static unsigned next_slot;
+            sizes = &recent_splices[next_slot++ % SPLICE_SLOTS];
+        }
+        *sizes = (splice_sizes){node, new_len, capacity};
     } else {
         string_register(result);
     }
-    last_splice.node = node;
-    last_splice.length = new_len;
-    last_splice.capacity = capacity;
     return result;
 }
 
@@ -918,6 +936,33 @@ static void string_view_refresh(string_view_data *view)
     string_register(copy);
 }
 
+// A single width change can be spliced into each overlapping slice.
+// Keep its cursor near the edit, just as for the parent buffer.
+static bool replace_view_char(string_view_data *view, size_t index,
+                              const char *bytes, size_t width)
+{
+    char *data = view->data;
+    size_t offset, end;
+    if (!string_is_registered(data) ||
+        !scheme_utf8_byte_offset_for_index(data, index, false, &offset, NULL) ||
+        !scheme_utf8_byte_offset_for_index(data, index + 1, true, &end, NULL))
+        return false;
+    size_t removed = end - offset;
+    if (removed == width) {
+        memcpy(data + offset, bytes, width);
+        return true;
+    }
+    size_t length = string_buffer_edit_length(data, end);
+    char *result = string_buffer_splice(data, length, offset, removed,
+                                        bytes, width);
+    if (!result)
+        return false;
+    view->data = result;
+    scheme_utf8_note_char_replaced(result, index, offset, width == 1,
+                                   length - removed + width);
+    return true;
+}
+
 static void refresh_intervals(const view_interval *tree, size_t start, size_t stop,
                               const char *bytes, size_t width)
 {
@@ -930,20 +975,8 @@ static void refresh_intervals(const view_interval *tree, size_t start, size_t st
     refresh_intervals(tree->child[1], start, stop, bytes, width);
     if (view->end <= start)
         return;
-    if (bytes) {
-        size_t offset, end;
-        size_t relative = start - view->start;
-        const char *error = NULL;
-        if (string_is_registered(view->data) &&
-            scheme_utf8_byte_offset_for_index(
-                view->data, relative, false, &offset, &error) &&
-            scheme_utf8_byte_offset_for_index(
-                view->data, relative + 1, true, &end, &error) &&
-            end - offset == width) {
-            memcpy(view->data + offset, bytes, width);
-            return;
-        }
-    }
+    if (bytes && replace_view_char(view, start - view->start, bytes, width))
+        return;
     string_view_refresh(view);
 }
 
