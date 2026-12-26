@@ -536,6 +536,99 @@ TEST(utf8_cursors_survive_interleaved_scans)
     PASS();
 }
 
+TEST(utf8_sparse_offsets_follow_scattered_reads)
+{
+    char buffer[2561];
+    for (size_t i = 0; i < 256; i++)
+        memcpy(buffer + 10 * i, "aλ中𝄞", 10);
+    buffer[2560] = 0;
+    string_register(buffer);
+    string_utf8_cache *cache = string_buffer_cache(buffer);
+    const size_t within[] = {0, 1, 3, 6};
+    size_t offset;
+    for (size_t i = 0; i <= 1024; i++) {
+        ASSERT(scheme_utf8_byte_offset_for_index(buffer, i, true, &offset, NULL));
+        ASSERT_EQ(offset, 10 * (i / 4) + within[i % 4]);
+    }
+    ASSERT(!cache->indexed);
+    for (size_t i = 0; i < 1024; i++) {
+        size_t k = (i * 397) % 1024;
+        ASSERT(scheme_utf8_byte_offset_for_index(buffer, k, false, &offset, NULL));
+        ASSERT_EQ(offset, 10 * (k / 4) + within[k % 4]);
+    }
+    ASSERT(cache->indexed);
+    ASSERT(!scheme_utf8_byte_offset_for_index(buffer, 1024, false, &offset, NULL));
+    ASSERT(scheme_utf8_byte_offset_for_index(buffer, 1024, true, &offset, NULL));
+    ASSERT_EQ(offset, 2560);
+    string_unregister(buffer);
+
+    memset(buffer, 'x', 2560);
+    string_register(buffer);
+    for (size_t i = 0; i < 1024; i++) {
+        size_t k = (i * 397) % 2560;
+        ASSERT(scheme_utf8_byte_offset_for_index(buffer, k, false, &offset, NULL));
+        ASSERT_EQ(offset, k);
+    }
+    ASSERT(!string_buffer_cache(buffer)->indexed);
+    string_unregister(buffer);
+    PASS();
+}
+
+TEST(utf8_sparse_offsets_survive_gc_and_track_view_edits)
+{
+    GC_GUARD;
+    char buffer[2049];
+    for (size_t i = 0; i < 1024; i++)
+        memcpy(buffer + 2 * i, "λ", 2);
+    buffer[2048] = 0;
+    unsigned root = make_string_copy(buffer);
+    gc_protect(&root);
+    unsigned range[] = {root, MAKE_FIXNUM(4), MAKE_FIXNUM(1020)};
+    unsigned view = apply_primitive_argv(PSTRSLICE, 3, range);
+    ASSERT(string_cell_is_view(view));
+    gc_protect(&view);
+    uint32_t code;
+    for (unsigned pass = 0; pass < 3; pass++) {
+        for (unsigned j = 0; j < 2; j++) {
+            char *data = GET_STRING_PTR(j ? view : root);
+            size_t offset;
+            ASSERT(scheme_utf8_char_at(data, 256, &code));
+            ASSERT(scheme_utf8_byte_offset_for_index(data, 900, false, &offset, NULL));
+            ASSERT_EQ(offset, pass == 2 ? 1802 : 1800);
+            ASSERT(string_buffer_cache(data)->indexed);
+        }
+        gc(0);
+        unsigned value = make_char(pass == 0 ? 0x03BC : pass == 1 ? 0x1D11E : 'a');
+        unsigned args[] = {pass == 2 ? root : view,
+                           MAKE_FIXNUM(pass == 2 ? 132 : 128), value};
+        ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, args), CELL_UNSPECIFIC);
+        for (unsigned j = 0; j < 2; j++) {
+            char *data = GET_STRING_PTR(j ? view : root);
+            // Refreshing a view can already have rebuilt the root index.
+            if (pass == 0 || j)
+                ASSERT_EQ(string_buffer_cache(data)->indexed, (pass == 0));
+            ASSERT(scheme_utf8_char_at(data, j ? 128 : 132, &code));
+            ASSERT_EQ(code, pass == 0 ? 0x03BC : pass == 1 ? 0x1D11E : 'a');
+            size_t offset;
+            ASSERT(scheme_utf8_byte_offset_for_index(data, 900, false, &offset, NULL));
+            ASSERT_EQ(offset, pass == 0 ? 1800 : pass == 1 ? 1802 : 1799);
+        }
+    }
+    // Collect the view so no refresh can repopulate the root on splice.
+    view = 0;
+    gc(0);
+    ASSERT(string_buffer_cache(GET_STRING_PTR(root))->indexed);
+    unsigned replacement = make_char(0x03BB);
+    unsigned edit[] = {root, MAKE_FIXNUM(132), replacement};
+    ASSERT_EQ(apply_primitive_argv(PSTRSET, 3, edit), CELL_UNSPECIFIC);
+    ASSERT(!string_buffer_cache(GET_STRING_PTR(root))->indexed);
+    ASSERT(scheme_utf8_char_at(GET_STRING_PTR(root), 901, &code));
+    ASSERT_EQ(code, 0x03BB);
+    root = 0;
+    gc(0);
+    PASS();
+}
+
 TEST(utf8_cursor_distinguishes_reused_buffer_addresses)
 {
     char *buffer = checked_string_copy_len("a𝄞b", sizeof("a𝄞b") - 1);
@@ -9047,6 +9140,8 @@ int main(void)
     RUN_TEST(string_set_of_existing_scalar_keeps_buffers_registered);
     RUN_TEST(string_port_sync_distinguishes_reused_buffer_addresses);
     RUN_TEST(utf8_cursors_survive_interleaved_scans);
+    RUN_TEST(utf8_sparse_offsets_follow_scattered_reads);
+    RUN_TEST(utf8_sparse_offsets_survive_gc_and_track_view_edits);
     RUN_TEST(utf8_cursor_distinguishes_reused_buffer_addresses);
     RUN_TEST(string_copy_of_existing_range_keeps_buffers_registered);
     RUN_TEST(string_copy_ascii_overlap_keeps_source_buffer_and_updates_view);

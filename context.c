@@ -231,6 +231,8 @@ static void ptr_registry_unregister(ptr_registry *registry, void *ptr)
         ptr_registry_node *node = *prev;
         if (node->ptr == ptr) {
             *prev = node->next;
+            if (registry == &string_registry)
+                string_cache_reset_offsets(&node->utf8);
             release_registry_node(node);
             registry->count--;
             return;
@@ -696,8 +698,7 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
     string_buffer_epoch++;
     if (node) {
         node->ptr = result;
-        node->utf8.index = 0;
-        node->utf8.offset = 0;
+        string_cache_reset_offsets(&node->utf8);
         node->generation = string_buffer_epoch;
         ptr_registry_attach(&string_registry, node);
     } else {

@@ -723,16 +723,22 @@ bool string_is_registered(const char *string);
 // bounds the cursor index, but byte offsets may exceed 32 bits.
 typedef struct {
     unsigned info; // zero until the character count and ASCII flag are known
-    unsigned index;
-    size_t offset;
+    unsigned index : 31;
+    unsigned indexed : 1;
+    // Keep the registry node the same size even for non-string objects.
+    union {
+        size_t offset;
+        struct utf8_checkpoints *points; // also holds the cursor byte offset
+    };
 } string_utf8_cache;
 
 string_utf8_cache *string_buffer_cache(const char *string);
+void string_cache_reset_offsets(string_utf8_cache *cache);
 // Replace bytes [at, at + removed) of the registered, mutable string buffer
 // string (byte_len bytes long) with inserted bytes, resizing it with realloc
 // rather than copying it. Returns the buffer, which may have moved, or NULL
 // (leaving string unchanged) if memory is exhausted. The buffer keeps its
-// registry node and cached count, but resets the cursor and generation.
+// registry node and cached count, but resets offsets and generation.
 // The caller must keep the count and ASCII flag accurate.
 char *string_buffer_splice(char *string, size_t byte_len, size_t at,
                            size_t removed, const char *bytes,

@@ -1,5 +1,6 @@
 #include "utf8.h"
 #include "context.h"
+#include <stdlib.h>
 #include <string.h>
 
 size_t scheme_utf8_sequence_length(unsigned char lead)
@@ -184,24 +185,6 @@ static string_utf8_cache *cached_string_info(const char *s, size_t *chars,
     return cache;
 }
 
-bool scheme_utf8_char_at(const char *s, size_t char_index, uint32_t *code)
-{
-    size_t chars;
-    bool ascii;
-    if (!cached_string_info(s, &chars, &ascii) || char_index >= chars)
-        return false;
-    if (ascii) {
-        *code = (unsigned char)s[char_index];
-        return true;
-    }
-    size_t offset;
-    return scheme_utf8_byte_offset_for_index(s, char_index, false, &offset,
-                                             NULL) &&
-           scheme_utf8_decode_next(
-               s, offset + scheme_utf8_sequence_length((unsigned char)s[offset]),
-               &offset, code, NULL);
-}
-
 bool scheme_utf8_count_chars(const char *s, size_t *chars,
                              const char **error_msg)
 {
@@ -222,6 +205,108 @@ static size_t utf8_sequence_length(unsigned char lead)
     return 4;
 }
 
+// One 32-bit byte position per 128 scalars. Buffers too large to
+// guarantee representable positions keep the size_t cursor alone.
+enum { CHECKPOINT_STRIDE = 128 };
+struct utf8_checkpoints {
+    size_t cursor;
+    size_t filled; // highest initialized block
+    uint32_t offsets[];
+};
+
+void string_cache_reset_offsets(string_utf8_cache *cache)
+{
+    if (cache->indexed)
+        free(cache->points);
+    *cache = (string_utf8_cache){.info = cache->info};
+}
+
+// Extend only as far as needed. A slice near the beginning of a large
+// string should not require another pass over the rest of the buffer.
+static size_t checkpoint_offset(const char *s, struct utf8_checkpoints *points,
+                                size_t block)
+{
+    size_t offset = points->offsets[points->filled];
+    while (points->filled < block) {
+        for (unsigned j = 0; j < CHECKPOINT_STRIDE; j++)
+            offset += utf8_sequence_length((unsigned char)s[offset]);
+        points->offsets[++points->filled] = (uint32_t)offset;
+    }
+    return points->offsets[block];
+}
+
+// The cached count guarantees valid UTF-8. Keep local walks on the
+// per-buffer cursor, including when scans of several strings interleave.
+static size_t cached_offset(const char *s, string_utf8_cache *cache,
+                            size_t chars, size_t target)
+{
+    size_t index = cache->index;
+    struct utf8_checkpoints *points = cache->indexed ? cache->points : NULL;
+    size_t offset = points ? points->cursor : cache->offset;
+    size_t distance = index > target ? index - target : target - index;
+    if (distance >= CHECKPOINT_STRIDE) {
+        if (target < distance) {
+            index = offset = 0;
+            distance = target;
+        }
+        // A reverse scan can start at the terminator without a table.
+        if (!points && distance >= CHECKPOINT_STRIDE &&
+            target + 1 < chars && chars >= 4 * CHECKPOINT_STRIDE &&
+            chars <= UINT32_MAX / 4) {
+            size_t count = chars / CHECKPOINT_STRIDE + 1;
+            points = checked_malloc_size(sizeof(*points) +
+                                         count * sizeof(uint32_t));
+            if (points) {
+                points->filled = 0;
+                points->offsets[0] = 0;
+                cache->points = points;
+                cache->indexed = true;
+            }
+        }
+        size_t block = target / CHECKPOINT_STRIDE;
+        if (points && (target != chars || block <= points->filled)) {
+            // Prefer a closer checkpoint on the right when already known.
+            if (target % CHECKPOINT_STRIDE > CHECKPOINT_STRIDE / 2 &&
+                block < points->filled)
+                block++;
+            index = block * CHECKPOINT_STRIDE;
+            offset = checkpoint_offset(s, points, block);
+        } else if (target + 1 >= chars) {
+            index = chars;
+            offset = strlen(s);
+        }
+    }
+    for (; index < target; index++)
+        offset += utf8_sequence_length((unsigned char)s[offset]);
+    for (; index > target; index--) {
+        do {
+            offset--;
+        } while (((unsigned char)s[offset] & 0xC0) == 0x80);
+    }
+    cache->index = (unsigned)target;
+    if (points)
+        points->cursor = offset;
+    else
+        cache->offset = offset;
+    return offset;
+}
+
+bool scheme_utf8_char_at(const char *s, size_t char_index, uint32_t *code)
+{
+    size_t chars;
+    bool ascii;
+    string_utf8_cache *cache = cached_string_info(s, &chars, &ascii);
+    if (!cache || char_index >= chars)
+        return false;
+    if (ascii) {
+        *code = (unsigned char)s[char_index];
+        return true;
+    }
+    size_t offset = cached_offset(s, cache, chars, char_index);
+    size_t end = offset + utf8_sequence_length((unsigned char)s[offset]);
+    return scheme_utf8_decode_next(s, end, &offset, code, NULL);
+}
+
 bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
                                        bool allow_end, size_t *byte_offset,
                                        const char **error_msg)
@@ -239,32 +324,7 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
             *byte_offset = char_index;
             return true;
         }
-        // The buffer was fully validated when its count was cached, so we
-        // can step by lead bytes or back over continuation bytes.
-        size_t index = 0, offset = 0;
-        // Each registered buffer retains its own position across interleaved
-        // scans. Restart at zero if it is closer than walking backwards.
-        if (cache->index <= char_index || cache->index - char_index < char_index) {
-            index = cache->index;
-            offset = cache->offset;
-        }
-        if (char_index == chars && index != chars) {
-            // strlen can locate the terminator without decoding every lead
-            // byte. Retain the endpoint for subsequent backward lookups.
-            index = chars;
-            offset = strlen(s);
-        } else {
-            for (; index < char_index; index++)
-                offset += utf8_sequence_length((unsigned char)s[offset]);
-        }
-        for (; index > char_index; index--) {
-            do {
-                offset--;
-            } while (((unsigned char)s[offset] & 0xC0) == 0x80);
-        }
-        cache->index = (unsigned)index;
-        cache->offset = offset;
-        *byte_offset = offset;
+        *byte_offset = cached_offset(s, cache, chars, char_index);
         return true;
     }
 
@@ -303,6 +363,8 @@ void scheme_utf8_note_char_replaced(const char *s, size_t char_index,
         cache->info |= STRING_INFO_ASCII;
     else
         cache->info &= ~STRING_INFO_ASCII;
+    if (cache->indexed)
+        string_cache_reset_offsets(cache);
     // Resume at the edit so sequential replacements can step forward.
     cache->index = (unsigned)char_index;
     cache->offset = byte_offset;
