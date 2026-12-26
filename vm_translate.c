@@ -484,18 +484,21 @@ static void hold_back(struct translator *t, struct pending p)
     t->pending[t->pending_len++] = p;
 }
 
-static bool last_pending_is(const struct translator *t, enum pending_kind kind)
-{
-    return t->pending_len && t->pending[t->pending_len - 1].kind == kind;
-}
+enum operand_form { LOCAL_ONLY, LOCAL_OR_IMMEDIATE };
 
-// The last push held back, for an instruction to use as an operand. False if
-// there is none, or only one that has to be made after all.
-static bool take_operand(struct translator *t, struct pending *p)
+// Consume the last held push only if the instruction can encode it.
+// A constant that still needs a pool lookup must stay on the stack.
+static bool take_operand(struct translator *t, struct pending *p,
+                         enum operand_form form)
 {
-    if (!t->pending_len || last_pending_is(t, PENDING_CONSTANT))
+    if (!t->pending_len)
         return false;
-    *p = t->pending[--t->pending_len];
+    struct pending last = t->pending[t->pending_len - 1];
+    if (last.kind != PENDING_LOCAL &&
+        !(form == LOCAL_OR_IMMEDIATE && last.kind == PENDING_IMMEDIATE))
+        return false;
+    t->pending_len--;
+    *p = last;
     return true;
 }
 
@@ -576,10 +579,8 @@ static void emit_unary(struct translator *t, unsigned op, unsigned ip,
                        struct branch b)
 {
     struct pending operand = {PENDING_IMMEDIATE, 0, ip};
-    if (last_pending_is(t, PENDING_LOCAL)) {
-        take_operand(t, &operand);
+    if (take_operand(t, &operand, LOCAL_ONLY))
         op++;
-    }
     flush_but(t, 0);
     unsigned start = begin(t, op, operand.ip);
     put(t, operand.value);
@@ -594,12 +595,11 @@ static void emit_binary(struct translator *t, unsigned op, unsigned ip,
     unsigned form = SS;
     unsigned operands[2] = {0, 0};
     struct pending second, first;
-    if (take_operand(t, &second)) {
+    if (take_operand(t, &second, LOCAL_OR_IMMEDIATE)) {
         form = second.kind == PENDING_LOCAL ? SL : SK;
         ip = second.ip;
         operands[0] = second.value;
-        if (last_pending_is(t, PENDING_LOCAL)) {
-            take_operand(t, &first);
+        if (take_operand(t, &first, LOCAL_ONLY)) {
             form = second.kind == PENDING_LOCAL ? LL : LK;
             ip = first.ip;
             operands[0] = first.value;
@@ -765,7 +765,7 @@ static void emit_return_locals(struct translator *t, unsigned ip)
     if (t->code->trmc_mode != TRMC_MODE_NONE) {
         flush_but(t, 0);
         emit0(t, FAST_RETURN_TRMC, ip);
-    } else if (take_operand(t, &value)) {
+    } else if (take_operand(t, &value, LOCAL_OR_IMMEDIATE)) {
         flush_but(t, 0);
         emit1(t,
               value.kind == PENDING_LOCAL ? FAST_RETURN_LOCALS_L
@@ -781,7 +781,7 @@ static void emit_return_locals(struct translator *t, unsigned ip)
 static void emit_store(struct translator *t, unsigned ip, unsigned slot)
 {
     struct pending value;
-    bool held_back = take_operand(t, &value);
+    bool held_back = take_operand(t, &value, LOCAL_OR_IMMEDIATE);
     // Any other push held back reads its slot before this changes it.
     flush_but(t, 0);
     if (!held_back) {
