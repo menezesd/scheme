@@ -4439,12 +4439,13 @@
 (define %char-code-limit #x110000)
 
 (define %char-set-type
-  (%make-record-type 'char-set '(kind payload) '(sealed)))
+  (%make-record-type 'char-set '(kind payload index) '(sealed)))
 ; equal? (and so equal hash tables) compares char-sets by kind and payload.
 (%register-builtin-record-type! 'char-set %char-set-type)
 
 (define (%make-char-set kind payload)
-  (%make-record %char-set-type #f kind payload))
+  ; Start with the payload itself so a small finite lookup reads one field.
+  (%make-record %char-set-type #f kind payload payload))
 
 (define (%char-set-kind set)
   (%record-ref set %char-set-type 0 'char-set))
@@ -4672,6 +4673,17 @@
   (%require-proper-list "char-set*" elements)
   (apply char-set elements))
 
+; Index the canonical half-open ranges by reference.  No set operation
+; changes a finite set in place, including the linear-update procedures.
+(define (%char-set-index-contains? index code)
+  (let loop ((lo 0) (hi (vector-length index)))
+    (and (< lo hi)
+         (let* ((mid (quotient (+ lo hi) 2))
+                (range (vector-ref index mid)))
+           (cond ((< code (car range)) (loop lo mid))
+                 ((>= code (cdr range)) (loop (+ mid 1) hi))
+                 (else #t))))))
+
 (define (code-point-in-set? code set)
   (%require-char-set "code-point-in-set?" set)
   (if (or (not (integer? code)) (not (exact? code))
@@ -4679,13 +4691,19 @@
       (error "code-point-in-set?: expected Unicode code point"))
   (if (eq? (%char-set-kind set) 'predicate)
       ((%char-set-payload set) code)
-      (let loop ((ranges (%char-set-payload set)))
-        (and (pair? ranges)
-             (let ((range (car ranges)))
-               (if (< code (car range))
-                   #f
-                   (or (< code (cdr range))
-                       (loop (cdr ranges)))))))))
+      (let ((index (%record-ref set %char-set-type 2 'char-set)))
+        (if (vector? index)
+            (%char-set-index-contains? index code)
+            ; Avoid building an index for small sets and early hits.
+            (let loop ((ranges index) (remaining 4))
+              (cond ((null? ranges) #f)
+                    ((< code (caar ranges)) #f)
+                    ((< code (cdar ranges)) #t)
+                    ((zero? remaining)
+                     (let ((vec (list->vector index)))
+                       (%record-set! set %char-set-type 2 vec 'char-set)
+                       (%char-set-index-contains? vec code)))
+                    (else (loop (cdr ranges) (- remaining 1)))))))))
 
 (define (char-in-set? char set)
   (%require-char-set "char-in-set?" set)

@@ -2712,10 +2712,10 @@ bool record_is_builtin(unsigned rec, enum builtin_record_type which)
 
 bool char_set_record_fields(unsigned rec, unsigned *kind, unsigned *payload)
 {
-    // record_rtd has checked the record's length against its type's field
-    // count, so a two-field type makes both reads in bounds.
+    // Only kind and payload participate in equality and hashing. The
+    // optional third field is a lookup index built on demand.
     if (!record_is_builtin(rec, BRT_CHAR_SET) ||
-        record_type_field_count(record_rtd(rec)) != 2)
+        record_type_field_count(record_rtd(rec)) < 2)
         return false;
     vector_data *vd = GET_VECTOR_PTR(rec);
     *kind = vd->data[RECORD_FIELDS_START];
