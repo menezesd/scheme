@@ -1,0 +1,5 @@
+(define names (map (lambda (i) (string->symbol (number->string i))) (iota 4000)))
+(define rtd (make-record-type 'wide names))
+(define build (record-constructor rtd (reverse names)))
+(write (list (length (record-type-field-names rtd)) (procedure? build)))
+(newline)

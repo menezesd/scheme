@@ -9569,9 +9569,9 @@
 
 ;;; MIT's exact-zero rules for * and /
 (test "exact zero times or over a flonum is an exact zero"
-      '(0 0 0 0 0 0 0. 0. +nan.0)
+      '(0 0 0 0 0 0 0. 0. #t)
       (list (* 0 1.5) (* 1.5 0) (* 0 -1.5) (* 2 0 1.5) (/ 0 1.5) (/ 0 0.) (* 0. 5) (/ 0. 1)
-            (* 0 +inf.0)))
+            (nan? (* 0 +inf.0))))
 
 (test "exact zero multiplication handles huge exact components"
       '(#t #t #t #t #t #t)

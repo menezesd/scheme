@@ -1,0 +1,11 @@
+; Change the encoding width of each character, then shrink it again.
+(define text (make-string 64000 #\a))
+(define (replace-all! s ch)
+  (do ((i 0 (+ i 1))) ((= i (string-length s)))
+    (string-set! s i ch)))
+(replace-all! text #\λ)
+(write (string=? text (make-string 64000 #\λ)))
+(newline)
+(replace-all! text #\b)
+(write (string=? text (make-string 64000 #\b)))
+(newline)

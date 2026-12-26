@@ -985,6 +985,20 @@ PROBES.extend([
                          (length (lset-intersection cmp xs (list b)))
                          (length (lset-difference cmp xs (list b))))))
                (list eq? eqv? equal?)))""",
+    r"""(let* ((s (make-string 4096 #\x)) (a (string-slice s 125 520))
+                (b (string-slice a 2 10)) (v (string-slice (string-copy s) 100 110)))
+           (string-set! b 1 #\λ)
+           (string-set! s 130 #\界)
+           (string-set! a 6 #\a)
+           (list (substring s 127 132) (substring a 2 7) b v))""",
+    """(let* ((cs (list->char-set (map integer->char (iota 256 128 2))))
+              (lookup (lambda (n) (char-set-contains? cs (integer->char n)))))
+          (map lookup '(127 128 129 256 257 637 638 639 640)))""",
+    """(let* ((fields (map (lambda (i) (string->symbol (number->string i))) (iota 65)))
+              (rt (make-record-type 'wide fields)) (mk (record-constructor rt (reverse fields)))
+              (r (apply mk (iota 65))))
+          (list ((record-accessor rt (car fields)) r)
+                ((record-accessor rt (car (reverse fields))) r)))""",
     r"""(let* ((s (make-string 4096 #\λ)) (x (string-ref s 2000)) (y (string-ref s 3000)))
            (string-set! s 17 #\a)
            (string-set! s 3000 #\界)
