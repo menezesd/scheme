@@ -119,7 +119,7 @@ bool scheme_utf8_count_range(const char *s, size_t byte_len, size_t *chars,
 // registered string buffers the result of the first count is cached in the
 // buffer's registry slot: the character count plus one, with the high bit set
 // when every character is ASCII (character and byte offsets then coincide).
-// In-place edits keep the bit exact (see scheme_utf8_note_char_replaced).
+// In-place edits keep the bit exact (see string_cache_note_splice).
 // Counts that do not fit the slot are simply not cached.
 #define STRING_INFO_ASCII 0x80000000u
 #define STRING_INFO_COUNT_MASK 0x7FFFFFFFu
@@ -347,24 +347,21 @@ bool scheme_utf8_byte_offset_for_index(const char *s, size_t char_index,
     return false;
 }
 
-void scheme_utf8_note_char_replaced(const char *s, size_t char_index,
-                                    size_t byte_offset, bool ascii_char,
-                                    size_t byte_len)
+void string_cache_note_splice(string_utf8_cache *cache, size_t char_index,
+                              size_t byte_offset, size_t byte_len)
 {
-    string_utf8_cache *cache = string_buffer_cache(s);
-    if (!cache || cache->info == 0)
+    string_cache_reset_offsets(cache);
+    if (!cache->info)
         return;
     // The character count is unchanged. Every character takes at least one
     // byte, so the buffer is all ASCII exactly when its byte length equals
     // that count; this restores the fast paths once the last non-ASCII
     // character is overwritten.
     size_t chars = (cache->info & STRING_INFO_COUNT_MASK) - 1;
-    if (ascii_char && byte_len == chars)
+    if (byte_len == chars)
         cache->info |= STRING_INFO_ASCII;
     else
         cache->info &= ~STRING_INFO_ASCII;
-    if (cache->indexed)
-        string_cache_reset_offsets(cache);
     // Resume at the edit so sequential replacements can step forward.
     cache->index = (unsigned)char_index;
     cache->offset = byte_offset;

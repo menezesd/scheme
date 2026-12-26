@@ -634,7 +634,7 @@ TEST(string_splice_forgets_unregistered_buffer_sizes)
     char *buffer = checked_string_copy_len("abcd", 4);
     ASSERT(buffer != NULL);
     string_register(buffer);
-    buffer = string_buffer_splice(buffer, 4, 1, 1, "λ", 2);
+    buffer = string_buffer_splice(buffer, 4, 1, 1, 1, "λ", 2);
     ASSERT(buffer != NULL);
     ASSERT(string_is_registered(buffer));
     ASSERT_EQ(string_buffer_edit_length(buffer, 3), 5);

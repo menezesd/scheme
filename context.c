@@ -707,8 +707,8 @@ string_utf8_cache *string_buffer_cache(const char *string)
     return node ? &node->utf8 : NULL;
 }
 
-char *string_buffer_splice(char *string, size_t byte_len, size_t at,
-                           size_t removed, const char *bytes,
+char *string_buffer_splice(char *string, size_t byte_len, size_t index,
+                           size_t at, size_t removed, const char *bytes,
                            size_t inserted)
 {
     if (!string || at > byte_len || removed > byte_len - at ||
@@ -743,11 +743,12 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
         }
     }
     memmove(result + at + inserted, result + at + removed, tail);
-    memcpy(result + at, bytes, inserted);
+    if (bytes)
+        memcpy(result + at, bytes, inserted);
     // Invalidate borrowed ports and the cursor even when reusing capacity.
     string_buffer_epoch++;
     if (node) {
-        string_cache_reset_offsets(&node->utf8);
+        string_cache_note_splice(&node->utf8, index, at, new_len);
         node->generation = string_buffer_epoch;
         if (!sizes) {
             static unsigned next_slot;
@@ -953,13 +954,11 @@ static bool replace_view_char(string_view_data *view, size_t index,
         return true;
     }
     size_t length = string_buffer_edit_length(data, end);
-    char *result = string_buffer_splice(data, length, offset, removed,
-                                        bytes, width);
+    char *result = string_buffer_splice(data, length, index, offset,
+                                        removed, bytes, width);
     if (!result)
         return false;
     view->data = result;
-    scheme_utf8_note_char_replaced(result, index, offset, width == 1,
-                                   length - removed + width);
     return true;
 }
 

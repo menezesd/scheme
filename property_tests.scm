@@ -410,6 +410,36 @@
       (and (= next (+ to count)) (string=? source (vector->string model)))))
   gen-overlapping-string-copy)
 
+(check "mixed UTF-8 fills and copies preserve slice and index contents"
+  (lambda (edits)
+    (let* ((s (string-copy "aλ雪𝄞bcéx"))
+           (slice (string-slice s 1 7))
+           (model (string->vector s)))
+      (let loop ((rest edits))
+        (if (null? rest)
+            #t
+            (let* ((edit (car rest))
+                   (from (car edit))
+                   (to (cadr edit))
+                   (n (caddr edit))
+                   (fill (cadddr edit)))
+              (if fill
+                  (begin (string-fill! s fill to (+ to n))
+                         (vector-fill! model fill to (+ to n)))
+                  (begin (string-copy! s to s from (+ from n))
+                         (vector-copy! model to (vector-copy model) from (+ from n))))
+              (and (= (string-length s) 8)
+                   (string=? s (vector->string model))
+                   (string=? slice (vector->string model 1 7))
+                   (char=? (string-ref s 5) (vector-ref model 5))
+                   (loop (cdr rest))))))))
+  (lambda ()
+    (list-tabulate 16
+      (lambda (i)
+        (append (gen-overlapping-string-copy)
+                (list (and (even? i)
+                           (vector-ref '#(#\a #\λ #\雪 #\𝄞) (random-integer 4)))))))))
+
 (define (gen-char-set-ranges)
   (let loop ((n 5) (ranges '()))
     (if (= n 0)

@@ -10576,6 +10576,17 @@
                (d (read-char p)))
           (list first second third (list a b c d)
                 (begin (string-set! s 1 #\a) (substring s 0 2))))))
+(test "range edits refresh ports on the parent and slice"
+      '(#\雪 #\雪 #\雪 #\雪 "a雪雪efggh" "雪雪efgg" 8)
+      (let* ((s (string-copy "abcdefgh")) (p (open-input-string s))
+              (v (string-slice s 1 7)) (q (open-input-string v)))
+         (read-char p)
+         (string-fill! v #\雪 0 3)
+         (let* ((a (read-char p)) (b (read-char q)))
+            (string-copy! s 2 s 3 7)
+            (gc-flip)
+            (let* ((c (read-char p)) (d (read-char q)))
+              (list a b c d s v (string-length s))))))
 (test "width-changing string-set! still rejects literals" 'error
       (call-with-current-continuation
        (lambda (k)

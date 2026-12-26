@@ -899,28 +899,21 @@ static unsigned fill_string_range(unsigned argc, unsigned *argv,
         string_views_refresh(root, (size_t)start, (size_t)end);
         return 0;
     }
-    size_t old_byte_len = strlen(s);
-    size_t capacity;
-    if (end_byte > old_byte_len ||
-        !checked_flex_size(old_byte_len - removed + 1, fill_count,
-                           encoded_len, &capacity)) {
+    size_t old_byte_len = string_buffer_edit_length(s, end_byte);
+    size_t inserted;
+    if (!checked_flex_size(0, fill_count, encoded_len, &inserted) ||
+        inserted > SIZE_MAX - (old_byte_len - removed) - 1) {
         show_error("%s: result too large", name);
         return TOK_ERROR;
     }
-    size_t inserted = fill_count * encoded_len;
-    char *result = checked_malloc_size(capacity);
+    char *result = string_buffer_splice(s, old_byte_len, (size_t)start,
+                                        start_byte, removed, NULL, inserted);
     if (!result) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
-    memcpy(result, s, start_byte);
     fill_utf8_chars(result + start_byte, fill_count, encoded, encoded_len);
-    memcpy(result + start_byte + inserted, s + end_byte,
-           old_byte_len - end_byte + 1);
-    string_unregister(s);
-    free(s);
     CELL_PTR(root) = result;
-    string_register(result);
     string_views_refresh(root, (size_t)start, (size_t)end);
     return 0;
 }
@@ -1222,16 +1215,13 @@ static unsigned string_set_value(unsigned str, unsigned index,
         show_error("%s: result too large", name);
         return TOK_ERROR;
     }
-    size_t new_byte_len = old_byte_len - removed + encoded_len;
-    char *result = string_buffer_splice(s, old_byte_len, start_byte, removed,
-                                        encoded, encoded_len);
+    char *result = string_buffer_splice(s, old_byte_len, (size_t)idx,
+                                        start_byte, removed, encoded, encoded_len);
     if (!result) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
     CELL_PTR(str) = result;
-    scheme_utf8_note_char_replaced(result, (size_t)idx, start_byte,
-                                   encoded_len == 1, new_byte_len);
     string_views_replace_char(str, (size_t)idx, encoded, encoded_len);
     return 0;
 }
@@ -1343,26 +1333,32 @@ static unsigned string_copy_range_into(unsigned *argv, const char *name)
         return store(next);
     }
 
-    size_t old_len = strlen(target);
-    size_t kept = old_len - removed;
-    if (inserted > SIZE_MAX - kept - 1) {
+    size_t old_len = string_buffer_edit_length(target, last);
+    if (inserted > SIZE_MAX - (old_len - removed) - 1) {
         show_error("%s: result too large", name);
         return TOK_ERROR;
     }
-    char *result = checked_malloc_flex(0, kept + inserted + 1, 1);
+    // A splice can move both the allocation and its suffix. Snapshot just
+    // the copied bytes when the source is that buffer. Slices own separate
+    // bytes and are refreshed only after the splice finishes.
+    const char *bytes = src + src_start;
+    char *snapshot = NULL;
+    if (src == target) {
+        snapshot = checked_string_copy_len(bytes, inserted);
+        if (!snapshot) {
+            show_error("%s: out of memory", name);
+            return TOK_ERROR;
+        }
+        bytes = snapshot;
+    }
+    char *result = string_buffer_splice(target, old_len, (size_t)dst_start,
+                                        first, removed, bytes, inserted);
+    free(snapshot);
     if (!result) {
         show_error("%s: out of memory", name);
         return TOK_ERROR;
     }
-    // Read the full source before changing the destination or refreshing
-    // views. The source may be the destination or a view of it.
-    memcpy(result, target, first);
-    memcpy(result + first, src + src_start, inserted);
-    memcpy(result + first + inserted, target + last, old_len - last + 1);
-    string_unregister(target);
-    free(target);
     CELL_PTR(dst) = result;
-    string_register(result);
     string_views_refresh(dst, (size_t)dst_start, (size_t)dst_end);
     return store(next);
 }
