@@ -4001,6 +4001,11 @@
 ;; (cut list 1 <> 3 <...>)    => (lambda (x . rest) (apply list 1 x 3 rest))
 ;; (cut list)                 => (lambda () (list))
 
+(define %cut-apply apply)
+
+;; The first eight slots use distinct names directly. For further slots
+;; the let binding makes the expander give each slot a fresh identifier.
+;; The final lambda binds those identifiers as ordinary parameters.
 (define-syntax cut
   (syntax-rules (<> <...>)
     ;; Entry point: start collecting
@@ -4015,7 +4020,7 @@
 
     ;; Rest-slot at the end
     ((cut-helper (param ...) (arg ...) (<...>))
-     (lambda (param ... . rest-args) (apply arg ... rest-args)))
+     (lambda (param ... . rest-args) (%cut-apply arg ... rest-args)))
 
     ;; Slot: add a fresh parameter. Explicit states avoid reusing one
     ;; introduced identifier for every <>.
@@ -4035,34 +4040,13 @@
      (cut-helper (x1 x2 x3 x4 x5 x6 x7) (arg ... x7) rest))
     ((cut-helper (x1 x2 x3 x4 x5 x6 x7) (arg ...) (<> . rest))
      (cut-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ... x8) rest))
-    ((cut-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...) (<> . rest))
-     (cut-extra (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...)
-                extra 0 (<> . rest)))
+    ((cut-helper (param ...) (arg ...) (<> . rest))
+     (let ((slot #f))
+       (cut-helper (param ... slot) (arg ... slot) rest)))
 
     ;; Expression: evaluate and add to args
     ((cut-helper (param ...) (arg ...) (expr . rest))
      (cut-helper (param ...) (arg ... expr) rest))))
-
-;; Keep the first eight slots as ordinary formals.  Additional slots index
-;; the rest arguments, avoiding a fixed expansion limit without requiring
-;; the macro expander to manufacture arbitrarily many distinct identifiers.
-(define-syntax cut-extra
-  (syntax-rules (<> <...>)
-    ((cut-extra (param ...) (arg ...) extra n ())
-     (lambda (param ... . extra)
-       (if (= (length extra) n)
-           (arg ...)
-           (error "cut: wrong number of arguments"))))
-    ((cut-extra (param ...) (arg ...) extra n (<...>))
-     (lambda (param ... . extra)
-       (if (>= (length extra) n)
-           (apply arg ... (list-tail extra n))
-           (error "cut: too few arguments"))))
-    ((cut-extra (param ...) (arg ...) extra n (<> . rest))
-     (cut-extra (param ...) (arg ... (list-ref extra n))
-                extra (+ n 1) rest))
-    ((cut-extra (param ...) (arg ...) extra n (expr . rest))
-     (cut-extra (param ...) (arg ... expr) extra n rest))))
 
 ;; cute is like cut but evaluates non-slot expressions at definition time
 ;; (not at call time like cut does).
@@ -4085,7 +4069,7 @@
 
     ;; Rest-slot at the end
     ((cute-helper (param ...) (arg ...) (<...>))
-     (lambda (param ... . rest-args) (apply arg ... rest-args)))
+     (lambda (param ... . rest-args) (%cut-apply arg ... rest-args)))
 
     ;; Slot: add a fresh parameter. Explicit states avoid reusing one
     ;; introduced identifier for every <>.
@@ -4105,33 +4089,14 @@
      (cute-helper (x1 x2 x3 x4 x5 x6 x7) (arg ... x7) rest))
     ((cute-helper (x1 x2 x3 x4 x5 x6 x7) (arg ...) (<> . rest))
      (cute-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ... x8) rest))
-    ((cute-helper (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...) (<> . rest))
-     (cute-extra (x1 x2 x3 x4 x5 x6 x7 x8) (arg ...)
-                 extra 0 (<> . rest)))
+    ((cute-helper (param ...) (arg ...) (<> . rest))
+     (let ((slot #f))
+       (cute-helper (param ... slot) (arg ... slot) rest)))
 
     ;; Expression: wrap in a let to evaluate once, using nested approach
     ((cute-helper (param ...) (arg ...) (expr . rest))
      (let ((tmp expr))
        (cute-helper (param ...) (arg ... tmp) rest)))))
-
-(define-syntax cute-extra
-  (syntax-rules (<> <...>)
-    ((cute-extra (param ...) (arg ...) extra n ())
-     (lambda (param ... . extra)
-       (if (= (length extra) n)
-           (arg ...)
-           (error "cute: wrong number of arguments"))))
-    ((cute-extra (param ...) (arg ...) extra n (<...>))
-     (lambda (param ... . extra)
-       (if (>= (length extra) n)
-           (apply arg ... (list-tail extra n))
-           (error "cute: too few arguments"))))
-    ((cute-extra (param ...) (arg ...) extra n (<> . rest))
-     (cute-extra (param ...) (arg ... (list-ref extra n))
-                 extra (+ n 1) rest))
-    ((cute-extra (param ...) (arg ...) extra n (expr . rest))
-     (let ((tmp expr))
-       (cute-extra (param ...) (arg ... tmp) extra n rest)))))
 
 ;;; ============================================================================
 ;;; Sort Utilities

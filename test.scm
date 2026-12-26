@@ -2213,6 +2213,16 @@
              1 2 3 4 5 6 7 8 9 10 11 12)
             ((cut list <> <> <> <> <> <> <> <> <> <...>)
              1 2 3 4 5 6 7 8 9 10 11 12)))
+(test "cut and cute preserve wide arity and ignore rebound implementation helpers"
+      '((9 . 9) (9 . #f) (1 2 3) (1 2 3 4 5 6 7 8 9 x 10) user)
+      (let* ((slot 'x)
+             (fixed (cut list <> <> <> <> <> <> <> <> <>))
+             (open (cute list <> <> <> <> <> <> <> <> <> slot <...>)))
+        (fluid-let ((apply (lambda args 'user)) (length (lambda (xs) 0)))
+          (list (procedure-arity fixed) (procedure-arity open)
+                ((cut list 1 <...>) 2 3)
+                (open 1 2 3 4 5 6 7 8 9 10)
+                ((cut apply list <>) '(1 2))))))
 (test "cut and cute validate extra slots and evaluate expressions at the right time"
       '(1 2 3 #t #t)
       (let* ((n 0)
