@@ -4647,6 +4647,7 @@ unsigned gc(unsigned root)
     ctx.current_input_cell = collect(ctx.current_input_cell);
     ctx.current_output_cell = collect(ctx.current_output_cell);
     ctx.current_error_cell = collect(ctx.current_error_cell);
+    ctx.symbol_names = collect(ctx.symbol_names);
     ctx.r7rs_environment = collect(ctx.r7rs_environment);
     ctx.global_environment = collect(ctx.global_environment);
     ctx.user_environment = collect(ctx.user_environment);
@@ -4844,6 +4845,7 @@ unsigned minor_gc(unsigned root)
     ctx.current_input_cell = collect_to_old(ctx.current_input_cell);
     ctx.current_output_cell = collect_to_old(ctx.current_output_cell);
     ctx.current_error_cell = collect_to_old(ctx.current_error_cell);
+    ctx.symbol_names = collect_to_old(ctx.symbol_names);
     ctx.r7rs_environment = collect_to_old(ctx.r7rs_environment);
     ctx.global_environment = collect_to_old(ctx.global_environment);
     ctx.user_environment = collect_to_old(ctx.user_environment);

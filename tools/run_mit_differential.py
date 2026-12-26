@@ -421,6 +421,8 @@ PROBES = [
     "(zip '(1) '() 'unused)",
     "(let ((saved #f) (first #f) (again? #f)) (let ((result (map (lambda (x) (if (= x 2) (call-with-current-continuation (lambda (k) (set! saved k) x)) x)) '(1 2 3)))) (if again? (list first result) (begin (set! first result) (set! again? #t) (saved 20)))))",
     "(let ((saved #f) (first #f) (again? #f)) (let ((result (map (lambda (x y) (if (= x 2) (call-with-current-continuation (lambda (k) (set! saved k) (+ x y))) (+ x y))) '(1 2 3) '(10 20 30)))) (if again? (list first result) (begin (set! first result) (set! again? #t) (saved 200)))))",
+    "(eqv? (symbol->string 'k1) (symbol->string 'k1))",
+    "(let* ((a (string->uninterned-symbol \"name\")) (b (string->uninterned-symbol \"name\")) (s (symbol->string a))) (list (eq? s (symbol->string a)) (eq? s (symbol->string b))))",
     "(symbol->string 'Abc)",
     "(symbol->string (string->symbol \"Abc\"))",
     "(eq? (string->symbol \"abc\") 'abc)",

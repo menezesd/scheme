@@ -957,11 +957,8 @@ static unsigned make_filled_string(unsigned len_arg, unsigned fill_arg,
     return make_string_owned(s);
 }
 
-static unsigned make_symbol_from_string(unsigned str, const char *name)
-{
-    char *s = require_string_ptr(str, name);
-    return s ? atom_from_string(s) : TOK_ERROR;
-}
+static unsigned make_symbol_from_string(unsigned str, const char *name);
+static unsigned make_string_from_symbol(unsigned sym, const char *name);
 
 // The name of a symbol, or NULL after an error if sym is not one.
 static const char *require_symbol_name(unsigned sym, const char *name)
@@ -980,19 +977,6 @@ static unsigned symbol_less(unsigned a, unsigned b)
         return TOK_ERROR;
     // Byte order is code point order in UTF-8.
     return scheme_bool(strcmp(left, right) < 0);
-}
-
-static unsigned make_string_from_symbol(unsigned sym, const char *name)
-{
-    const char *symbol_name = require_symbol_name(sym, name);
-    if (!symbol_name)
-        return TOK_ERROR;
-    char *copy = checked_string_copy(symbol_name);
-    if (!copy) {
-        show_error("%s: out of memory", name);
-        return TOK_ERROR;
-    }
-    return make_string_immutable_owned(copy);
 }
 
 static unsigned length_value(unsigned value, const char *name)
@@ -3128,6 +3112,65 @@ static unsigned hash_table_set_value(unsigned table_arg, unsigned key,
 
 // (hash-table-set! table key value ...) stores each pair in turn, as MIT 12
 // does.
+// MIT exposes the same immutable name on every symbol->string call.
+// A weak datum preserves identity as long as a caller can observe it,
+// without permanently retaining a Scheme string for each atom.
+static bool ensure_symbol_names(const char *name)
+{
+    if (!ctx.symbol_names) {
+        unsigned table = allocate_hash_table(HASH_EQ, HASH_WEAK_DATUM, 0, name);
+        if (table == TOK_ERROR)
+            return false;
+        ctx.symbol_names = table;
+    }
+    return true;
+}
+
+static unsigned make_symbol_from_string(unsigned str, const char *name)
+{
+    char *s = require_string_ptr(str, name);
+    if (!s)
+        return TOK_ERROR;
+    GC_GUARD;
+    gc_protect(&str);
+    unsigned before = ctx.atom_count;
+    unsigned sym = atom_from_string(s);
+    // A newly interned symbol can use its immutable input directly.
+    // A mutable input must remain independent of the atom name.
+    if (ctx.atom_count != before && string_cell_is_immutable(str)) {
+        gc_protect(&sym);
+        if (!ensure_symbol_names(name) ||
+            hash_table_set_value(ctx.symbol_names, sym, str, name) == TOK_ERROR)
+            return TOK_ERROR;
+    }
+    return sym;
+}
+
+static unsigned make_string_from_symbol(unsigned sym, const char *name)
+{
+    const char *symbol_name = require_symbol_name(sym, name);
+    if (!symbol_name)
+        return TOK_ERROR;
+    GC_GUARD;
+    gc_protect(&sym);
+    if (!ensure_symbol_names(name))
+        return TOK_ERROR;
+    hash_table_data *table = GET_HASHTABLE_PTR(ctx.symbol_names);
+    hash_entry *entry = *hash_entry_slot(table, sym);
+    if (entry)
+        return entry->value;
+    char *copy = checked_string_copy(symbol_name);
+    if (!copy) {
+        show_error("%s: out of memory", name);
+        return TOK_ERROR;
+    }
+    unsigned result = make_string_immutable_owned(copy);
+    if (result == TOK_ERROR ||
+        hash_table_set_value(ctx.symbol_names, sym, result, name) == TOK_ERROR)
+        return TOK_ERROR;
+    return result;
+}
+
 static unsigned hash_table_set_pairs(unsigned argc, unsigned *argv,
                                      const char *name)
 {

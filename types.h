@@ -434,6 +434,7 @@ typedef struct {
     const char **atom_table; // The name of each atom, by its id
     bool *atom_uninterned;   // Whether each is out of reach of its name
     unsigned atom_count;     // Number of atoms, the ids being 0 to one less
+    unsigned symbol_names;   // Weak-datum table of immutable symbol->string results
     unsigned atom_quote;
     unsigned atom_true;
     unsigned atom_false;
