@@ -605,7 +605,8 @@ static unsigned make_char_vector_from_string_range(unsigned *argv)
     return vec;
 }
 
-static unsigned make_string_from_char_list(unsigned lst, const char *name)
+static unsigned make_string_from_char_list(unsigned lst, const char *name,
+                                           bool reverse)
 {
     unsigned count = 0, checkpoint = lst;
     size_t total = 0;
@@ -654,22 +655,25 @@ static unsigned make_string_from_char_list(unsigned lst, const char *name)
     char *s = string_buffer_new(total, name, "result");
     if (!s)
         return TOK_ERROR;
-    size_t i = 0;
+    size_t i = reverse ? total : 0;
     if (total == count) {
         for (; lst; lst = cdr(lst))
-            s[i++] = (char)CELL_ID(car(lst));
+            s[reverse ? --i : i++] = (char)CELL_ID(car(lst));
     } else {
         for (; lst; lst = cdr(lst)) {
+            uint32_t ch = (uint32_t)CELL_ID(car(lst));
+            if (reverse)
+                i -= scheme_utf8_scalar_width(ch);
             size_t encoded_len;
-            if (!utf8_encode_char((int)CELL_ID(car(lst)), s + i, &encoded_len,
-                                  name)) {
+            if (!utf8_encode_char((int)ch, s + i, &encoded_len, name)) {
                 free(s);
                 return TOK_ERROR;
             }
-            i += encoded_len;
+            if (!reverse)
+                i += encoded_len;
         }
     }
-    s[i] = '\0';
+    s[total] = '\0';
     return make_string_immutable_owned(s);
 }
 
@@ -2043,7 +2047,9 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     case PVECRANGETOSTR:
         return make_string_from_vector_range(argv);
     case PLIST2STR:
-        return make_string_from_char_list(argv[0], "list->string");
+    case PREVLIST2STR:
+        return make_string_from_char_list(argv[0], "list->string",
+                                          prim_id == PREVLIST2STR);
     case PSTRFILL:
         return fill_string_range(argc, argv, "string-fill!");
     case PSTRNFD:
@@ -4003,6 +4009,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTRAFFIX:
     case PVECRANGETOSTR:
     case PLIST2STR:
+    case PREVLIST2STR:
     case PSTRFILL:
     case PSTRNFD:
     case PSTRNFC:
@@ -4069,6 +4076,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PVECLEN:
     case PVECFILL:
     case PLIST2VEC:
+    case PREVLIST2VEC:
     case PVEC2LIST:
     case PVECSPLICE:
     case PVECCOPYRANGE:

@@ -366,7 +366,7 @@ unsigned alloc_vector(unsigned len);
 // The caller keeps the argument slots rooted across allocation.
 unsigned make_vector_from_rooted_argv(unsigned len, const unsigned *argv);
 unsigned make_vector_from_argv(unsigned len, unsigned *argv);
-unsigned make_vector_from_list(unsigned list, const char *name);
+unsigned make_vector_from_list(unsigned list, const char *name, bool reverse);
 unsigned make_vector_from_vectors(unsigned argc, unsigned *argv);
 // The caller keeps the vector slots rooted across allocation.
 unsigned make_vector_from_rooted_vectors(unsigned argc, unsigned *argv);

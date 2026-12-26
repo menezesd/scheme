@@ -2625,7 +2625,7 @@ unsigned make_vector_from_argv(unsigned len, unsigned *argv)
     return make_vector_from_rooted_argv(len, argv);
 }
 
-unsigned make_vector_from_list(unsigned list, const char *name)
+unsigned make_vector_from_list(unsigned list, const char *name, bool reverse)
 {
     unsigned len;
     if (!list_argument_length(list, &len, 1, name))
@@ -2637,7 +2637,7 @@ unsigned make_vector_from_list(unsigned list, const char *name)
         return TOK_ERROR;
     unsigned *data = GET_VECTOR_PTR(vec)->data;
     for (unsigned i = 0; i < len; i++, list = cdr(list))
-        data[i] = car(list);
+        data[reverse ? len - 1 - i : i] = car(list);
     return vec;
 }
 

@@ -6058,14 +6058,16 @@
         (loop (cdr seqs) (cons (ref (car seqs) i) acc))
         (reverse acc))))
 
+; Keep the reversed prefix immutable across callback continuations. The
+; final conversion fills the destination backwards without copying the list.
 ; validate, unless #f, checks each value as soon as proc returns it.
-(define (%sequence-map length-of ref proc first rest validate)
+(define (%sequence-map-reversed length-of ref proc first rest validate)
   (let ((limit (%sequence-limit length-of first rest)))
     (cond
      ((null? rest)
       (let loop ((i 0) (result '()))
         (if (= i limit)
-            (reverse result)
+            result
             (let ((value (proc (ref first i))))
               (if validate (validate value))
               (loop (+ i 1) (cons value result))))))
@@ -6073,14 +6075,14 @@
       (let ((second (car rest)))
         (let loop ((i 0) (result '()))
           (if (= i limit)
-              (reverse result)
+              result
               (let ((value (proc (ref first i) (ref second i))))
                 (if validate (validate value))
                 (loop (+ i 1) (cons value result)))))))
      (else
       (let loop ((i 0) (result '()))
         (if (= i limit)
-            (reverse result)
+            result
             (let ((value (apply proc (ref first i)
                                 (%sequence-refs ref rest i))))
               (if validate (validate value))
@@ -6115,10 +6117,10 @@
       (let ((n (vector-length vec)))
         (let loop ((i 0) (acc '()))
           (if (= i n)
-              (list->vector (reverse acc))
+              (%reverse-list->vector acc)
               (loop (+ i 1) (cons (proc (vector-ref vec i)) acc)))))
-      (list->vector (%sequence-map vector-length vector-ref proc vec vecs
-                                   #f))))
+      (%reverse-list->vector
+       (%sequence-map-reversed vector-length vector-ref proc vec vecs #f))))
 
 (define (vector-for-each proc vec . vecs)
   (if (and (null? vecs) (vector? vec))
@@ -6135,16 +6137,17 @@
       (let ((n (string-length str)))
         (let loop ((i 0) (acc '()))
           (if (= i n)
-              (list->string (reverse acc))
+              (%reverse-list->string acc)
               (let ((char (proc (string-ref str i))))
                 (if (not (char? char))
                     (error "string-map: expected character"))
                 (loop (+ i 1) (cons char acc))))))
-      (list->string
-       (%sequence-map string-length string-ref proc str strs
-                      (lambda (value)
-                        (if (not (char? value))
-                            (error "string-map: expected character")))))))
+      (%reverse-list->string
+       (%sequence-map-reversed
+         string-length string-ref proc str strs
+         (lambda (value)
+           (if (not (char? value))
+               (error "string-map: expected character")))))))
 
 (define (string-for-each proc str . strs)
   (if (and (null? strs) (string? str))

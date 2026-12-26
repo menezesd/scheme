@@ -158,7 +158,7 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
         return make_vector_from_argv(argc, argv);
     }
     case PVECSPLICE:
-        return make_vector_from_list(argv[0], "append");
+        return make_vector_from_list(argv[0], "append", false);
     case PVECAPPEND:
         return make_vector_from_vectors(argc, argv);
     case PVECCOPYRANGE:
@@ -212,9 +212,10 @@ unsigned apply_vector_primitive(unsigned prim_id, unsigned argc,
                    (size_t)(end - start) * sizeof(unsigned));
         return 0;
     }
-    case PLIST2VEC: {
-        return make_vector_from_list(argv[0], "list->vector");
-    }
+    case PLIST2VEC:
+    case PREVLIST2VEC:
+        return make_vector_from_list(argv[0], "list->vector",
+                                     prim_id == PREVLIST2VEC);
     case PVEC2LIST: {
         unsigned vec = argv[0];
         if (!require_vector(vec, "vector->list"))

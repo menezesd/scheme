@@ -505,6 +505,8 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PMAKEKEYEPHEMERALEQVHASHTABLE] =
         PRIM("make-key-ephemeral-eqv-hash-table", 0, 1, FIXNUM_ARGS),
     [PHASHTABLEEMPTYCOPY] = PRIM("hash-table-empty-copy", 1, 1, FIXNUM_ARGS),
+    [PREVLIST2VEC] = PRIM("%reverse-list->vector", 1, 1, BOOTSTRAP),
+    [PREVLIST2STR] = PRIM("%reverse-list->string", 1, 1, BOOTSTRAP),
 };
 
 const primitive_alias primitive_aliases[] = {

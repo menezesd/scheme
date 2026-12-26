@@ -5753,6 +5753,28 @@
           (string-for-each (lambda (ch) (set! seen (cons ch seen))
                              (if (char=? ch #\a) (string-set! b 1 #\z))) b)
           (list mapped (reverse seen)))))
+(test "vector-map callback re-entry preserves the first result"
+      '(#(1 2 3 4) #(1 2 20 4) #f)
+      (let ((resume #f) (first #f))
+        (let ((result (vector-map (lambda (x)
+                                    (if (= x 3)
+                                        (call/cc (lambda (k) (set! resume k) x))
+                                        x))
+                                  '#(1 2 3 4))))
+          (if first
+              (list first result (eq? first result))
+              (begin (set! first result) (resume 20))))))
+(test "string-map callback re-entry can change the encoded width"
+      '("🦉あλZ" "🦉あ!Z")
+      (let ((resume #f) (first #f))
+        (let ((result (string-map (lambda (x y)
+                                    (if (char=? x #\c)
+                                        (call/cc (lambda (k) (set! resume k) y))
+                                        y))
+                                  "abcd" "🦉あλZ")))
+          (if first
+              (list first result)
+              (begin (set! first result) (resume #\!))))))
 (test "string-map rejects invalid results before later callbacks" 1
       (let ((calls 0))
         (guard (e (#t #f))
