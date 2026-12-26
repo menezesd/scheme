@@ -2756,6 +2756,13 @@
               (hash-table-ref eqv-table copy))))
 (test "make-strong-eqv-hash-table not string equal" 'missing
       (hash-table-ref eqv-ht (string-append "k" "ey") (lambda () 'missing)))
+(test "eqv? tables distinguish separately allocated NaNs" '(one missing 2)
+      (let ((a (string->number "+nan.0")) (b (string->number "+nan.0"))
+            (table (make-strong-eqv-hash-table)))
+        (hash-table-set! table a 'one)
+        (let ((before (hash-table-ref/default table b 'missing)))
+          (hash-table-set! table b 'two)
+          (list (hash-table-ref table a) before (hash-table-size table)))))
 (test "hash-table-equivalence-function eqv?" #t
       ((hash-table-equivalence-function eqv-ht) 1000 1000))
 (test "hash-table-equivalence-function equal?" #t

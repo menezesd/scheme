@@ -2865,9 +2865,7 @@ static bool hash_key_equal(hash_table_data *ht, unsigned a, unsigned b)
     case HASH_EQ:
         return values_eq(a, b);
     case HASH_EQV:
-        if (is_numeric(a) && is_numeric(b))
-            return deep_equal(a, b);
-        return values_eq(a, b);
+        return values_eqv(a, b);
     case HASH_EQUAL:
     case HASH_STRING:
         return deep_equal(a, b);
