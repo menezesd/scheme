@@ -3379,12 +3379,13 @@ static unsigned hygienize_lambda(unsigned tmpl, unsigned bindings)
             if (param_id == ctx.kw_ellipsis)
                 continue;
             if (!is_pattern_var(param_id, bindings)) {
+                gc_protect(&param);
                 unsigned new_sym = do_gensym();
                 gc_protect(&new_sym);
                 unsigned rename_pair = alloc_cons(param, new_sym);
                 gc_protect(&rename_pair);
                 renames = alloc_cons(rename_pair, renames);
-                gc_unprotect(2);
+                gc_unprotect(3);
             }
         }
         if (!IS_PAIR(p))

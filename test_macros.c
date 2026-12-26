@@ -238,6 +238,44 @@ TEST(match_vector_simple)
     PASS();
 }
 
+TEST(introduced_lambda_formals_survive_collection)
+{
+    GC_GUARD;
+    unsigned env = default_environment();
+    gc_protect(&env);
+    unsigned rules = read_from_string(
+        "(syntax-rules () ((_ e) (lambda (first . rest) (first rest e))))");
+    unsigned transformer = make_syntax_transformer(rules, env);
+    gc_protect(&transformer);
+    unsigned input = read_from_string("(m rest)");
+    gc_protect(&input);
+
+    // Generating each fresh name can move the formal it replaces.
+    const char *previous = getenv("VESPER_GC_STRESS_MAJOR");
+    char *saved = previous ? strdup(previous) : NULL;
+    ASSERT(!previous || saved);
+    ASSERT_EQ(setenv("VESPER_GC_STRESS_MAJOR", "1", 1), 0);
+    init_gc_stress();
+    set_alloc_gc_root(&env);
+    unsigned result = apply_syntax(transformer, input, env, NULL);
+    set_alloc_gc_root(NULL);
+    int restored = saved ? setenv("VESPER_GC_STRESS_MAJOR", saved, 1)
+                         : unsetenv("VESPER_GC_STRESS_MAJOR");
+    free(saved);
+    init_gc_stress();
+    ASSERT_EQ(restored, 0);
+
+    ASSERT(IS_PAIR(result) && IS_PAIR(cadr(result)) && IS_PAIR(caddr(result)));
+    unsigned params = cadr(result), body = caddr(result);
+    ASSERT(IS_SYMBOL(car(params)) && IS_SYMBOL(cdr(params)));
+    ASSERT(CELL_ID(car(params)) != intern("first"));
+    ASSERT(CELL_ID(cdr(params)) != intern("rest"));
+    ASSERT_EQ(CELL_ID(car(params)), CELL_ID(car(body)));
+    ASSERT_EQ(CELL_ID(cdr(params)), CELL_ID(cadr(body)));
+    ASSERT_EQ(CELL_ID(caddr(body)), intern("rest"));
+    PASS();
+}
+
 TEST(hygienized_vector_template_preserves_neighbors_of_renamed_binder)
 {
     unsigned result = expand_with(
@@ -635,6 +673,8 @@ int main(void)
     RUN_TEST(match_ellipsis_zero);
     RUN_TEST(match_ellipsis_multiple);
     RUN_TEST(match_ellipsis_with_tail);
+
+    RUN_TEST(introduced_lambda_formals_survive_collection);
 
     // Vector pattern matching
     RUN_TEST(match_vector_simple);
