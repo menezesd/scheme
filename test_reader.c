@@ -1529,6 +1529,30 @@ TEST(port_byte_sequence_pushback_is_atomic)
     PASS();
 }
 
+TEST(port_pushback_spans_history_wrap)
+{
+    char data[] = "0123456789abcdef0123456789abcd\nλZ";
+    FILE *port = fmemopen(data, sizeof(data) - 1, "r");
+    ASSERT(port != NULL);
+    for (unsigned i = 0; i < 33; i++)
+        ASSERT_EQ(reader_port_getc(port), (unsigned char)data[i]);
+    // The two bytes of lambda straddle the end of the 16-byte history.
+    ASSERT(reader_port_unget_bytes(port, "λ", 2));
+    ASSERT(!reader_port_unget_bytes(port, "x", 1));
+    ASSERT_EQ(reader_port_pending_bytes(port), 2);
+    ASSERT(reader_port_unget_bytes(port, data + 17, 14));
+    ASSERT(!reader_port_ungetc(port, data[16]));
+    ASSERT_EQ(reader_port_pending_bytes(port), 16);
+    for (unsigned i = 17; i < sizeof(data) - 1; i++) {
+        ASSERT_EQ(reader_port_peekc(port), (unsigned char)data[i]);
+        ASSERT_EQ(reader_port_getc(port), (unsigned char)data[i]);
+    }
+    ASSERT_EQ(reader_port_getc(port), EOF);
+    reader_forget_port(port);
+    fclose(port);
+    PASS();
+}
+
 TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten)
 {
     FILE *first = fmemopen((void *)"ab", 2, "r");
@@ -2169,6 +2193,7 @@ int main(void)
     RUN_TEST(reader_preserves_multi_char_pushback_across_port_reads);
     RUN_TEST(first_character_read_can_be_unread_before_a_datum_read);
     RUN_TEST(port_byte_sequence_pushback_is_atomic);
+    RUN_TEST(port_pushback_spans_history_wrap);
     RUN_TEST(interleaved_ports_preserve_pushback_when_one_is_forgotten);
     RUN_TEST(port_offset_tracking_still_detects_external_reads);
     RUN_TEST(read_obj_from_memory_reports_consumed_bytes_and_fold_case);

@@ -65,12 +65,10 @@ typedef struct {
 typedef struct {
     int line, col;
     bool fold_case;
-    // The last characters read: the first `next` of them, the others having
-    // been put back, to be read again. There is room for twice as many as can
-    // be put back, so that the older half need only be dropped once in
-    // READER_PUSHBACK_CAP characters.
-    int count, next;
-    reader_char recent[2 * READER_PUSHBACK_CAP];
+    // The last count bytes form a ring ending just before next. Its last
+    // pending bytes have been put back, in their original order.
+    unsigned next, count, pending;
+    reader_char recent[READER_PUSHBACK_CAP];
 } input_state;
 
 #define INPUT_START ((input_state){.line = 1, .fold_case = true})
@@ -88,15 +86,17 @@ static void input_advance(input_state *input, int c)
     }
 }
 
-static int input_pending(const input_state *input)
+// Distance 1 is the most recently fetched byte, including pushed-back bytes.
+static const reader_char *input_recent(const input_state *input, unsigned distance)
 {
-    return input->count - input->next;
+    unsigned index = input->next + READER_PUSHBACK_CAP - distance;
+    return &input->recent[index % READER_PUSHBACK_CAP];
 }
 
-// Read again the first of the characters put back.
 static int input_reread(input_state *input)
 {
-    int c = input->recent[input->next++].c;
+    int c = input_recent(input, input->pending)->c;
+    input->pending--;
     input_advance(input, c);
     return c;
 }
@@ -104,25 +104,21 @@ static int input_reread(input_state *input)
 // c has been read, and there were none put back.
 static void input_note(input_state *input, int c)
 {
-    if (input->next == 2 * READER_PUSHBACK_CAP) {
-        memmove(input->recent, input->recent + READER_PUSHBACK_CAP,
-                READER_PUSHBACK_CAP * sizeof(input->recent[0]));
-        input->next = READER_PUSHBACK_CAP;
-    }
-    input->recent[input->next++] =
-        (reader_char){c, input->line, input->col};
-    input->count = input->next;
+    input->recent[input->next] = (reader_char){c, input->line, input->col};
+    input->next = (input->next + 1) % READER_PUSHBACK_CAP;
+    if (input->count < READER_PUSHBACK_CAP)
+        input->count++;
     input_advance(input, c);
 }
 
-// Put back the last character read. False if that is not c, or if there is
-// no room.
 static bool input_unread(input_state *input, int c)
 {
-    if (input->next == 0 || input_pending(input) == READER_PUSHBACK_CAP ||
-        input->recent[input->next - 1].c != c)
+    if (input->pending == input->count)
         return false;
-    const reader_char *last = &input->recent[--input->next];
+    const reader_char *last = input_recent(input, input->pending + 1);
+    if (last->c != c)
+        return false;
+    input->pending++;
     input->line = last->line;
     input->col = last->col;
     return true;
@@ -130,7 +126,7 @@ static bool input_unread(input_state *input, int c)
 
 static void input_forget_recent(input_state *input)
 {
-    input->count = input->next = 0;
+    input->pending = input->count = input->next = 0;
 }
 
 // As deep as write goes, so what write prints read reads back: write
@@ -545,7 +541,7 @@ static void resolve_datum_label_placeholder(unsigned placeholder,
 
 static int reader_getchar(void)
 {
-    if (input_pending(&reader))
+    if (reader.pending)
         return input_reread(&reader);
     int c;
     if (reader_memory.active) {
@@ -2933,7 +2929,7 @@ unsigned read_obj_from_memory(const char *data, size_t len, size_t *consumed,
     reset_datum_labels();
     unsigned result = read_obj();
     // Bytes the reader peeked and pushed back were not consumed.
-    *consumed = reader_memory.pos - (size_t)input_pending(&reader);
+    *consumed = reader_memory.pos - (size_t)reader.pending;
     *no_fold_case = !reader.fold_case;
 
     reader_port = old_port;
@@ -2955,13 +2951,13 @@ unsigned read_obj_repl(FILE *port)
 size_t reader_port_pending_bytes(FILE *port)
 {
     const input_state *input = port_input(port);
-    return input ? (size_t)input_pending(input) : 0;
+    return input ? (size_t)input->pending : 0;
 }
 
 int reader_port_getc(FILE *port)
 {
     input_state *input = port_input(port);
-    if (input && input_pending(input))
+    if (input && input->pending)
         return input_reread(input);
     // Create the state before fetching, so its one ftell sees the stream
     // where it is now and the byte below can be counted on top of it.
@@ -2979,8 +2975,8 @@ int reader_port_getc(FILE *port)
 int reader_port_peekc(FILE *port)
 {
     const input_state *input = port_input(port);
-    if (input && input_pending(input))
-        return input->recent[input->next].c;
+    if (input && input->pending)
+        return input_recent(input, input->pending)->c;
 
     int c = getc_unlocked(port);
     if (c != EOF && ungetc(c, port) == EOF)
@@ -3010,16 +3006,17 @@ bool reader_port_unget_bytes(FILE *port, const char *bytes, size_t length)
     if (length == 0)
         return true;
     input_state *input = port_input(port);
-    if (!input || length > (size_t)input->next ||
-        length > (size_t)(READER_PUSHBACK_CAP - input_pending(input)))
+    if (!input || length > input->count - input->pending)
         return false;
-    const reader_char *last = &input->recent[(size_t)input->next - length];
-    for (size_t i = 0; i < length; i++) {
-        if (last[i].c != (unsigned char)bytes[i])
+    unsigned pending = input->pending + (unsigned)length;
+    for (unsigned i = 0; i < length; i++) {
+        if (input_recent(input, pending - i)->c != (unsigned char)bytes[i])
             return false;
     }
-    for (size_t i = length; i > 0; i--)
-        input_unread(input, (unsigned char)bytes[i - 1]);
+    const reader_char *first = input_recent(input, pending);
+    input->pending = pending;
+    input->line = first->line;
+    input->col = first->col;
     return true;
 }
 
