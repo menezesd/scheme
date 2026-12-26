@@ -1664,6 +1664,24 @@
         (define-values (a) (values 1))
         (define-values (b c . rest) (values 2 3 4 5))
         (list a b c rest)))
+(test "define-values keeps its cursor private and runs the producer once"
+      '(1 11 12 13 14 15 16 (17 18))
+      (let ((calls 0))
+        (define-values (vals value a b c d . rest)
+          (begin (set! calls (+ calls 1))
+                 (values 11 12 13 14 15 16 17 18)))
+        (list calls vals value a b c d rest)))
+(test "wide define-values binds the entire sequence in order" #t
+      (let* ((numbers (iota 128))
+             (names (map (lambda (n)
+                           (string->symbol
+                            (string-append "bound-" (number->string n))))
+                         numbers)))
+        (equal? numbers
+                (eval `(let ()
+                         (define-values ,names (values ,@numbers))
+                         (list ,@names))
+                      user-initial-environment))))
 (test "define-values enforces fixed-formal value count" '(#t #t #t)
       (list
        (guard (e (#t #t))

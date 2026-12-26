@@ -5697,24 +5697,30 @@
 
 (define-syntax %define-values-bind!
   (syntax-rules ()
-    ((%define-values-bind! () root vals)
+    ((%define-values-bind! () vals)
      (if (null? vals)
-         (set! root '())
+         (set! vals '())
          (error "define-values: too many values")))
-    ((%define-values-bind! (var . more) root vals)
+    ((%define-values-bind! (var . more) vals)
      (begin
-       (define var (if (pair? vals) (%binding-car vals)
-                       (error "define-values: too few values")))
-       (%define-values-bind! more root (%binding-cdr vals))))
-    ((%define-values-bind! var root vals)
-     (begin (define var vals) (set! root '())))))
+       ;; Advance the private cursor once, keeping each initializer a
+       ;; constant size even for a long binding list.
+       (define var
+         (if (pair? vals)
+             (let ((value (%binding-car vals)))
+               (set! vals (%binding-cdr vals))
+               value)
+             (error "define-values: too few values")))
+       (%define-values-bind! more vals)))
+    ((%define-values-bind! var vals)
+     (begin (define var vals) (set! vals '())))))
 
 (define-syntax define-values
   (syntax-rules ()
     ((define-values formals expression)
      (begin
        (define vals (call-with-values (lambda () expression) %binding-list))
-       (%define-values-bind! formals vals vals)))))
+       (%define-values-bind! formals vals)))))
 
 (define-syntax let-values-bind
   (syntax-rules ()
