@@ -99,8 +99,15 @@ typedef struct ptr_registry_node {
     union {
         unsigned len;
         string_utf8_cache utf8;
+        struct ptr_registry_node *views; // head for a root string cell
+        struct {
+            struct ptr_registry_node *prev, *next;
+        } sibling;
     };
-    uint64_t generation;
+    union {
+        uint64_t generation;
+        struct ptr_registry_node *view_root;
+    };
 } ptr_registry_node;
 
 typedef struct ptr_registry {
@@ -117,6 +124,7 @@ static ptr_registry bignum_registry;
 static ptr_registry string_registry;
 static ptr_registry immutable_string_registry;
 static ptr_registry string_view_registry;
+static ptr_registry string_view_roots;
 static ptr_registry vector_registry;
 static ptr_registry bytevec_registry;
 // Object-hash numbers of printed records, keyed by payload (node->len holds
@@ -181,17 +189,18 @@ static void ptr_registry_rehash(ptr_registry *registry, size_t new_count)
     registry->bucket_count = new_count;
 }
 
-static void ptr_registry_register(ptr_registry *registry, void *ptr,
-                                  unsigned len, const char *malloc_error)
+static ptr_registry_node *ptr_registry_register(ptr_registry *registry,
+                                                void *ptr, unsigned len,
+                                                const char *malloc_error)
 {
     if (!ptr)
-        return;
+        return NULL;
     if (registry->buckets) {
         size_t idx = ptr_registry_hash(ptr, registry->bucket_count);
         for (ptr_registry_node *node = registry->buckets[idx]; node;
              node = node->next) {
             if (node->ptr == ptr)
-                return;
+                return node;
         }
     }
 
@@ -212,6 +221,8 @@ static void ptr_registry_register(ptr_registry *registry, void *ptr,
     node->ptr = ptr;
     if (registry == &string_registry)
         node->utf8 = (string_utf8_cache){0};
+    else if (registry == &string_view_roots)
+        node->views = NULL;
     else
         node->len = len;
     node->generation = string_buffer_epoch;
@@ -219,6 +230,7 @@ static void ptr_registry_register(ptr_registry *registry, void *ptr,
     node->next = registry->buckets[idx];
     registry->buckets[idx] = node;
     registry->count++;
+    return node;
 }
 
 static void ptr_registry_unregister(ptr_registry *registry, void *ptr)
@@ -707,17 +719,44 @@ char *string_buffer_splice(char *string, size_t byte_len, size_t at,
     return result;
 }
 
+// string-slice flattens nested ranges. Index by the original cell, whose
+// buffer may be replaced on any edit. These links do not keep views alive.
 void string_view_register(string_view_data *view)
 {
-    if (!view)
+    if (!view || string_view_is_registered(view))
         return;
-    ptr_registry_register(&string_view_registry, view, 0,
-                          "string_view_register: malloc failed");
+    ptr_registry_node *node = ptr_registry_register(
+        &string_view_registry, view, 0, "string_view_register: malloc failed");
+    ptr_registry_node *root = ptr_registry_register(
+        &string_view_roots, &cons_cells[view->parent], 0,
+        "string_view_register: root malloc failed");
+    node->view_root = root;
+    node->sibling.prev = NULL;
+    node->sibling.next = root->views;
+    if (root->views)
+        root->views->sibling.prev = node;
+    root->views = node;
 }
 
 void string_view_unregister(string_view_data *view)
 {
-    ptr_registry_unregister(&string_view_registry, view);
+    ptr_registry_node *node = ptr_registry_detach(&string_view_registry, view);
+    if (!node)
+        return;
+    // A dead sibling's parent field can still point into from-space.
+    // The shared root node remains valid until the last sibling is swept.
+    ptr_registry_node *root = node->view_root;
+    ptr_registry_node *prev = node->sibling.prev;
+    ptr_registry_node *next = node->sibling.next;
+    if (next)
+        next->sibling.prev = prev;
+    if (prev)
+        prev->sibling.next = next;
+    else
+        root->views = next;
+    if (!root->views)
+        ptr_registry_unregister(&string_view_roots, root->ptr);
+    release_registry_node(node);
 }
 
 bool string_view_is_registered(const string_view_data *view)
@@ -747,18 +786,11 @@ bool string_cell_is_immutable(unsigned value)
     return string_is_immutable(string_cell_data(value));
 }
 
-static bool string_view_refresh(string_view_data *view, unsigned depth)
+static void string_view_refresh(string_view_data *view)
 {
-    if (!string_view_is_registered(view) || depth > 1024)
-        return false;
-    if (string_cell_is_view(view->parent)) {
-        if (!string_view_refresh(
-                (string_view_data *)CELL_PTR(view->parent), depth + 1))
-            return false;
-    }
     char *parent = string_cell_data(view->parent);
     if (!parent)
-        return false;
+        return;
     size_t start_byte = 0;
     size_t end_byte = 0;
     const char *error = NULL;
@@ -767,63 +799,45 @@ static bool string_view_refresh(string_view_data *view, unsigned depth)
         !scheme_utf8_byte_offset_for_index(parent, view->end, true,
                                            &end_byte, &error) ||
         end_byte < start_byte)
-        return false;
+        return;
     char *copy = checked_string_copy_len(parent + start_byte,
                                          end_byte - start_byte);
     if (!copy)
-        return false;
+        return;
     string_unregister(view->data);
     free(view->data);
     view->data = copy;
     string_register(copy);
-    return true;
-}
-
-static bool string_view_has_ancestor(unsigned value, unsigned ancestor,
-                                     unsigned depth)
-{
-    if (!string_cell_is_view(value) || depth > 1024)
-        return false;
-    string_view_data *view = (string_view_data *)CELL_PTR(value);
-    return view->parent == ancestor ||
-           string_view_has_ancestor(view->parent, ancestor, depth + 1);
 }
 
 static void refresh_string_views(unsigned parent, size_t start, size_t stop,
                                  const char *bytes, size_t width)
 {
-    if (!string_view_registry.buckets)
+    if (!string_view_roots.count || start >= stop)
         return;
-    for (size_t i = 0; i < string_view_registry.bucket_count; i++) {
-        for (ptr_registry_node *node = string_view_registry.buckets[i]; node;
-             node = node->next) {
-            string_view_data *view = (string_view_data *)node->ptr;
-            if (view->parent == parent) {
-                if (start >= view->end || stop <= view->start ||
-                    view->start == view->end)
-                    continue;
+    const ptr_registry_node *root =
+        ptr_registry_find(&string_view_roots, &cons_cells[parent]);
+    if (!root)
+        return;
+    for (ptr_registry_node *node = root->views; node; node = node->sibling.next) {
+        string_view_data *view = node->ptr;
+        if (start >= view->end || stop <= view->start || view->start == view->end)
+            continue;
+        if (bytes) {
+            size_t offset, end;
+            size_t relative = start - view->start;
+            const char *error = NULL;
+            if (string_is_registered(view->data) &&
+                scheme_utf8_byte_offset_for_index(
+                    view->data, relative, false, &offset, &error) &&
+                scheme_utf8_byte_offset_for_index(
+                    view->data, relative + 1, true, &end, &error) &&
+                end - offset == width) {
+                memcpy(view->data + offset, bytes, width);
+                continue;
             }
-            if (bytes && view->parent == parent) {
-                size_t offset, end;
-                size_t relative = start - view->start;
-                const char *error = NULL;
-                if (string_is_registered(view->data) &&
-                    scheme_utf8_byte_offset_for_index(
-                        view->data, relative, false, &offset,
-                        &error) &&
-                    scheme_utf8_byte_offset_for_index(
-                        view->data, relative + 1, true, &end, &error) &&
-                    end - offset == width) {
-                    memcpy(view->data + offset, bytes, width);
-                    continue;
-                }
-            }
-            // The parent/range metadata is authoritative; refreshing every
-            // view whose ancestry contains the changed cell is safe.
-            if (view->parent == parent ||
-                string_view_has_ancestor(view->parent, parent, 0))
-                string_view_refresh(view, 0);
         }
+        string_view_refresh(view);
     }
 }
 
@@ -4247,13 +4261,22 @@ static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned),
         hash_table_gc_register_rehash(ht);
         return;
     }
-    case BT_STRING:
-        // A string view keeps its parent string alive and in sync.
-        if (string_cell_is_view(cell)) {
-            string_view_data *view = (string_view_data *)CELL_PTR(cell);
+    case BT_STRING: {
+        const ptr_registry_node *node =
+            ptr_registry_find(&string_view_registry, CELL_PTR(cell));
+        if (node) {
+            string_view_data *view = node->ptr;
             view->parent = collector(view->parent);
+            // The first live sibling moves the index entry for all views.
+            ptr_registry_node *root = node->view_root;
+            if (root->ptr != &cons_cells[view->parent]) {
+                ptr_registry_detach(&string_view_roots, root->ptr);
+                root->ptr = &cons_cells[view->parent];
+                ptr_registry_attach(&string_view_roots, root);
+            }
         }
         return;
+    }
     case BT_VMCONT:
         if (is_vm_continuation_object(cell))
             collect_vm_continuation_roots((vm_continuation *)CELL_PTR(cell),

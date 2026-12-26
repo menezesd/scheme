@@ -220,13 +220,14 @@ unsigned prim_string_slice(unsigned argc, unsigned *argv)
         view->parent = parent->parent;
     }
     string_register(copy);
-    string_view_register(view);
 
     // The result cell allocation may trigger GC.  The view is external data
     // until that cell is initialized, so protect its parent field explicitly.
     gc_protect(&view->parent);
     unsigned result = alloc();
     gc_unprotect(1);
+    // Register only once alloc has finished moving the parent cell.
+    string_view_register(view);
     CELL_TYPE(result) = BT_STRING;
     CELL_PTR(result) = view;
     gc_note_external(result);
