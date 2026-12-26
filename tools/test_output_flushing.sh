@@ -29,11 +29,13 @@ wait_for_stop="
 # Console output to a pipe.
 printf '%s\n' "$wait_for_stop" '(display "ready")' '(newline)' \
     '(display (wait-for-stop))' '(newline)' > "$dir/pipe.scm"
-out=$("$vesper" $mode "$dir/pipe.scm" 2>/dev/null | {
+# The pipeline's exit status only covers the reader.
+out=$({ "$vesper" $mode "$dir/pipe.scm" 2>/dev/null && touch "$dir/pipe.ok"; } | {
     while IFS= read -r line; do [ "$line" = ready ] && break; done
     touch "$dir/stop"
     cat
 })
+[ -f "$dir/pipe.ok" ] || fail "console writer exited unsuccessfully"
 [ "$out" = stopped ] || fail "console output to a pipe was held back: $out"
 rm -f "$dir/stop"
 
@@ -44,8 +46,16 @@ printf '%s\n' "$wait_for_stop" "(define p (open-output-file \"$dir/fifo\"))" \
     '(display (wait-for-stop))' '(newline)' > "$dir/fifo.scm"
 { IFS= read -r line < "$dir/fifo"; [ "$line" = ready ] && touch "$dir/stop"; } &
 reader=$!
-out=$("$vesper" $mode "$dir/fifo.scm" 2>/dev/null | grep -v '^; CPS interpreter mode')
-wait "$reader"
+"$vesper" $mode "$dir/fifo.scm" > "$dir/fifo.out" 2>/dev/null
+status=$?
+# A writer that failed before opening the FIFO leaves the reader blocked
+# in open(). A successful exchange always creates stop before exiting.
+if [ ! -f "$dir/stop" ]; then
+    kill "$reader" 2>/dev/null
+fi
+wait "$reader" 2>/dev/null
+[ "$status" -eq 0 ] || fail "FIFO writer exited with status $status"
+out=$(grep -v '^; CPS interpreter mode' "$dir/fifo.out")
 [ "$out" = stopped ] || fail "output to a FIFO port was held back: $out"
 rm -f "$dir/stop"
 
@@ -59,7 +69,7 @@ while [ $i -lt 100 ] && ! grep -q '^progress$' "$dir/kill.out"; do
     sleep 0.1
     i=$((i + 1))
 done
-kill -TERM "$pid" 2>/dev/null
+kill -TERM "$pid" 2>/dev/null || fail "writer exited before termination"
 wait "$pid" 2>/dev/null
 grep -q '^progress$' "$dir/kill.out" ||
     fail "a killed run lost console output written to a file"
@@ -68,7 +78,8 @@ grep -q '^progress$' "$dir/kill.out" ||
 printf '%s\n' '(define p (open-output-file "/dev/stdout"))' '(display "a")' \
     '(display "b" p)' '(display "c")' '(display "d" p)' '(newline)' \
     > "$dir/alias.scm"
-"$vesper" $mode "$dir/alias.scm" > "$dir/alias.out" 2>&1
+"$vesper" $mode "$dir/alias.scm" > "$dir/alias.out" 2>&1 ||
+    fail "stdout alias writer exited unsuccessfully"
 out=$(grep -v '^; CPS interpreter mode' "$dir/alias.out")
 [ "$out" = abcd ] || fail "a /dev/stdout port and the console out of order: $out"
 
