@@ -1055,6 +1055,76 @@ TEST(ephemeral_tables_trace_young_chains_from_old_keys)
     PASS();
 }
 
+TEST(stable_hash_keys_keep_collision_chains_across_gc)
+{
+    GC_GUARD;
+    unsigned table = 0, first = 0, second = 0;
+    gc_protect(&table);
+    gc_protect(&first);
+    gc_protect(&second);
+    const unsigned makers[] = {PMAKEEQHASHTABLE, PMAKEEQVHASHTABLE,
+                               PMAKEEQUALHASHTABLE, PMAKESTRINGHASHTABLE,
+                               PMAKESTRINGCIHASHTABLE};
+    for (unsigned i = 0; i < sizeof(makers) / sizeof(*makers); i++) {
+        table = apply_primitive_argv(makers[i], 0, NULL);
+        ASSERT(IS_HASHTABLE(table));
+        hash_table_data *ht = GET_HASHTABLE_PTR(table);
+        // Both pairs collide in the initial 32 buckets. Rehashing reverses
+        // a chain, even when every entry stays in its original bucket.
+        if (ht->equiv == HASH_STRING || ht->equiv == HASH_STRING_CI) {
+            first = make_string_copy("a");
+            second = make_string_copy("!");
+        } else {
+            first = MAKE_FIXNUM(1);
+            second = make_char(129); // Heap character with a stable payload.
+        }
+        unsigned value = alloc_cons(MAKE_FIXNUM(7), 0);
+        unsigned args[] = {table, first, value, second, MAKE_FIXNUM(8)};
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 5, args), CELL_UNSPECIFIC);
+        unsigned bucket = ht->pop_limit - 1;
+        ASSERT(bucket < ht->capacity);
+        hash_entry *head = ht->buckets[bucket];
+        ASSERT(head && head->next);
+        minor_gc(0);
+        ASSERT(ht->buckets[bucket] == head);
+        gc(0);
+        ASSERT(ht->buckets[bucket] == head);
+        unsigned ref[] = {table, first};
+        value = apply_primitive_argv(PHASHTABLEREF, 2, ref);
+        ASSERT(IS_PAIR(value) && car(value) == MAKE_FIXNUM(7));
+        ref[1] = second;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, ref), MAKE_FIXNUM(8));
+    }
+    PASS();
+}
+
+TEST(moved_identity_keys_rehash_directly_and_inside_equal_keys)
+{
+    GC_GUARD;
+    unsigned table = 0, key = 0;
+    gc_protect(&table);
+    gc_protect(&key);
+    const unsigned makers[] = {PMAKEEQHASHTABLE, PMAKEEQVHASHTABLE,
+                               PMAKEEQUALHASHTABLE};
+    for (unsigned i = 0; i < sizeof(makers) / sizeof(*makers); i++) {
+        table = apply_primitive_argv(makers[i], 0, NULL);
+        key = apply_primitive_argv(PMAKEEQHASHTABLE, 0, NULL);
+        if (makers[i] == PMAKEEQUALHASHTABLE)
+            key = alloc_cons(key, 0);
+        unsigned args[] = {table, MAKE_FIXNUM(1), MAKE_FIXNUM(2),
+                           key, MAKE_FIXNUM(3)};
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLESET, 5, args), CELL_UNSPECIFIC);
+        minor_gc(0);
+        unsigned ref[] = {table, key};
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, ref), MAKE_FIXNUM(3));
+        gc(0);
+        ref[0] = table;
+        ref[1] = key;
+        ASSERT_EQ(apply_primitive_argv(PHASHTABLEREF, 2, ref), MAKE_FIXNUM(3));
+    }
+    PASS();
+}
+
 TEST(hash_table_enumeration_survives_gc_rehash)
 {
     enum { ENTRY_COUNT = 32 };
@@ -9174,6 +9244,8 @@ int main(void)
     RUN_TEST(string_set_width_change_splices_and_keeps_cached_count);
     RUN_TEST(weak_tables_prune_young_entries_on_dirty_cards);
     RUN_TEST(ephemeral_tables_trace_young_chains_from_old_keys);
+    RUN_TEST(stable_hash_keys_keep_collision_chains_across_gc);
+    RUN_TEST(moved_identity_keys_rehash_directly_and_inside_equal_keys);
     RUN_TEST(hash_table_enumeration_survives_gc_rehash);
     RUN_TEST(error_rejects_malformed_string_message);
     RUN_TEST(string_port_rejects_malformed_source_string);

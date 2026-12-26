@@ -2934,6 +2934,12 @@ void hash_table_gc_rehash_pending(void)
         ht->rehash_next = NULL;
         ht->rehash_pending = false;
 
+        // Weak processing may have dropped the last entry since registration.
+        if (!ht->size) {
+            ht->pop_limit = 0;
+            continue;
+        }
+
         // Detach every chain before inserting into the same bucket array.
         // Preserve the original traversal order through the old buckets.
         hash_entry *entries = NULL;

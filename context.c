@@ -4393,6 +4393,9 @@ static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned),
         if (!hash_table_data_well_formed(ht) || ht->rehash_pending)
             return;
         hash_weakness mode = ht->weakness;
+        // Weak keys are resolved later. Queue every weak table so that
+        // rehash_pending also guards against linking it twice.
+        bool rehash = mode != HASH_STRONG;
         if (mode != HASH_STRONG) {
             ht->weak_next = *weak;
             *weak = ht;
@@ -4400,15 +4403,47 @@ static void gc_scan_cell(unsigned cell, unsigned (*collector)(unsigned),
         for (unsigned i = 0; i < ht->capacity; i++) {
             for (hash_entry *entry = ht->buckets[i]; entry;
                  entry = entry->next) {
+                unsigned old_key = entry->key;
                 if (mode == HASH_STRONG || mode == HASH_WEAK_DATUM)
-                    entry->key = collector(entry->key);
+                    entry->key = collector(old_key);
                 if (mode == HASH_STRONG || mode == HASH_WEAK_KEY)
                     entry->value = collector(entry->value);
+
+                unsigned key = entry->key;
+                if (rehash || !IS_CELL(key) || ht->equiv == HASH_STRING ||
+                    ht->equiv == HASH_STRING_CI)
+                    continue;
+                // Inspect only the forwarded cell. Its children may still
+                // be broken hearts, so defer any structural hashing.
+                switch (CELL_TYPE(key)) {
+                case BT_ATOM:
+                case BT_NUM:
+                case BT_CHAR:
+                case BT_BUILTIN:
+                    break;
+                case BT_BIGNUM:
+                    // Invalid payloads fall back to hashing the cell index.
+                    rehash = key != old_key &&
+                             (ht->equiv == HASH_EQ || !get_bignum(key));
+                    break;
+                case BT_INEXACT:
+                    rehash = ht->equiv == HASH_EQ && key != old_key;
+                    break;
+                case BT_STRING:
+                case BT_BYTEVEC:
+                    rehash = ht->equiv != HASH_EQUAL && key != old_key;
+                    break;
+                default:
+                    // An unmoved equal? key can contain moved identities.
+                    // Even eq? hashes a function's two child IDs as a unit.
+                    rehash = key != old_key || ht->equiv == HASH_EQUAL ||
+                             IS_FUNCTION(key);
+                    break;
+                }
             }
         }
-        // eq/eqv tables hash compound keys by cell index, so moved keys now
-        // belong in other buckets. Rehash once the heap is consistent again.
-        hash_table_gc_register_rehash(ht);
+        if (rehash)
+            hash_table_gc_register_rehash(ht);
         return;
     }
     case BT_STRING: {
