@@ -5689,6 +5689,12 @@
 ;; dotted (var ... . rest).  Define the producer result first, then bind the
 ;; requested names from it.  Internal definitions are prebound as unassigned
 ;; by the evaluator; an initializer must not see fabricated #f values.
+;; These operations belong to the binding machinery. Explicit calls in a
+;; producer or body still use the caller's bindings.
+(define %binding-list list)
+(define %binding-car car)
+(define %binding-cdr cdr)
+
 (define-syntax %define-values-bind!
   (syntax-rules ()
     ((%define-values-bind! () root vals)
@@ -5697,9 +5703,9 @@
          (error "define-values: too many values")))
     ((%define-values-bind! (var . more) root vals)
      (begin
-       (define var (if (pair? vals) (car vals)
+       (define var (if (pair? vals) (%binding-car vals)
                        (error "define-values: too few values")))
-       (%define-values-bind! more root (cdr vals))))
+       (%define-values-bind! more root (%binding-cdr vals))))
     ((%define-values-bind! var root vals)
      (begin (define var vals) (set! root '())))))
 
@@ -5707,7 +5713,7 @@
   (syntax-rules ()
     ((define-values formals expression)
      (begin
-       (define vals (call-with-values (lambda () expression) list))
+       (define vals (call-with-values (lambda () expression) %binding-list))
        (%define-values-bind! formals vals vals)))))
 
 (define-syntax let-values-bind
@@ -5732,14 +5738,17 @@
     ((let-values-bind-from-producers ((formals ignored) rest ...)
                                       producers body ...)
      (call-with-values
-       (car producers)
+       (%binding-car producers)
        (lambda formals
-         (let-values-bind-from-producers (rest ...) (cdr producers) body ...))))))
+         (let ((remaining (%binding-cdr producers)))
+           (let-values-bind-from-producers (rest ...) remaining body ...)))))))
 
 (define-syntax let-values
   (syntax-rules ()
+    ((let-values ((formals expression)) body ...)
+     (call-with-values (lambda () expression) (lambda formals body ...)))
     ((let-values ((formals expression) ...) body ...)
-     (let ((producers (list (lambda () expression) ...)))
+     (let ((producers (%binding-list (lambda () expression) ...)))
        (let-values-bind-from-producers ((formals expression) ...)
                                         producers body ...)))))
 
@@ -5759,15 +5768,26 @@
 
 (define-syntax case-lambda
   (syntax-rules ()
-    ((case-lambda clause ...)
-     (let ((clauses (list (case-lambda-clause clause) ...)))
-       (lambda args
-         (case-lambda-dispatch args clauses))))))
+    ((case-lambda (formals body ...) ...)
+     (%make-case-lambda '(formals ...) (lambda formals body ...) ...))))
 
-(define-syntax case-lambda-clause
-  (syntax-rules ()
-    ((case-lambda-clause (formals body ...))
-     (cons 'formals (lambda formals body ...)))))
+(define (%make-case-lambda signatures . procedures)
+  ;; Skip the cache for one or two clauses. A rest clause can take any
+  ;; number of arguments, so only memoize the common small arities.
+  (let ((cache (and (pair? signatures) (pair? (cdr signatures))
+                    (pair? (cddr signatures)) (make-vector 8 #f))))
+    (lambda args
+      (let* ((argc (length args))
+             (small? (and cache (< argc (vector-length cache))))
+             (cached (and small? (vector-ref cache argc))))
+        (if cached
+            (apply cached args)
+            (let loop ((fs signatures) (ps procedures))
+              (cond ((null? fs) (error "case-lambda: no matching clause"))
+                    ((case-lambda-formals-match? (car fs) argc)
+                     (if small? (vector-set! cache argc (car ps)))
+                     (apply (car ps) args))
+                    (else (loop (cdr fs) (cdr ps))))))))))
 
 (define (case-lambda-formals-match? formals argc)
   (let loop ((xs formals) (n argc))
@@ -5776,16 +5796,6 @@
       ((null? xs) (= n 0))
       ((pair? xs) (and (> n 0) (loop (cdr xs) (- n 1))))
       (else #f))))
-
-(define (case-lambda-dispatch args clauses)
-  (let ((argc (length args)))
-    (let loop ((xs clauses))
-      (if (null? xs)
-          (error "case-lambda: no matching clause")
-          (let ((clause (car xs)))
-            (if (case-lambda-formals-match? (car clause) argc)
-                (apply (cdr clause) args)
-                (loop (cdr xs))))))))
 
 ;;; ============================================================================
 ;;; Hash-table utilities

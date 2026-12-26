@@ -1690,6 +1690,18 @@
          (let-values (((x) (values 1))
                       ((y) (values x)))
            (list x y)))))
+(test "parallel value producers use outer bindings despite list replacements"
+      '(6 8 replacement)
+      (let ((x 8))
+        (fluid-let ((list (lambda args 'replacement)))
+          (let-values (((x) (values 1)) ((y) (values x)) ((z) (values 5)))
+            (cons (+ x z) (cons y (cons (list 1) '())))))))
+(test "define-values isolates internal list access from user calls"
+      '(1 2 (3 4) custom)
+      (fluid-let ((car (lambda args 'custom)) (cdr (lambda args 'custom)))
+        (let ()
+          (define-values (x y . zs) (values 1 2 3 4))
+          (list x y zs (car zs)))))
 (test "let*-values sequential"
       5
       (let*-values (((x y) (values 2 1))
@@ -1711,6 +1723,18 @@
     (args args)))
 (test "case-lambda dotted rest" '(3 4) (rest-arity-proc 1 2 3 4))
 (test "case-lambda rest formals" '(1) (rest-arity-proc 1))
+(test "case-lambda preserves the first matching clause across repeated calls"
+      '(two rest two one rest rest)
+      (let ((f (case-lambda ((a b) 'two) ((a) 'one)
+                            ((a b . xs) 'rest) ((a b c) 'three))))
+        (list (f 1 2) (f 1 2 3) (f 3 4) (f 1) (f 1 2 3)
+              (f 1 2 3 4 5 6 7 8 9))))
+(test "case-lambda does not call the user's list or cons internally"
+      '(5 user)
+      (let ((f (fluid-let ((list (lambda args 'user)) (cons (lambda args 'user)))
+                 (case-lambda ((x y) (+ x y)) ((x) (cons x '()))))))
+        (fluid-let ((cons (lambda args 'user)))
+          (list (f 2 3) (f 1)))))
 (test "case-lambda clauses share their lexical bindings across calls" '(1 3 6 6)
       (let ((n 0))
         (let ((f (case-lambda (() n)
