@@ -10,6 +10,7 @@
  */
 
 #include "prim_internal.h"
+#include <limits.h>
 
 // A symbol's name for an error message, or fallback. Also how the accessor or
 // constructor name the stdlib passes as "who" is read.
@@ -84,12 +85,78 @@ static void show_no_such_field(const char *who, unsigned rtd, unsigned field)
         show_error("%s: field name is not a symbol", who);
 }
 
+// Index the requested names once for wide records. The table contains
+// cell references only while walking already validated lists, with no
+// Scheme allocation. Only integer positions survive into layout creation.
+typedef struct {
+    unsigned symbol;
+    unsigned position;
+} field_entry;
+
+static field_entry *field_slot(field_entry *table, unsigned capacity, unsigned sym)
+{
+    unsigned pos = ((uint64_t)CELL_ID(sym) * 2654435761u) % capacity;
+    while (table[pos].symbol && !same_symbol(table[pos].symbol, sym))
+        pos = pos + 1 == capacity ? 0 : pos + 1;
+    return &table[pos];
+}
+
+// With no type, just check uniqueness. Otherwise resolve constructor
+// positions. On malformed input or allocation failure use the short-list
+// path below, which reports errors in source order.
+static bool index_fields(unsigned fields, unsigned count, unsigned rtd,
+                         unsigned *indices)
+{
+    if (count > (UINT_MAX - 1) / 2)
+        return false;
+    unsigned capacity = 2 * count + 1;
+    field_entry *table = checked_calloc_array(capacity, sizeof(*table));
+    if (!table)
+        return false;
+    unsigned position = 0;
+    FORLIST(f, fields) {
+        unsigned sym = car(f);
+        if (!IS_SYMBOL(sym))
+            goto failed;
+        field_entry *entry = field_slot(table, capacity, sym);
+        if (entry->symbol)
+            goto failed;
+        *entry = (field_entry){sym, position++};
+    }
+    if (rtd) {
+        unsigned n = record_type_field_count(rtd);
+        unsigned *names = vector_data_ptr(rtd) + RECORD_TYPE_FIELDS_START;
+        unsigned found = 0;
+        for (unsigned i = 0; i < n && found < count; i++) {
+            if (!IS_SYMBOL(names[i]))
+                goto failed;
+            field_entry *entry = field_slot(table, capacity, names[i]);
+            if (entry->symbol && entry->position < count) {
+                indices[entry->position] = i;
+                entry->position = count; // Already resolved.
+                found++;
+            }
+        }
+        if (found != count)
+            goto failed;
+    }
+    free(table);
+    return true;
+failed:
+    free(table);
+    return false;
+}
+
+enum { SMALL_RECORD_FIELDS = 32 };
+
 // Field names must be distinct symbols. True if every one is.
 static bool check_field_names(unsigned fields, const char *who)
 {
     unsigned count = 0;
     if (!list_length_checked(fields, &count, who))
         return false;
+    if (count > SMALL_RECORD_FIELDS && index_fields(fields, count, 0, NULL))
+        return true;
     for (unsigned f = fields; f; f = cdr(f)) {
         if (!IS_SYMBOL(car(f))) {
             show_error("%s: field name is not a symbol", who);
@@ -181,40 +248,54 @@ static unsigned prim_record_layout(unsigned argc, unsigned *argv)
     unsigned count = 0;
     if (!list_length_checked(argv[1], &count, who))
         return TOK_ERROR;
-    bool identity = count == record_type_field_count(argv[0]);
-    unsigned position = 0;
-    for (unsigned f = argv[1]; f; f = cdr(f), position++) {
-        int64_t index = field_index(argv[0], car(f));
-        if (index < 0) {
-            show_no_such_field(who, argv[0], car(f));
-            return TOK_ERROR;
-        }
-        for (unsigned g = cdr(f); g; g = cdr(g)) {
-            if (same_symbol(car(f), car(g))) {
-                show_error("%s: duplicate field %s", who,
-                           who_name(car(f), "?"));
-                return TOK_ERROR;
-            }
-        }
-        if (index != position)
-            identity = false;
-    }
-    if (identity)
-        return ctx.atom_false;
-    unsigned layout = make_vector(count, 0);
-    if (layout == TOK_ERROR)
+    unsigned local[SMALL_RECORD_FIELDS];
+    unsigned *indices = count <= SMALL_RECORD_FIELDS
+                            ? local
+                            : checked_malloc_array(count, sizeof(*indices));
+    if (!indices) {
+        show_error("%s: out of memory", who);
         return TOK_ERROR;
-    // An index past the small-integer cache is a fresh cell, so store can
-    // collect: keep the layout and the list walk rooted, and write through
-    // the barrier.
-    GC_GUARD;
-    gc_protect(&layout);
-    unsigned rest = argv[1];
-    gc_protect(&rest);
-    for (unsigned i = 0; rest; rest = cdr(rest), i++) {
-        unsigned index = store(field_index(argv[0], car(rest)));
-        vector_set_elem(layout, i, index);
     }
+    unsigned layout = TOK_ERROR;
+    if (indices == local || !index_fields(argv[1], count, argv[0], indices)) {
+        unsigned position = 0;
+        FORLIST(f, argv[1]) {
+            int64_t index = field_index(argv[0], car(f));
+            if (index < 0) {
+                show_no_such_field(who, argv[0], car(f));
+                goto done;
+            }
+            for (unsigned g = cdr(f); g; g = cdr(g)) {
+                if (same_symbol(car(f), car(g))) {
+                    show_error("%s: duplicate field %s", who,
+                               who_name(car(f), "?"));
+                    goto done;
+                }
+            }
+            indices[position++] = (unsigned)index;
+        }
+    }
+    if (count == record_type_field_count(argv[0])) {
+        unsigned i = 0;
+        while (i < count && indices[i] == i)
+            i++;
+        if (i == count) {
+            layout = ctx.atom_false;
+            goto done;
+        }
+    }
+    layout = make_vector(count, 0);
+    if (layout != TOK_ERROR) {
+        GC_GUARD;
+        gc_protect(&layout);
+        for (unsigned i = 0; i < count; i++) {
+            unsigned index = store(indices[i]);
+            vector_set_elem(layout, i, index);
+        }
+    }
+done:
+    if (indices != local)
+        free(indices);
     return layout;
 }
 

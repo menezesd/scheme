@@ -5097,6 +5097,30 @@
               ((error-object? exn) #t)
               (else #f))
         (record-a-x record-b-instance)))
+(test "wide record layouts preserve field identity and permutation"
+      '(#f #t #t)
+      (let* ((fields (map (lambda (_) (string->uninterned-symbol "x")) (iota 128)))
+             (rt (make-record-type 'wide fields))
+             (rev (reverse fields))
+             (build (record-constructor rt rev))
+             (value (apply build (iota 128))))
+        (gc-flip)
+        (list (%record-layout rt fields 'build)
+              (equal? (vector->list (%record-layout rt (take rev 40) 'build))
+                      (iota 40 127 -1))
+              (equal? (map (lambda (field) ((record-accessor rt field) value)) rev)
+                      (iota 128)))))
+(test "wide records report the earliest offending name"
+      '("make-record-type: duplicate field name 0"
+        "record-constructor: duplicate field 0"
+        "record-constructor: no field missing in record type wide")
+      (let* ((xs (map (lambda (i) (string->symbol (number->string i))) (iota 65)))
+             (rt (make-record-type 'wide xs)))
+        (define (report thunk)
+          (guard (e (#t (condition/report-string e))) (thunk)))
+        (list (report (lambda () (make-record-type 'wide (append xs (list #f (car xs))))))
+              (report (lambda () (record-constructor rt (append xs (list 'missing (car xs))))))
+              (report (lambda () (record-constructor rt (append xs '(missing))))))))
 (test "large record validation compares field names by identity"
       '(#t "define-record-type: duplicate field name"
            "define-record-type: constructor field is not a record field")
