@@ -1630,43 +1630,33 @@ def run_engine(argv, source, timeout, workdir):
 
 # MIT-specific output normalisation, shared with the curated MIT probes.
 sys.path.insert(0, HERE)
-try:
-    from run_mit_differential import normalize as mit_normalize  # noqa: E402
-except Exception:  # pragma: no cover - the module is part of this tree
-    def mit_normalize(text):
-        return text
-
-FLOATISH = re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)(e[+-]?\d+)?$")
+from run_mit_differential import (  # noqa: E402
+    LITERAL, equivalent as numeric_equivalent, normalize as mit_normalize,
+)
 
 
-# A built-in prints as #[compiled-procedure N ("car") car] in Vesper and with
-# MIT's compiled block and addresses, #[compiled-procedure N ("list" #x10)
-# #xbc #x10a1e2644], in MIT: compared by hash number alone.
-COMPILED_PROCEDURE = re.compile(r"#\[compiled-procedure (\d+) [^\]]*\]")
+# MIT and Vesper include different implementation details after a compiled
+# procedure's hash number. Skip quoted data when matching printed objects.
+PRINTED_OBJECT = re.compile(
+    LITERAL + r"|(?P<eof>#\[eof\])|#\[compiled-procedure (?P<id>\d+) [^\]]*\]")
+
+
+def normalize_objects(text):
+    def replace(match):
+        if match["eof"]:
+            return "#!eof"
+        if match["id"]:
+            return f'#[compiled-procedure {match["id"]}]'
+        return match[0]
+    return PRINTED_OBJECT.sub(replace, text)
 
 
 def mit_equivalent(a, b):
-    """Token-wise comparison that accepts MIT's flonum spelling and last-digit
-    differences in inexact results."""
-    a = a.replace("#[eof]", "#!eof")
-    a = COMPILED_PROCEDURE.sub(r"#[compiled-procedure \1]", a)
-    b = COMPILED_PROCEDURE.sub(r"#[compiled-procedure \1]", b)
+    """Compare output lines using the curated probes' numeric rules."""
     if a == b:
         return True
-    from run_mit_differential import DATUM_TOKEN
-    ta, tb = DATUM_TOKEN.findall(a), DATUM_TOKEN.findall(b)
-    if len(ta) != len(tb):
-        return False
-    for x, y in zip(ta, tb):
-        if x == y:
-            continue
-        if FLOATISH.match(x) and FLOATISH.match(y) and \
-                any(c in x + y for c in ".e"):
-            fx, fy = float(x), float(y)
-            if fx == fy or math.isclose(fx, fy, rel_tol=1e-9, abs_tol=1e-300):
-                continue
-        return False
-    return True
+    return numeric_equivalent(mit_normalize(normalize_objects(a)),
+                              mit_normalize(normalize_objects(b)))
 
 
 def split_sections(out):
@@ -1726,12 +1716,14 @@ def compare(results, mit, use_stderr, expect_clean=False):
     if use_stderr and strip_paths(vm.err) != strip_paths(cps.err):
         return ("stderr", "stderr differs between vm and cps")
     if mit and "mit" in results:
-        a = [mit_normalize(l) for l in vm.out.strip().split("\n")]
-        b = [mit_normalize(l) for l in results["mit"].out.strip().split("\n")]
         if results["mit"].timeout:
             return ("mit", "mit timed out")
         if results["mit"].code != 0:
             return ("mit", "mit exited with status %s" % results["mit"].code)
+        if vm.out == results["mit"].out:
+            return None
+        a = vm.out.strip().split("\n")
+        b = results["mit"].out.strip().split("\n")
         if len(a) != len(b) or not all(mit_equivalent(x, y) for x, y in zip(a, b)):
             return ("mit", "vesper and MIT disagree")
     return None
@@ -1764,7 +1756,7 @@ def signature(results, mit=False):
         x = a[i] if i < len(a) else None
         y = b[i] if i < len(b) else None
         if mit and x is not None and y is not None:
-            differs = not mit_equivalent(mit_normalize(x), mit_normalize(y))
+            differs = not mit_equivalent(x, y)
         else:
             differs = x != y
         if differs:

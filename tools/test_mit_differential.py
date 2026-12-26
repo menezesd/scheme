@@ -86,6 +86,35 @@ class DifferentialComparisonTests(unittest.TestCase):
         self.assertEqual(forms[-1], ["%begin", "8"])
         self.assertEqual(why[0], "abort")
 
+    def test_fuzzer_preserves_exactness_and_signed_zero(self):
+        for left, right in [('1', '1.'), ('0.0', '-0.'),
+                            ('1e-305', '0.'), ('+2i', '0.+2i'),
+                            ('-0.+2i', '0.+2i')]:
+            with self.subTest(left=left, right=right):
+                self.assertFalse(self.agrees(left, right))
+                self.assertFalse(fuzzer.mit_equivalent(left, right))
+        self.assertTrue(fuzzer.mit_equivalent('1e-8', '.00000001'))
+        self.assertTrue(fuzzer.mit_equivalent('1.0+0.5i', '1.+.5i'))
+
+    def test_fuzzer_normalizes_only_printed_objects(self):
+        self.assertTrue(fuzzer.mit_equivalent('(#[eof])', '(#!eof)'))
+        self.assertFalse(fuzzer.mit_equivalent('"#[eof]"', '"#!eof"'))
+        self.assertFalse(fuzzer.mit_equivalent('|#[eof]|', '|#!eof|'))
+        a = '#[compiled-procedure 1 ("car") car]'
+        b = '#[compiled-procedure 1 ("list" #x10) #xbc]'
+        self.assertTrue(fuzzer.mit_equivalent(a, b))
+        self.assertFalse(fuzzer.mit_equivalent(f'|{a}|', f'|{b}|'))
+
+    def test_parallel_let_avoids_reused_binders(self):
+        # A nested initializer in seed 420130, program 475, aged the first
+        # k out of the recent names before the second binder was chosen.
+        rng = SimpleNamespace(randint=lambda *_: 2, choice=lambda _: fuzzer.INT)
+        gen = fuzzer.Gen(rng, "p475-", mit=True)
+        with patch.object(gen, "fresh", side_effect=["k", "k", "v"]), \
+             patch.object(gen, "gen", return_value="0"):
+            form = gen.let_form({}, 0, fuzzer.INT)
+        self.assertEqual(form[1], [["k", "0"], ["v", "0"]])
+
     def test_fuzzer_checks_mit_status_even_with_identical_output(self):
         good = fuzzer.Result("42", "", 0, False, 0.1)
         bad = fuzzer.Result("42", "", 1, False, 0.1)

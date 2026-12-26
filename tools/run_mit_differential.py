@@ -309,6 +309,8 @@ PROBES = [
     "(sqrt 1/4)",
     "(sqrt -4)",
     "(log -1)",
+    "(map log (list -1.0 +i -i +1.0i 0.0+1i -1+0.0i))",
+    "(map (lambda (z) (exact? (real-part (acos z)))) (list 2 2.0 3/2 -2 2+0.0i 2-0.0i))",
     "(asin 2)",
     "(acos 2)",
     "(asin -2)",
@@ -1556,9 +1558,8 @@ EXPECTED_DEVIATIONS = {
 }
 
 
-DATUM_TOKEN = re.compile(
-    r'#\\(?:[^\s()]+|.)|"(?:\\.|[^"\\])*"|\|(?:\\.|[^|\\])*\|'
-    r'|[()]|\s+|[^()\s]+')
+LITERAL = r'#\\(?:[^\s()]+|.)|"(?:\\.|[^"\\])*"|\|(?:\\.|[^|\\])*\|'
+DATUM_TOKEN = re.compile(LITERAL + r'|[()]|\s+|[^()\s]+')
 NUMERIC_START = re.compile(
     r'^[+-]?(?:[0-9]|\.[0-9])|^[+-](?:inf\.0|nan\.0|i$)', re.IGNORECASE)
 
@@ -1570,9 +1571,9 @@ def normalize_number(text):
     text = re.sub(r"([0-9])\.(?![0-9])", r"\g<1>.0", text)
     # exponent shape: 1e+21 / 1e-07 vs 1e21 / 1e-7
     text = re.sub(r"e\+?(-?)0*(\d)", r"e\g<1>\g<2>", text)
-    # MIT drops a zero real part from a complex number: +2i vs 0+2i
-    text = re.sub(r"(?<![0-9a-zA-Z_.])0\.?0*\+", "+", text)
-    return text
+    # Only an exact zero real part disappears. Inexact zeros carry
+    # information about the type and the side of a complex branch cut.
+    return re.sub(r"^0(?=[+-].*i$)", "", text)
 
 
 def normalize(text):
@@ -1581,7 +1582,7 @@ def normalize(text):
                    for token in DATUM_TOKEN.findall(text.strip()))
 
 
-NUMBER = re.compile(r"-?\d+\.\d+(?:e-?\d+)?")
+NUMBER = re.compile(r"-?(?:\d+\.\d+(?:e-?\d+)?|\d+e-?\d+)")
 
 
 def equivalent(a, b):

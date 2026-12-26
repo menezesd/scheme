@@ -438,18 +438,36 @@ static bool exact_pow_magnitude(unsigned arg, double y, double *out,
     return true;
 }
 
+// True if v is the exact integer n. Inexact zero and one are other types.
+static bool is_exact_small_integer(unsigned v, int64_t n)
+{
+    int64_t value;
+    return exact_int64_value(v, &value) && value == n;
+}
+
 static unsigned log_value(unsigned arg, const char *name)
 {
     if (!require_number(arg, name))
         return TOK_ERROR;
 
     if (IS_COMPLEX(arg)) {
+        // MIT retains the exact zero real component for log(+i) and
+        // log(-i). An inexact component must still go through clog.
+        if (is_exact_small_integer(CELL_CAR(arg), 0)) {
+            int64_t unit;
+            if (exact_int64_value(CELL_CDR(arg), &unit) &&
+                (unit == 1 || unit == -1))
+                return store_complex(MAKE_FIXNUM(0),
+                                     store_inexact(unit > 0 ? M_PI / 2 : -M_PI / 2));
+        }
         double real, imag;
         get_complex_parts(arg, &real, &imag);
         double complex result = clog(complex_math_arg(real, imag));
         return make_complex_inexact(creal(result), cimag(result));
     }
 
+    if (is_exact_small_integer(arg, -1))
+        return store_complex(MAKE_FIXNUM(0), store_inexact(M_PI));
     double x = to_double(arg);
     double magnitude;
     bool negative;
@@ -615,6 +633,11 @@ static unsigned inverse_trig_value(unsigned x, bool is_asin, const char *name)
         imag = real > 1.0 ? -0.0 : 0.0;
         if (isnan(real) || (real >= -1.0 && real <= 1.0))
             return store_inexact(is_asin ? asin(real) : acos(real));
+        // MIT gives acos of a real above one an exact zero real part,
+        // even when the input is inexact. Explicit complex zeros select
+        // a side of the cut and stay on the complex path below.
+        if (!is_asin && real > 1.0 && isfinite(real))
+            return store_complex(MAKE_FIXNUM(0), store_inexact(acosh(real)));
     }
 
     double complex arg = complex_math_arg(real, imag);
@@ -1088,13 +1111,6 @@ static unsigned exact_rational_expt_result(bignum *num_power,
     }
 
     return normalize_rational_cells(result_num, result_den);
-}
-
-// True if v is the exact integer n. Inexact zero and one are other types.
-static bool is_exact_small_integer(unsigned v, int64_t n)
-{
-    int64_t value;
-    return exact_int64_value(v, &value) && value == n;
 }
 
 // MIT, and R7RS by leave, answer these exact arguments exactly: (exp 0) is 1,

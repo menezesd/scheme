@@ -2513,7 +2513,14 @@
 (test "infinite? overflow" #t (infinite? (exp 1000)))
 (test "nan? normal" #f (nan? 42))
 (test "log -1 is complex" #t (complex? (log -1)))
-(test "log -1 real-part" 0.0 (real-part (log -1)))
+(test "log exact and inexact unit inputs preserve real-part exactness"
+      '(#t #t #t #f #f #f #f)
+      (map (lambda (z) (exact? (real-part (log z))))
+           (list -1 +i -i -1.0 +1.0i 0.0+1i -1+0.0i)))
+(test "acos real inputs above one have an exact zero real part"
+      '(#t #t #t #f #f #f)
+      (map (lambda (z) (exact? (real-part (acos z))))
+           (list 2 2.0 3/2 -2 2+0.0i 2-0.0i)))
 
 ; complex number predicates
 (test "finite? complex" #t (finite? (make-rectangular 3 4)))
