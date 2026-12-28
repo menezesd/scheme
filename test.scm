@@ -7848,6 +7848,18 @@
 (test "letrec* beside a let" 9 (ls-letrec* 3))
 (define (ls-rest n)
   ((lambda args (let ((len (length args))) (list len args))) n (+ n 1)))
+(test "single-use lambda calls preserve lexical scope"
+      '(12 9 11 5 #t 8)
+      (let ((f 10) (x 5))
+        (list (let ((f (lambda (y) (+ f y)))) (f 2))
+              ((lambda (g) (g x)) (lambda (z) (+ z 4)))
+              (let ((g (lambda (z) z)))
+                (set! g (lambda (z) (+ z 10)))
+                (g 1))
+              (let ((g (lambda () x)) (x 9)) (g))
+              (let ((g (lambda (z) (procedure? z)))) (g g))
+              (let ((g (lambda (z) z))) (g (begin (set! x 8) x))))))
+
 (define (add-product a b c) (+ a (* b c)))
 (define (add-difference a b c) (+ (- a b) c))
 ;; A single fused multiply-add would give -2^-54 for the first case.

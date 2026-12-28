@@ -338,45 +338,6 @@ static unsigned compile_env_length(unsigned env)
     return n;
 }
 
-// Look up a variable in the known_lambdas alist.
-// Returns the lambda expression if found (with the compile-env length at
-// registration in *depth_out), 0 otherwise.
-static unsigned lookup_known_lambda(int64_t var_id, unsigned known_lambdas,
-                                    unsigned *depth_out)
-{
-    FORLIST(entry, known_lambdas) {
-        unsigned pair = car(entry);
-        if (IS_PAIR(pair) && IS_ATOM(car(pair)) &&
-            CELL_ID(car(pair)) == var_id) {
-            unsigned vd = cdr(pair);
-            if (IS_PAIR(vd) && IS_NUM(cdr(vd))) {
-                *depth_out = (unsigned)CELL_ID(cdr(vd));
-                return car(vd); // The lambda expression
-            }
-        }
-    }
-    return 0;
-}
-
-// Stamp var -> lambda into known_lambdas for escape-analysis inlining,
-// recording the current compile-env frame count so uses in scopes pushed
-// since registration are rejected (they may shadow the name).
-static void register_known_lambda(compile_ctx *cctx, unsigned var,
-                                  unsigned val_expr)
-{
-    GC_GUARD;
-    gc_protect(&var);
-    gc_protect(&val_expr);
-    unsigned depth_cell = store(compile_env_length(cctx->env));
-    gc_protect(&depth_cell);
-    unsigned vd = alloc_cons(val_expr, depth_cell);
-    gc_protect(&vd);
-    unsigned pair = alloc_cons(var, vd);
-    gc_protect(&pair);
-    cctx->known_lambdas = alloc_cons(pair, cctx->known_lambdas);
-    gc_unprotect(3);
-}
-
 // Forward declaration
 static bool contains_reference(unsigned expr, int64_t var_id);
 static bool body_has_define_syntax(unsigned exprs, unsigned env);
@@ -1212,10 +1173,8 @@ static compile_ctx *cctx_new(compile_ctx *parent, unsigned env)
     cctx->tail_levels = 0;
     cctx->loop_var_id = -1;
     cctx->num_locals = -1;
-    // Inherit known_lambdas from parent (they're still in scope)
-    cctx->known_lambdas = parent ? parent->known_lambdas : 0;
     cctx->macro_expansion_depth = parent ? parent->macro_expansion_depth : 0;
-    // Protect env, known_lambdas, body_names and loop_params so they're
+    // Protect env, body_names and loop_params so they're
     // updated if GC runs. loop_params matters as much as the other two: compile_lambda
     // copies it into the nested context for the loop optimization, and
     // compile_call later walks it to decide which parameters a self tail call
@@ -1223,7 +1182,6 @@ static compile_ctx *cctx_new(compile_ctx *parent, unsigned env)
     // loop_params yields SETs against the wrong symbols and the "loop" never
     // advances - an infinite loop rather than a wrong answer.
     gc_protect(&cctx->env);
-    gc_protect(&cctx->known_lambdas);
     gc_protect(&cctx->body_names);
     gc_protect(&cctx->loop_params);
     return cctx;
@@ -1231,8 +1189,8 @@ static compile_ctx *cctx_new(compile_ctx *parent, unsigned env)
 
 static void cctx_free(compile_ctx *cctx)
 {
-    // Unprotect env, known_lambdas, body_names and loop_params from cctx_new
-    gc_unprotect(4);
+    // Unprotect env, body_names and loop_params from cctx_new
+    gc_unprotect(3);
     // Note: code is transferred out, not freed here
     code_release_const_index(cctx->code);
     free(cctx->let_bindings);
@@ -3162,13 +3120,10 @@ static compile_result compile_let_syntax(unsigned expr, compile_ctx *cctx,
     // (let slots and their high-water mark, assignments to stack locals,
     // scopes to recompile) and a copy would drop them on return.
     unsigned body_saved_env = cctx->env;
-    unsigned body_saved_known = cctx->known_lambdas;
     gc_protect(&body_saved_env);
-    gc_protect(&body_saved_known);
     cctx->env = new_env;
     compile_begin(body, cctx);
     cctx->env = body_saved_env;
-    cctx->known_lambdas = body_saved_known;
 
     // Pop the runtime frame
     emit_popenv(cctx);
@@ -4165,8 +4120,6 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     unsigned body_start = lambda_cctx->code->code_len;
     unsigned body_env = lambda_cctx->env;
     gc_protect(&body_env);
-    unsigned body_known = lambda_cctx->known_lambdas;
-    gc_protect(&body_known);
     unsigned children_start = lambda_cctx->code->children_len;
     bool allow_trmc = true;
     unsigned let_attempts = 0;
@@ -4178,7 +4131,6 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     for (;;) {
         code_truncate(lambda_cctx->code, body_start, children_start);
         lambda_cctx->env = body_env;
-        lambda_cctx->known_lambdas = body_known;
         lambda_cctx->env_depth = 0;
         lambda_cctx->tail_levels = 1;
         lambda_cctx->locals_assigned = false;
@@ -4787,6 +4739,31 @@ static compile_result compile_named_let(unsigned expr, compile_ctx *cctx)
     return dynamic_result();
 }
 
+// (let ((f (lambda ...))) (f args ...)) and its expanded equivalent.
+// The call is the entire body. Only atomic operands independent of f may
+// move out of its scope: even an apparently unrelated macro could expand
+// to a reference or assignment. Compile the application in the initializer's
+// environment, so free references in the lambda keep their bindings.
+static bool inline_single_use(unsigned name, unsigned init, unsigned body,
+                              compile_ctx *cctx)
+{
+    if (!IS_ATOM(name) || !IS_PAIR(body) || cdr(body) ||
+        !IS_PAIR(car(body)) || !IS_ATOM(caar(body)) ||
+        CELL_ID(caar(body)) != CELL_ID(name) ||
+        !form_is_core(init, ctx.kw_lambda, cctx->env))
+        return false;
+    unsigned args = cdr(car(body));
+    if (!proper_list_silent(args))
+        return false;
+    FORLIST(p, args) {
+        unsigned arg = car(p);
+        if (IS_PAIR(arg) || (IS_ATOM(arg) && CELL_ID(arg) == CELL_ID(name)))
+            return false;
+    }
+    compile_expr_internal(alloc_cons(init, args), cctx);
+    return true;
+}
+
 // (let ((var val) ...) body...)
 static compile_result compile_let(unsigned expr, compile_ctx *cctx)
 {
@@ -4810,6 +4787,10 @@ static compile_result compile_let(unsigned expr, compile_ctx *cctx)
     unsigned count = 0;
     FORLIST(b, bindings) { count++; }
 
+    if (count == 1 && inline_single_use(caar(bindings), cadr(car(bindings)),
+                                        body, cctx))
+        return dynamic_result();
+
     unsigned tail = cctx->tail_levels;
 
     // Compile all values first (in current environment)
@@ -4829,36 +4810,12 @@ static compile_result compile_let(unsigned expr, compile_ctx *cctx)
     gc_protect(&saved_env);
     cctx->env = extend_compile_env(cctx->env, bindings);
 
-    // Track lambda bindings for escape analysis inlining
-    // Save and extend known_lambdas for bindings of form (var (lambda ...))
-    // Only track non-self-referential lambdas (self-ref needs letrec semantics)
-    unsigned saved_known = cctx->known_lambdas;
-    gc_protect(&saved_known);
-    unsigned b = bindings;
-    gc_protect(&b);
-    for (; b; b = cdr(b)) {
-        unsigned binding = car(b);
-        unsigned var = car(binding);
-        unsigned val_expr = cadr(binding);
-
-        // Check if value is a lambda expression
-        if (form_is_core(val_expr, ctx.kw_lambda, cctx->env)) {
-            // Only inline if the lambda doesn't reference the bound variable
-            // (self-referential lambdas need letrec semantics to work)
-            unsigned lambda_body = cddr(val_expr);
-            if (!contains_reference(lambda_body, CELL_ID(var)))
-                register_known_lambda(cctx, var, val_expr);
-        }
-    }
-    gc_unprotect(1);
-
     // Compile body in the same tail context as the let expression.
     cctx->tail_levels = tail;
     compile_result result = compile_body(body, cctx);
 
-    // Restore compile-time environment and known_lambdas
+    // Restore compile-time environment
     cctx->env = saved_env;
-    cctx->known_lambdas = saved_known;
 
     // Pop environment frame
     emit_popenv(cctx);
@@ -5745,10 +5702,6 @@ static compile_result compile_primitive_call(unsigned fn_expr, unsigned args,
     return outcome;
 }
 
-static bool compile_lambda_application(unsigned fn_expr, unsigned args,
-                                       unsigned arg_count, compile_ctx *cctx,
-                                       compile_result *result);
-
 static compile_result compile_general_call(unsigned fn_expr, unsigned args,
                                            unsigned argc, compile_ctx *cctx)
 {
@@ -5773,54 +5726,6 @@ static compile_result compile_general_call(unsigned fn_expr, unsigned args,
     emit2(cctx, trmc_call_opcode(cctx, tail), argc);
 
     return dynamic_result();
-}
-
-// (f args ...) where f is a let-bound lambda known at compile time
-// (escape analysis): compiled as ((lambda ...) args ...). False when f's
-// binding may have changed since it was registered.
-static bool compile_known_lambda_call(unsigned fn_expr, unsigned args,
-                                      unsigned argc, compile_ctx *cctx,
-                                      compile_result *result)
-{
-    int64_t var_id = CELL_ID(fn_expr);
-    unsigned reg_env_len = 0;
-    unsigned lambda_expr =
-        lookup_known_lambda(var_id, cctx->known_lambdas, &reg_env_len);
-    // Inline only while the compile-time environment is unchanged: a
-    // scope pushed since registration (nested lambda, let, begin with
-    // internal defines) may rebind var, and inlining would then use
-    // the wrong binding (non-capture-avoiding substitution).
-    if (!lambda_expr || compile_env_length(cctx->env) != reg_env_len)
-        return false;
-
-    GC_GUARD;
-    // Remove this binding while compiling the lambda to prevent recursive
-    // calls from trying to inline it again.
-    unsigned saved_known = cctx->known_lambdas;
-    gc_protect(&saved_known);
-    gc_protect(&lambda_expr);
-    gc_protect(&args);
-    unsigned new_known = 0;
-    gc_protect(&new_known);
-    unsigned entry = cctx->known_lambdas;
-    gc_protect(&entry);
-    while (entry) {
-        unsigned pair = car(entry);
-        if (!IS_PAIR(pair) || !IS_ATOM(car(pair)) ||
-            CELL_ID(car(pair)) != var_id) {
-            new_known = alloc_cons(pair, new_known);
-        }
-        entry = cdr(entry);
-    }
-    gc_unprotect(1);
-    cctx->known_lambdas = new_known;
-
-    if (!form_is_core(lambda_expr, ctx.kw_lambda, cctx->env) ||
-        !compile_lambda_application(lambda_expr, args, argc, cctx, result))
-        *result = compile_general_call(lambda_expr, args, argc, cctx);
-
-    cctx->known_lambdas = saved_known;
-    return true;
 }
 
 // ((lambda (params) body) args): inlined as a let, which avoids closure
@@ -5864,6 +5769,12 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
                       (has_rest && arg_count >= param_count);
     if (!can_inline)
         return false;
+
+    if (!has_rest && param_count == 1 &&
+        inline_single_use(car(lambda_params), car(args), lambda_body, cctx)) {
+        *result = dynamic_result();
+        return true;
+    }
 
     gc_protect(&rest_param);
 
@@ -6040,36 +5951,6 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
         emit_bindenv(cctx, names, framed);
     }
 
-    // Track lambda arguments for escape analysis inlining
-    // When ((lambda (var) body) (lambda ...)) is inlined, we can inline
-    // calls to var within body if the lambda doesn't self-reference var
-    unsigned saved_known = cctx->known_lambdas;
-    gc_protect(&saved_known);
-    {
-        unsigned a = args;
-        gc_protect(&a);
-        if (IS_PAIR(lambda_params)) {
-            unsigned p = lambda_params;
-            gc_protect(&p);
-            for (; p && a; p = IS_PAIR(p) ? cdr(p) : 0) {
-                if (IS_ATOM(p))
-                    break;
-                unsigned var = car(p);
-                unsigned val_expr = car(a);
-                // Check if arg is a lambda that doesn't self-reference
-                if (form_is_core(val_expr, ctx.kw_lambda,
-                                 cctx->env)) {
-                    unsigned arg_body = cddr(val_expr);
-                    if (!contains_reference(arg_body, CELL_ID(var)))
-                        register_known_lambda(cctx, var, val_expr);
-                }
-                a = cdr(a);
-            }
-            gc_unprotect(1);
-        }
-        gc_unprotect(1);
-    }
-
     // Compile body — IIFE params shadow any same-named stack locals
     int saved_num_locals = cctx->num_locals;
     int64_t saved_local_ids[8];
@@ -6123,9 +6004,8 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     free(param_ids);
     free(param_slots);
 
-    // Restore compile-time environment and known_lambdas
+    // Restore compile-time environment
     cctx->env = saved_env;
-    cctx->known_lambdas = saved_known;
 
     // Pop environment frame
     if (needs_frame)
@@ -6408,16 +6288,6 @@ static compile_result compile_validated_call(unsigned expr, unsigned argc,
             emit_self_call_loop(fn_expr, args, cctx);
             return dynamic_result();
         }
-    }
-
-    // ========================================================================
-    // Escape Analysis Inlining: (f args) where f is a known lambda
-    // ========================================================================
-    // If f is bound to a lambda in a let, we can inline it at the call site
-    if (IS_ATOM(fn_expr) && cctx->known_lambdas) {
-        compile_result result;
-        if (compile_known_lambda_call(fn_expr, args, argc, cctx, &result))
-            return result;
     }
 
     // ========================================================================

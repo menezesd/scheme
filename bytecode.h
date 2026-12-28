@@ -546,7 +546,6 @@ typedef struct compile_ctx {
     struct open_loop *open_loop; // innermost loop being compiled in place
     unsigned open_loop_count;
     bool immutable_base;       // All externally supplied frames are immutable
-    unsigned known_lambdas;     // Alist of (var-id . lambda-expr) for inlining
     // Stack locals: map param symbol IDs to stack slots
     int num_locals;                // Number of stack locals (-1 = not using locals)
     int64_t local_ids[8];          // Symbol IDs for locals[0..num_locals-1]

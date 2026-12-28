@@ -658,6 +658,9 @@ Key optimizations:
   starting up more than twice as fast
 - Inline caches for variable lookup, and side indexes for large frames
 - Parameters kept on the VM stack when no closure can capture them
+- A single local lambda binding used only in a direct call can become
+  an immediate lambda application. The operands must be atomic expressions
+  independent of the binding. This keeps free variables in their original scope.
 - Named `let`, `do` and `letrec` loops compiled in place, as jumps within the
   procedure around them, when the loop's name is only called in tail position
 - Code that runs more than once is translated for a threaded inner loop: the
@@ -665,6 +668,10 @@ Key optimizations:
   leaves out the guards of primitives nobody has redefined. The loop handles
   the common case of the common instructions; everything else falls back to
   one general switch over the bytecode
+- The threaded loop uses computed jumps on GCC and Clang. Local slots act as
+  registers for common operations. For example, a loop update can read two
+  slots and write their sum directly to a third. Calls through a local slot
+  read the procedure after evaluating the arguments.
 - Tail call optimization via dedicated TAILCALL opcode, and loops for
   recursion in tail position modulo `cons`/`append`
 
@@ -694,8 +701,15 @@ Each cell carries an `enum lisp_type` tag (`types.h`). The main ones:
 | `BT_VMCLOSURE` | VM closure: a `BT_CLOSURE` code cell and an environment |
 | `BT_VMCONT` | VM continuation |
 
-Inside the VM, integers that fit in 31 bits travel as tagged immediates
-(fixnums) rather than cells, and are boxed when they leave it.
+A VM value occupies 32 bits. The high bit marks an immediate signed 31-bit
+fixnum. Operations that require a cell box the integer, reusing permanent
+cells for 0 through 255. Larger exact integers use integer or bignum cells.
+
+A flonum lives in a cell. The threaded loop can keep a single-use product
+or difference in a C double through the following addition, allocating only
+the final result. The product rounds before the addition. These instructions
+require a straight-line sequence with stable primitive bindings. If an operand
+needs general numeric handling, the VM can resume at the original bytecode.
 
 ## Testing
 
