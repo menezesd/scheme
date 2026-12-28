@@ -7841,6 +7841,19 @@
 (test "letrec* beside a let" 9 (ls-letrec* 3))
 (define (ls-rest n)
   ((lambda args (let ((len (length args))) (list len args))) n (+ n 1)))
+(define (local-twice f x) (f (f x)))
+(define (local-fifth a b c d f) (f a b c d))
+(test "local calls handle closures, primitives and rest arguments"
+      '(9 4 (1 2 3 4) 10)
+      (list (local-twice (lambda (n) (+ n 3)) 3)
+            (local-twice - 4)
+            (local-fifth 1 2 3 4 (lambda args args))
+            (local-fifth 1 2 3 4 +)))
+(test "local calls preserve slow dispatch and arity errors" '(7 #t #t)
+      (list (call/cc (lambda (k) (local-twice k 7)))
+            (guard (e (#t #t)) (local-twice 1 2) #f)
+            (guard (e (#t #t)) (local-twice (lambda () 0) 2) #f)))
+
 (test "inlined rest-parameter lambda" '(2 (1 2)) (ls-rest 1))
 (define-syntax gc-during-rest-argument
   (er-macro-transformer

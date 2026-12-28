@@ -850,6 +850,19 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
     case OP_LOCAL_GET1:
     case OP_LOCAL_GET2:
     case OP_LOCAL_GET3:
+        // Read the callee after evaluating the arguments, even if they
+        // assigned the slot. A branch into the call needs its own entry.
+        if (next < code->code_len && !t->is_target[next] &&
+            (code->code[next] == OP_CALL || code->code[next] == OP_TAILCALL)) {
+            unsigned user = code->code[next];
+            unsigned argc = code->code[next + 1];
+            next += instruction_size(user);
+            flush_but(t, 0);
+            emit2(t, user == OP_CALL ? FAST_CALL_LOCAL : FAST_TAILCALL_LOCAL,
+                  ip, argc, next);
+            put(t, (unsigned)local_slot(instruction));
+            break;
+        }
         hold_back(t, (struct pending){PENDING_LOCAL,
                                       (unsigned)local_slot(instruction), ip});
         break;

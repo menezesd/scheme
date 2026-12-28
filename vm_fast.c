@@ -1139,6 +1139,23 @@ call_variable:
     to.args = to.base = sp - pc[2];
     goto call_with_args;
 
+CALL_LOCAL:
+    fn = bp[pc[4]];
+    if (__builtin_expect(is_simple_closure(fn, pc[2]), 1))
+        CALL_PROCEDURE(GET_CLOSURE_CODE(fn), GET_CLOSURE_ENV(fn), sp - pc[2]);
+    to.tail = false;
+    prim_size = 5;
+    goto call_variable;
+
+TAILCALL_LOCAL:
+    fn = bp[pc[4]];
+    if (__builtin_expect(is_simple_closure(fn, pc[2]) && fr > frames, 1))
+        TAILCALL_PROCEDURE(GET_CLOSURE_CODE(fn), GET_CLOSURE_ENV(fn),
+                           sp - pc[2]);
+    to.tail = true;
+    prim_size = 5;
+    goto call_variable;
+
 TAILCALL_TRMC: {
     // While nothing is pending this is an ordinary tail call.
     unsigned *pending =

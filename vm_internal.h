@@ -81,6 +81,8 @@
     X(CALL)             /* argc, next: the procedure is on top */              \
     X(TAILCALL)         /* argc, next */                                       \
     X(TAILCALL_TRMC)    /* argc, next */                                       \
+    X(CALL_LOCAL) /* argc, next, local slot */                                 \
+    X(TAILCALL_LOCAL) /* argc, next, local slot */                             \
     X(CALL_VAR)         /* argc, next, variable; the rest is not used */       \
     X(CALL_VAR_STEADY)  /* argc, next, variable, struct callee. Becomes        \
                            CALL_VAR if that cannot be noted, or else, if the   \
