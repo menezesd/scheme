@@ -105,7 +105,12 @@ typedef struct ptr_registry_node {
         };
     };
     union {
-        uint64_t generation;
+        // Pack string metadata into the same word as a view's root link.
+        // Ports compare generations for equality after an epoch change.
+        struct {
+            uint64_t generation : 63;
+            uint64_t immutable : 1;
+        };
         struct ptr_registry_node *view_root;
     };
 } ptr_registry_node;
@@ -122,7 +127,6 @@ static ptr_registry string_port_registry;
 static ptr_registry hash_table_registry;
 static ptr_registry bignum_registry;
 static ptr_registry string_registry;
-static ptr_registry immutable_string_registry;
 static ptr_registry string_view_registry;
 static ptr_registry string_view_roots;
 static ptr_registry vector_registry;
@@ -219,14 +223,15 @@ static ptr_registry_node *ptr_registry_register(ptr_registry *registry,
         LISP_ASSERT_MSG(node != NULL, malloc_error);
     }
     node->ptr = ptr;
-    if (registry == &string_registry)
+    if (registry == &string_registry) {
         node->utf8 = (string_utf8_cache){0};
-    else if (registry == &string_view_roots) {
+        node->generation = string_buffer_epoch;
+        node->immutable = false;
+    } else if (registry == &string_view_roots) {
         node->views = NULL;
         node->view_count = 0;
     } else
         node->len = len;
-    node->generation = string_buffer_epoch;
     size_t idx = ptr_registry_hash(ptr, registry->bucket_count);
     node->next = registry->buckets[idx];
     registry->buckets[idx] = node;
@@ -625,12 +630,16 @@ bool bignum_is_registered(const bignum *bn)
 // ports borrowing the buffer.
 uint64_t string_buffer_epoch;
 
+// Cache the node, whose address survives a moving splice. Unregistration
+// clears this and the splice cache before the registry can recycle it.
+static ptr_registry_node *last_string_node;
+
 void string_register(char *string)
 {
     if (!string)
         return;
-    ptr_registry_register(&string_registry, string, 0,
-                          "string_register: malloc failed");
+    last_string_node = ptr_registry_register(&string_registry, string, 0,
+                                             "string_register: malloc failed");
 }
 
 // Keep sizes for a few active buffers so interleaved edits (including
@@ -663,10 +672,6 @@ size_t string_buffer_edit_length(const char *string, size_t end)
         return sizes->length;
     return end + strlen(string + end);
 }
-
-// Cache the node, whose address survives a moving splice. Both caches
-// must drop it before the registry can recycle it.
-static ptr_registry_node *last_string_node;
 
 void string_unregister(char *string)
 {
@@ -1005,13 +1010,15 @@ void string_mark_immutable(char *string)
 {
     if (!string)
         return;
-    ptr_registry_register(&immutable_string_registry, string, 0,
-                          "string_mark_immutable: malloc failed");
+    ptr_registry_node *node = string_node(string);
+    LISP_ASSERT_MSG(node != NULL, "string_mark_immutable: unregistered buffer");
+    node->immutable = true;
 }
 
 bool string_is_immutable(const char *string)
 {
-    return ptr_registry_contains(&immutable_string_registry, string);
+    const ptr_registry_node *node = string_node(string);
+    return node && node->immutable;
 }
 
 void vector_register(vector_data *vector)
@@ -1810,8 +1817,6 @@ static void free_external_cell_data(unsigned x)
         char *s = (char *)CELL_PTR(x);
         if (string_is_registered(s)) {
             string_unregister(s);
-            if (string_is_immutable(s))
-                ptr_registry_unregister(&immutable_string_registry, s);
             free(s);
         }
         CELL_PTR(x) = NULL;

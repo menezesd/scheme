@@ -698,6 +698,24 @@ TEST(utf8_cursor_distinguishes_reused_buffer_addresses)
     PASS();
 }
 
+TEST(string_immutability_follows_registration)
+{
+    char buffer[] = "abc";
+    string_register(buffer);
+    ASSERT(!string_is_immutable(buffer));
+    string_mark_immutable(buffer);
+    string_register(buffer); // Repeated registration preserves the flag.
+    ASSERT(string_is_immutable(buffer));
+    string_unregister(buffer);
+    ASSERT(!string_is_immutable(buffer));
+
+    // Reuse both the buffer address and a recycled registry node.
+    string_register(buffer);
+    ASSERT(!string_is_immutable(buffer));
+    string_unregister(buffer);
+    PASS();
+}
+
 TEST(string_port_sync_distinguishes_reused_buffer_addresses)
 {
     unsigned source = make_string_copy("a𝄞b");
@@ -9306,6 +9324,7 @@ int main(void)
     RUN_TEST(equivalent_procedure_cells_work_as_hash_keys);
     RUN_TEST(string_slice_set_survives_an_exhausted_nursery);
     RUN_TEST(string_set_of_existing_scalar_keeps_buffers_registered);
+    RUN_TEST(string_immutability_follows_registration);
     RUN_TEST(string_port_sync_distinguishes_reused_buffer_addresses);
     RUN_TEST(utf8_cursors_survive_interleaved_scans);
     RUN_TEST(utf8_sparse_offsets_follow_scattered_reads);
