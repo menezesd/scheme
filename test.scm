@@ -7860,6 +7860,21 @@
               (let ((g (lambda (z) (procedure? z)))) (g g))
               (let ((g (lambda (z) z))) (g (begin (set! x 8) x))))))
 
+(test "lambda forwarders preserve parallel scope and evaluate operands once"
+      '((10 1 2) 2 (4 3) (3 3) (5 6))
+      (let ((x 10) (n 0))
+        (define (next) (set! n (+ n 1)) n)
+        (let ((result (let ((f (lambda (a b) (list x a b)))
+                            (x (next)) (y (next)))
+                        (f x y))))
+          (list result n
+                ((lambda (f a b) (f b a)) (lambda args args) 3 4)
+                ((lambda (f a b) (f a a)) (lambda args args) 3 4)
+                ((lambda (f a b) (f a b)) (lambda args args) 5 6)))))
+(test "a reassigned forwarder uses its new target" 5
+      ((lambda (f x y) (set! f -) (f x y))
+       (lambda (x y) (+ x y)) 7 2))
+
 (define (add-product a b c) (+ a (* b c)))
 (define (add-difference a b c) (+ (- a b) c))
 ;; A single fused multiply-add would give -2^-54 for the first case.

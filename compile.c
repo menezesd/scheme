@@ -5728,6 +5728,29 @@ static compile_result compile_general_call(unsigned fn_expr, unsigned args,
     return dynamic_result();
 }
 
+// ((lambda (f x ...) (f x ...)) (lambda ...) arg ...). The only
+// procedure reaching the call is the first operand. All the other
+// arguments flow to it once, in order, in the original outer scope.
+// The caller has checked that the fixed parameters are distinct.
+static bool inline_forwarder(unsigned params, unsigned args, unsigned body,
+                             compile_ctx *cctx)
+{
+    if (!IS_PAIR(body) || cdr(body) || !IS_PAIR(car(body)) ||
+        !form_is_core(car(args), ctx.kw_lambda, cctx->env))
+        return false;
+    unsigned call = car(body);
+    FORLIST(p, params) {
+        if (!IS_PAIR(call) || !IS_ATOM(car(call)) ||
+            CELL_ID(car(call)) != CELL_ID(car(p)))
+            return false;
+        call = cdr(call);
+    }
+    if (call)
+        return false;
+    compile_expr_internal(args, cctx);
+    return true;
+}
+
 // ((lambda (params) body) args): inlined as a let, which avoids closure
 // allocation and function call overhead. False, having compiled nothing,
 // when the arguments do not fit the parameters.
@@ -5770,8 +5793,10 @@ static bool compile_lambda_application(unsigned fn_expr, unsigned args,
     if (!can_inline)
         return false;
 
-    if (!has_rest && param_count == 1 &&
-        inline_single_use(car(lambda_params), car(args), lambda_body, cctx)) {
+    if (!has_rest && param_count &&
+        (param_count == 1
+             ? inline_single_use(car(lambda_params), car(args), lambda_body, cctx)
+             : inline_forwarder(lambda_params, args, lambda_body, cctx))) {
         *result = dynamic_result();
         return true;
     }
