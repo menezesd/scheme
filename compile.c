@@ -6225,6 +6225,42 @@ static bool single_lambda_letrec(unsigned expr, unsigned env, unsigned *name,
     return true;
 }
 
+// (((lambda (x) (lambda (y) body ...)) a) b) can bind both variables
+// at once. The VM evaluates arguments before the operator, so b must run
+// before a. Keep the ordinary calls for shadowed syntax, duplicate names,
+// optional/rest formals, or an outer body with any other expressions.
+static bool inline_curried_call(unsigned fn, unsigned args, compile_ctx *cctx,
+                                compile_result *result)
+{
+    if (!IS_PAIR(fn) || !IS_PAIR(cdr(fn)) || cddr(fn))
+        return false;
+    unsigned outer = car(fn);
+    if (!form_is_core(outer, ctx.kw_lambda, cctx->env) ||
+        !IS_PAIR(cdr(outer)) || !IS_PAIR(cddr(outer)) || cdr(cddr(outer)))
+        return false;
+    unsigned xs = cadr(outer), inner = car(cddr(outer));
+    if (!IS_PAIR(xs) || cdr(xs) || !identifier_valid(car(xs)) ||
+        !form_is_core(inner, ctx.kw_lambda, cctx->env) ||
+        CELL_ID(car(xs)) == CELL_ID(car(inner)) || !IS_PAIR(cdr(inner)))
+        return false;
+    unsigned ys = cadr(inner);
+    if (!IS_PAIR(ys) || cdr(ys) || !identifier_valid(car(ys)) ||
+        CELL_ID(car(xs)) == CELL_ID(car(ys)))
+        return false;
+
+    GC_GUARD;
+    gc_protect(&fn);
+    gc_protect(&args);
+    gc_protect(&inner);
+    unsigned params = alloc_cons(car(ys), xs);
+    gc_protect(&params);
+    unsigned lambda = alloc_cons(params, cddr(inner));
+    gc_protect(&lambda);
+    lambda = alloc_cons(car(inner), lambda);
+    unsigned operands = alloc_cons(car(args), cdr(fn));
+    return compile_lambda_application(lambda, operands, 2, cctx, result);
+}
+
 static compile_result compile_validated_call(unsigned expr, unsigned argc,
                                              compile_ctx *cctx);
 
@@ -6326,6 +6362,12 @@ static compile_result compile_validated_call(unsigned expr, unsigned argc,
     if (form_is_core(fn_expr, ctx.kw_lambda, cctx->env)) {
         compile_result result;
         if (compile_lambda_application(fn_expr, args, argc, cctx, &result))
+            return result;
+    }
+
+    if (argc == 1 && IS_PAIR(fn_expr)) {
+        compile_result result;
+        if (inline_curried_call(fn_expr, args, cctx, &result))
             return result;
     }
 

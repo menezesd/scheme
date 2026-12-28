@@ -7875,6 +7875,19 @@
       ((lambda (f x y) (set! f -) (f x y))
        (lambda (x y) (+ x y)) 7 2))
 
+(test "immediate curried calls preserve shadowing and captured values"
+      '(7 4 12 (4 5))
+      (let ((x 4) (y 3))
+        (list (((lambda (x) (lambda (y) (+ x y))) y) x)
+              (((lambda (x) (lambda (x) x)) y) x)
+              ((((lambda (x) (lambda (y) (lambda (z) (+ x y z)))) x) y) 5)
+              (((lambda (a) (lambda args (cons a args))) x) 5))))
+(test "a curried call evaluates each operand once" 2
+      (let ((n 0))
+        (define (bump) (set! n (+ n 1)) n)
+        (((lambda (x) (lambda (y) (+ x y))) (bump)) (bump))
+        n))
+
 (define (collect-and-return x) (gc-flip) x)
 (define (resume-branch a b choose)
   (if (collect-and-return choose) a b))
