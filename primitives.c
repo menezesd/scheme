@@ -2183,6 +2183,8 @@ static unsigned apply_list_primitive(unsigned prim_id, unsigned argc,
     }
 }
 
+static unsigned string_ci_affix(unsigned *argv);
+
 static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
                                        unsigned *argv)
 {
@@ -2245,6 +2247,8 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     case PSTRMATCHLENGTH:
         return string_match_length(argv);
     case PSTRAFFIX:
+        if (argc == 4 && !IS_FALSE(argv[3]))
+            return string_ci_affix(argv);
         return prim_string_affix(argv);
     case PVECRANGETOSTR:
         return make_string_from_vector_range(argv);
@@ -2948,7 +2952,7 @@ static uint64_t hash_key_bounded(unsigned key, unsigned *remaining)
     }
 }
 
-// A string's case-folded code points, one at a time, for string-ci tables.
+// A string's case-folded code points, one at a time, for tables and affixes.
 // Folding incrementally instead of building a folded copy keeps lookups
 // allocation-free, so a lookup never triggers a collection (which could
 // rehash the very chain being searched).
@@ -2958,7 +2962,6 @@ typedef struct {
     size_t offset;
     const uint32_t *pending;
     size_t pending_len;
-    uint32_t single;
 } fold_cursor;
 
 static void fold_cursor_init(fold_cursor *c, unsigned string)
@@ -2971,32 +2974,55 @@ static void fold_cursor_init(fold_cursor *c, unsigned string)
     c->offset = 0;
     c->pending = NULL;
     c->pending_len = 0;
-    c->single = 0;
 }
 
 // The next folded code point, or -1 at the end of the string.
-static int64_t fold_cursor_next(fold_cursor *c)
+static int64_t fold_cursor_next(fold_cursor *c, bool backward)
 {
-    if (c->pending_len == 0) {
-        uint32_t codepoint;
-        if (c->offset >= c->len ||
-            !scheme_utf8_decode_next(c->s, c->len, &c->offset, &codepoint,
-                                     NULL))
+    if (!c->pending_len) {
+        if (c->offset >= c->len)
             return -1;
-        const uint32_t *mapping;
-        size_t length;
-        if (unicode_full_foldcase(codepoint, &mapping, &length) &&
-            length > 0) {
-            c->pending = mapping;
-            c->pending_len = length;
-        } else {
-            c->single = codepoint;
-            c->pending = &c->single;
-            c->pending_len = 1;
+        size_t pos = c->offset;
+        if (backward) {
+            pos = c->len - 1;
+            while (pos && ((unsigned char)c->s[pos] & 0xc0) == 0x80)
+                pos--;
         }
+        size_t next = pos;
+        uint32_t cp;
+        if (!scheme_utf8_decode_next(c->s, c->len, &next, &cp, NULL))
+            return -1;
+        if (backward)
+            c->len = pos;
+        else
+            c->offset = next;
+        if (cp < 128)
+            return cp >= 'A' && cp <= 'Z' ? cp + ('a' - 'A') : cp;
+        if (!unicode_full_foldcase(cp, &c->pending, &c->pending_len) ||
+            !c->pending_len)
+            return cp;
     }
+    // A suffix can start inside a multi-codepoint expansion.
     c->pending_len--;
-    return *c->pending++;
+    return backward ? c->pending[c->pending_len] : *c->pending++;
+}
+
+static unsigned string_ci_affix(unsigned *argv)
+{
+    if (!require_string_ptr(argv[0], "string-foldcase") ||
+        !require_string_ptr(argv[1], "string-foldcase"))
+        return TOK_ERROR;
+    fold_cursor affix, text;
+    fold_cursor_init(&affix, argv[0]);
+    fold_cursor_init(&text, argv[1]);
+    bool backward = !IS_FALSE(argv[2]);
+    for (;;) {
+        int64_t cp = fold_cursor_next(&affix, backward);
+        if (cp < 0)
+            return ctx.atom_true;
+        if (cp != fold_cursor_next(&text, backward))
+            return ctx.atom_false;
+    }
 }
 
 static uint64_t hash_string_ci(unsigned key)
@@ -3004,7 +3030,7 @@ static uint64_t hash_string_ci(unsigned key)
     fold_cursor c;
     fold_cursor_init(&c, key);
     uint64_t h = PRIM_FNV_OFFSET_BASIS;
-    for (int64_t cp; (cp = fold_cursor_next(&c)) >= 0;) {
+    for (int64_t cp; (cp = fold_cursor_next(&c, false)) >= 0;) {
         h ^= (uint64_t)cp;
         h *= PRIM_FNV_PRIME;
     }
@@ -3017,8 +3043,8 @@ static bool string_ci_equal(unsigned a, unsigned b)
     fold_cursor_init(&ca, a);
     fold_cursor_init(&cb, b);
     for (;;) {
-        int64_t x = fold_cursor_next(&ca);
-        int64_t y = fold_cursor_next(&cb);
+        int64_t x = fold_cursor_next(&ca, false);
+        int64_t y = fold_cursor_next(&cb, false);
         if (x != y)
             return false;
         if (x < 0)

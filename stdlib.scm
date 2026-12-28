@@ -5511,10 +5511,10 @@
   (%string-affix? suffix s #t))
 
 (define (string-prefix-ci? prefix s)
-  (string-prefix? (string-foldcase prefix) (string-foldcase s)))
+  (%string-affix? prefix s #f #t))
 
 (define (string-suffix-ci? suffix s)
-  (string-suffix? (string-foldcase suffix) (string-foldcase s)))
+  (%string-affix? suffix s #t #t))
 
 ;; string-trim and friends retain characters in the optional character set.
 ;; The default retains every non-whitespace character, matching MIT Scheme.
