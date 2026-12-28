@@ -587,6 +587,20 @@ static void emit_unary(struct translator *t, unsigned op, unsigned ip,
     put_branch(t, start, b);
 }
 
+// Look through the same stable guard as emit_instruction. Rebinding the
+// primitive invalidates the entire translation before it can run again.
+static unsigned after_add(const struct translator *t, unsigned ip)
+{
+    const code_object *code = t->code;
+    if (ip < code->code_len && !t->is_target[ip] &&
+        code->code[ip] == OP_GUARD_PRIMITIVE &&
+        env_primitive_guard_stable(code->code[ip + 2]))
+        ip += instruction_size(OP_GUARD_PRIMITIVE);
+    if (ip < code->code_len && !t->is_target[ip] && code->code[ip] == OP_ADD)
+        return ip + instruction_size(OP_ADD);
+    return NOWHERE;
+}
+
 // An instruction with two. op is its SS form, followed by the others.
 static void emit_binary(struct translator *t, unsigned op, unsigned ip,
                         struct branch b, unsigned *next)
@@ -617,6 +631,29 @@ static void emit_binary(struct translator *t, unsigned op, unsigned ip,
         put(t, t->code->code[*next + 1]);
         *next += instruction_size(OP_LOCAL_SET_VOID);
         return;
+    }
+    // The intermediate has a single use and cannot escape or be observed
+    // by a continuation. Keep the original ip for numeric fallback.
+    if (next && form == LL && *next < t->code->code_len &&
+        !t->is_target[*next]) {
+        const unsigned *user = &t->code->code[*next];
+        unsigned end;
+        if (op == FAST_MUL_SS && (end = after_add(t, *next)) != NOWHERE) {
+            emit2(t, FAST_ADD_PRODUCT, ip, operands[0], operands[1]);
+            *next = end;
+            return;
+        }
+        if (op == FAST_SUB_SS &&
+            (*user == OP_LOCAL_GET ||
+             (*user >= OP_LOCAL_GET0 && *user <= OP_LOCAL_GET3))) {
+            end = after_add(t, *next + instruction_size(*user));
+            if (end != NOWHERE) {
+                emit2(t, FAST_ADD_DIFFERENCE, ip, operands[0], operands[1]);
+                put(t, (unsigned)local_slot(user));
+                *next = end;
+                return;
+            }
+        }
     }
     unsigned start = begin(t, op + form, ip);
     put(t, operands[0]);

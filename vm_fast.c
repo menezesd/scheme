@@ -930,6 +930,35 @@ DUP:
     sp++;
     ADVANCE(2);
 
+ADD_PRODUCT: {
+    unsigned a = bp[pc[2]], b = bp[pc[3]], value;
+    double x, y, z;
+    if (double_factors(a, b, &x, &y) && double_operand(sp[-1], &z)) {
+        // Round the product separately even on targets with FMA.
+        volatile double product = x * y;
+        SLOW_UNLESS(make_flonum(z + product, &value));
+    } else {
+        unsigned product;
+        SLOW_UNLESS(do_MUL(a, b, &product) && do_ADD(sp[-1], product, &value));
+    }
+    sp[-1] = value;
+    ADVANCE(4);
+}
+
+ADD_DIFFERENCE: {
+    unsigned a = bp[pc[2]], b = bp[pc[3]], c = bp[pc[4]], value;
+    double x, y, z;
+    if (double_operands(a, b, &x, &y) && double_operand(c, &z)) {
+        double difference = x - y;
+        SLOW_UNLESS(make_flonum(difference + z, &value));
+    } else {
+        unsigned difference;
+        SLOW_UNLESS(do_SUB(a, b, &difference) && do_ADD(difference, c, &value));
+    }
+    *sp++ = value;
+    ADVANCE(5);
+}
+
 ADD_STORE_LL: {
     unsigned value;
     SLOW_UNLESS(do_ADD(bp[pc[2]], bp[pc[3]], &value));

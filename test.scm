@@ -7848,6 +7848,16 @@
 (test "letrec* beside a let" 9 (ls-letrec* 3))
 (define (ls-rest n)
   ((lambda args (let ((len (length args))) (list len args))) n (+ n 1)))
+(define (add-product a b c) (+ a (* b c)))
+(define (add-difference a b c) (+ (- a b) c))
+;; A single fused multiply-add would give -2^-54 for the first case.
+(test "arithmetic intermediates retain rounding and exactness"
+      '(0.0 7 19/3 7.75 4/3)
+      (list (add-product -1.0 1.0000000074505806 0.9999999925494194)
+            (add-product 7 0 2.0) (add-product 1/3 2 3)
+            (add-difference 7.25 1.5 2) (add-difference 1/3 2 3)))
+
+
 (define (add-steps n x d)
   (let loop ((i 0) (x x))
     (if (= i n) x (loop (+ i 1) (+ x d)))))
