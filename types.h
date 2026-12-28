@@ -417,7 +417,9 @@ enum core_form {
 #define CELL_REST_MARKER (CELL_OPTIONAL_MARKER + 1)
 // The ASCII characters, by code.
 #define CELL_ASCII_CHARS (CELL_REST_MARKER + 1)
-#define HEAP_RESERVED (CELL_ASCII_CHARS + 128) // Reserved cells
+// Private VM marker for a direct-only continuation parameter.
+#define CELL_SCOPED_ESCAPE (CELL_ASCII_CHARS + 128)
+#define HEAP_RESERVED (CELL_SCOPED_ESCAPE + 1) // Reserved cells
 #define NUMBER_BUF_SIZE 128   // Buffer size for number->string conversion
 #define CHAR_NAME_BUF_SIZE 16 // Buffer size for character name parsing
 

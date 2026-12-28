@@ -693,6 +693,11 @@ Key optimizations:
   `vector-set!` can read a vector, index and value from slots without
   pushing them or the result. A `car` or `cdr` of a fresh `cons` can
   select the corresponding operand directly after evaluating both.
+- A single-parameter `call/cc` receiver can use its own frame as an escape
+  mark when its only local is the continuation and every read calls it
+  directly. A nested continuation saves that mark along with the stack.
+  A wind change materializes the target before running wind thunks.
+  Escaping continuations and active `letrec` initializers use full snapshots.
 - During collection, suspended callers can release slots with no remaining
   reads. The collector checks up to 96 words of remaining bytecode, including
   both sides of branches. It keeps the slots if a jump can return to earlier

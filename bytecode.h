@@ -333,6 +333,7 @@ typedef struct code_object {
     unsigned ic_cap;
     unsigned heat; // Runs so far without a translation (vm_warm)
     bool verified;
+    bool scoped_receiver; // Parameter zero is only called directly
     bool gc_marked; // True if reachable during current GC
     bool gc_pinned; // Never swept (internal singletons like the
                     // call-with-values finisher)

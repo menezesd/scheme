@@ -158,6 +158,46 @@ static bool vm_instruction_starts_at(const code_object *code, unsigned target)
            instruction_boundary(code->instruction_boundaries, target);
 }
 
+// Check the final bytecode, after macro expansion and local allocation.
+// Arguments precede their operator, so a load immediately followed by CALL
+// cannot be observed, passed on or captured by another procedure. A captured
+// binding would have forced environment parameters. Reserve the next stack
+// word for the wind stack, and exclude implicit local writes and letrec
+// initialization, whose snapshots require a real continuation.
+static bool scoped_receiver(const code_object *code)
+{
+    if (!code->use_locals || code->arity != 1 || code->has_rest ||
+        code->optional_max_plus_one || code->local_count != 1 ||
+        code->trmc_mode != TRMC_MODE_NONE)
+        return false;
+    const unsigned *words = code->code;
+    bool called = false;
+    for (unsigned ip = 0; ip < code->code_len;) {
+        unsigned op = words[ip];
+        unsigned next = ip + instruction_size(op);
+        switch (op) {
+        case OP_LOCAL_GET:
+            if (words[ip + 1] != 0)
+                return false;
+            // fall through
+        case OP_LOCAL_GET0:
+            if (next == code->code_len ||
+                (words[next] != OP_CALL && words[next] != OP_TAILCALL))
+                return false;
+            called = true;
+            break;
+        case OP_LOCAL_GET1: case OP_LOCAL_GET2: case OP_LOCAL_GET3:
+        case OP_LOCAL_SET: case OP_LOCAL_SET_VOID: case OP_RECURSE:
+        case OP_LETREC_MARK: case OP_LETREC_DONE:
+            return false;
+        default:
+            break;
+        }
+        ip = next;
+    }
+    return called;
+}
+
 // vm_code_is_well_formed for a code object already known to be registered.
 static bool vm_registered_code_is_well_formed(code_object *code)
 {
@@ -210,6 +250,7 @@ static bool vm_registered_code_is_well_formed(code_object *code)
         i += instruction_size(op);
     }
     code->instruction_boundaries = boundaries;
+    code->scoped_receiver = scoped_receiver(code);
     code->verified = true;
     return true;
 
@@ -1481,6 +1522,61 @@ static void wind_before_restore(vm_state *vm, unsigned k, unsigned args)
     vm_apply(vm, ctx.wind_transfer, 3, true);
 }
 
+// The ordinary receiver frame doubles as the escape mark. A nested
+// call/cc copies both the frame and its stack words, so even multi-shot
+// reentry needs no pointer into a previous VM stack.
+static bool enter_scoped_receiver(vm_state *vm, unsigned proc)
+{
+    if (vm->letrec_depth || !vm_is_closure_cell(proc))
+        return false;
+    code_object *code = GET_CLOSURE_CODE(proc);
+    if (!code || !code->verified || !code->scoped_receiver)
+        return false;
+    if (!vm_reserve_stack(vm, 2) ||
+        !push_frame(vm, vm->code, vm->ip, vm->bp, vm->sp, vm->env))
+        return true;
+    vm->bp = vm->sp;
+    vm->stack[vm->sp++] = CELL_SCOPED_ESCAPE;
+    vm->stack[vm->sp++] = ctx.wind_stack_cell ? car(ctx.wind_stack_cell) : 0;
+    vm->env = GET_CLOSURE_ENV(proc);
+    vm->code = code;
+    vm->ip = 0;
+    vm_warm(code);
+    return true;
+}
+
+static void invoke_scoped_escape(vm_state *vm, unsigned argc)
+{
+    if (!vm->fp || vm->bp > vm->sp - argc || vm->sp - argc - vm->bp < 2 ||
+        vm->stack[vm->bp] != CELL_SCOPED_ESCAPE) {
+        VM_ERROR(vm, "invalid scoped escape");
+        return;
+    }
+    unsigned winds = vm->stack[vm->bp + 1];
+    unsigned *argv = vm->stack + vm->sp - argc;
+    if (ctx.wind_transfer && winds != car(ctx.wind_stack_cell)) {
+        // Materialize the target only on a wind change. The trampoline
+        // may itself capture or abandon the transfer.
+        GC_GUARD;
+        gc_protect(&winds);
+        unsigned args = make_list_from_argv(argc, argv);
+        gc_protect(&args);
+        vm->sp = vm->bp;
+        pop_frame(vm);
+        unsigned k = capture_continuation(vm);
+        if (vm->error)
+            return;
+        ((vm_continuation *)CELL_PTR(k))->winds = winds;
+        wind_before_restore(vm, k, args);
+        return;
+    }
+    unsigned value = argc == 1 ? argv[0] :
+        values_from_list(make_list_from_argv(argc, argv));
+    vm->sp = vm->bp;
+    pop_frame(vm);
+    vm_push(vm, value);
+}
+
 // Invoke a VM continuation from the CPS evaluator. If the evaluator is
 // running as a callback from a VM, restore that VM in place so the callback's
 // C frame can hand control back to the normal dispatch loop. Otherwise restore
@@ -2276,6 +2372,8 @@ static bool vm_apply_special_primitive(vm_state *vm, int64_t prim_id,
         GC_GUARD;
         unsigned proc = argv[0];
         vm->sp -= argc;
+        if (!tail && enter_scoped_receiver(vm, proc))
+            return true;
         gc_protect(&proc);
         unsigned cont = capture_continuation(vm);
         // Reuse the procedure's slot for its continuation argument.
@@ -3060,7 +3158,10 @@ static unsigned vm_dispatch(vm_state *vm)
             if (argc >= vm->sp)
                 VM_ERROR_BREAK(vm, "stack underflow");
             unsigned fn = vm->stack[--vm->sp];
-            vm_apply(vm, fn, argc, op == OP_TAILCALL);
+            if (fn == CELL_SCOPED_ESCAPE)
+                invoke_scoped_escape(vm, argc);
+            else
+                vm_apply(vm, fn, argc, op == OP_TAILCALL);
             break;
         }
 
@@ -3321,8 +3422,9 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned proc = vm_pop(vm);
             if (vm->error)
                 break;
-            gc_protect(
-                &proc); // Protect across capture_continuation which allocs
+            if (enter_scoped_receiver(vm, proc))
+                break;
+            gc_protect(&proc);
             unsigned cont = capture_continuation(vm);
             gc_unprotect(1);
             vm->stack[vm->sp++] = cont;

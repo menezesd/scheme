@@ -1125,6 +1125,7 @@ static void init_constant_cells(void)
     } unique[] = {
         {CELL_EOF_OBJECT, BT_EOF, 0},
         {CELL_UNASSIGNED, BT_UNASSIGNED, 0},
+        {CELL_SCOPED_ESCAPE, BT_UNASSIGNED, 1},
         {CELL_UNSPECIFIC, BT_UNSPECIFIC, 0},
         {CELL_DEFAULT_OBJECT, BT_DEFAULT_OBJECT, 0},
         {CELL_OPTIONAL_MARKER, BT_LAMBDA_MARKER, 0},

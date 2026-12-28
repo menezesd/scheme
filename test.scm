@@ -1721,6 +1721,47 @@
       (call-with-values
         (lambda () (call/cc (lambda (k) (k))))
         list))
+(test "direct escapes skip pending work and preserve all values"
+      '(() (1) (1 2 3) (normal))
+      (let ((run (lambda (n)
+                   (call-with-values
+                     (lambda ()
+                       (call/cc
+                         (lambda (k)
+                           (if (= n 0) (k))
+                           (if (= n 1) (+ 100 (k 1)))
+                           (if (= n 2) (k 1 2 3))
+                           'normal)))
+                     list))))
+        (run 3)
+        (map run '(0 1 2 3))))
+
+(test "reentering a direct escape restores its caller after collection"
+      '(11 12 13)
+      (let ((resume #f) (results '()))
+        (define (run)
+          (+ 10 (call/cc
+                  (lambda (out)
+                    (+ 100 (out (call/cc (lambda (k) (set! resume k) 1))))))))
+        (run)
+        (let ((value (run)))
+          (set! results (cons value results))
+          (if (< value 13)
+              (begin (gc-flip) (resume (- value 9)))
+              (reverse results)))))
+
+(test "a receiver also used as an ordinary procedure keeps its argument"
+      '(7 9 7 9)
+      (let ((receive (lambda (k) (k 7) 9)))
+        (list (call/cc receive) (receive list)
+              (call/cc receive) (receive list))))
+
+(test "indirect, assigned and captured continuations remain first class"
+      '(#t 9 12)
+      (list (call/cc (lambda (k) (continuation? k)))
+            (call/cc (lambda (k) (set! k (lambda (x) (+ 2 x))) (k 7)))
+            (call/cc (lambda (k) (map (lambda (v) (k v)) '(12 13))))))
+
 (test "dynamic-wind continuation forwards multiple values" '((a b) (before after))
       (let ((log '()))
         (list
