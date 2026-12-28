@@ -7868,7 +7868,14 @@
       (list (add-product -1.0 1.0000000074505806 0.9999999925494194)
             (add-product 7 0 2.0) (add-product 1/3 2 3)
             (add-difference 7.25 1.5 2) (add-difference 1/3 2 3)))
-
+(define (product-add a b c) (+ (* a b) c))
+(define (product-sum a b c d) (+ (* a b) (* c d)))
+(test "local product chains round separately and preserve exact zero"
+      '(0.0 0.0 4 0 31/6 10.5)
+      (list (product-add 1.0000000074505806 0.9999999925494194 -1.0)
+            (product-sum -1.0 1.0 1.0000000074505806 0.9999999925494194)
+            (product-add 0 1.5 4) (product-sum 0 1.5 3.0 0)
+            (product-sum 1/3 2 3/2 3) (product-sum 1.5 3 2 3.0)))
 
 (define (write-local! v i value)
   (vector-set! v i value)

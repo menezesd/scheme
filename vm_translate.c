@@ -589,16 +589,29 @@ static void emit_unary(struct translator *t, unsigned op, unsigned ip,
 
 // Look through the same stable guard as emit_instruction. Rebinding the
 // primitive invalidates the entire translation before it can run again.
-static unsigned after_add(const struct translator *t, unsigned ip)
+static unsigned after_op(const struct translator *t, unsigned ip, unsigned op)
 {
     const code_object *code = t->code;
     if (ip < code->code_len && !t->is_target[ip] &&
         code->code[ip] == OP_GUARD_PRIMITIVE &&
         env_primitive_guard_stable(code->code[ip + 2]))
         ip += instruction_size(OP_GUARD_PRIMITIVE);
-    if (ip < code->code_len && !t->is_target[ip] && code->code[ip] == OP_ADD)
-        return ip + instruction_size(OP_ADD);
+    if (ip < code->code_len && !t->is_target[ip] && code->code[ip] == op)
+        return ip + instruction_size(op);
     return NOWHERE;
+}
+
+// Match a local load inside a straight-line arithmetic expression.
+static unsigned after_local(const struct translator *t, unsigned ip,
+                            unsigned *slot)
+{
+    if (ip >= t->code->code_len || t->is_target[ip])
+        return NOWHERE;
+    const unsigned *ins = t->code->code + ip;
+    if (*ins != OP_LOCAL_GET && (*ins < OP_LOCAL_GET0 || *ins > OP_LOCAL_GET3))
+        return NOWHERE;
+    *slot = (unsigned)local_slot(ins);
+    return ip + instruction_size(*ins);
 }
 
 // An instruction with two. op is its SS form, followed by the others.
@@ -634,25 +647,31 @@ static void emit_binary(struct translator *t, unsigned op, unsigned ip,
     }
     // The intermediate has a single use and cannot escape or be observed
     // by a continuation. Keep the original ip for numeric fallback.
-    if (next && form == LL && *next < t->code->code_len &&
-        !t->is_target[*next]) {
-        const unsigned *user = &t->code->code[*next];
-        unsigned end;
-        if (op == FAST_MUL_SS && (end = after_add(t, *next)) != NOWHERE) {
+    if (next && form == LL && (op == FAST_MUL_SS || op == FAST_SUB_SS)) {
+        unsigned end, c, d;
+        if (op == FAST_MUL_SS &&
+            (end = after_op(t, *next, OP_ADD)) != NOWHERE) {
             emit2(t, FAST_ADD_PRODUCT, ip, operands[0], operands[1]);
             *next = end;
             return;
         }
-        if (op == FAST_SUB_SS &&
-            (*user == OP_LOCAL_GET ||
-             (*user >= OP_LOCAL_GET0 && *user <= OP_LOCAL_GET3))) {
-            end = after_add(t, *next + instruction_size(*user));
-            if (end != NOWHERE) {
-                emit2(t, FAST_ADD_DIFFERENCE, ip, operands[0], operands[1]);
-                put(t, (unsigned)local_slot(user));
-                *next = end;
-                return;
-            }
+        unsigned at = after_local(t, *next, &c);
+        if (at != NOWHERE && (end = after_op(t, at, OP_ADD)) != NOWHERE) {
+            emit2(t, op == FAST_MUL_SS ? FAST_PRODUCT_ADD : FAST_ADD_DIFFERENCE,
+                  ip, operands[0], operands[1]);
+            put(t, c);
+            *next = end;
+            return;
+        }
+        if (op == FAST_MUL_SS && at != NOWHERE &&
+            (at = after_local(t, at, &d)) != NOWHERE &&
+            (at = after_op(t, at, OP_MUL)) != NOWHERE &&
+            (end = after_op(t, at, OP_ADD)) != NOWHERE) {
+            emit2(t, FAST_PRODUCT_SUM, ip, operands[0], operands[1]);
+            put(t, c);
+            put(t, d);
+            *next = end;
+            return;
         }
     }
     unsigned start = begin(t, op + form, ip);

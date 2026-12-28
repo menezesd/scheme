@@ -940,6 +940,37 @@ DUP:
     sp++;
     ADVANCE(2);
 
+PRODUCT_SUM: {
+    unsigned a = bp[pc[2]], b = bp[pc[3]], c = bp[pc[4]], d = bp[pc[5]];
+    unsigned value;
+    double x, y, z, w;
+    if (double_factors(a, b, &x, &y) && double_factors(c, d, &z, &w)) {
+        // Scheme rounds each multiplication before the addition.
+        volatile double left = x * y, right = z * w;
+        SLOW_UNLESS(make_flonum(left + right, &value));
+    } else {
+        unsigned left, right;
+        SLOW_UNLESS(do_MUL(a, b, &left) && do_MUL(c, d, &right) &&
+                    do_ADD(left, right, &value));
+    }
+    *sp++ = value;
+    ADVANCE(6);
+}
+
+PRODUCT_ADD: {
+    unsigned a = bp[pc[2]], b = bp[pc[3]], c = bp[pc[4]], value;
+    double x, y, z;
+    if (double_factors(a, b, &x, &y) && double_operand(c, &z)) {
+        volatile double product = x * y;
+        SLOW_UNLESS(make_flonum(product + z, &value));
+    } else {
+        unsigned product;
+        SLOW_UNLESS(do_MUL(a, b, &product) && do_ADD(product, c, &value));
+    }
+    *sp++ = value;
+    ADVANCE(5);
+}
+
 ADD_PRODUCT: {
     unsigned a = bp[pc[2]], b = bp[pc[3]], value;
     double x, y, z;

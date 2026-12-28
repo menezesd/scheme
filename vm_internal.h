@@ -68,6 +68,8 @@
     X(PUSH_CONST)       /* constant index */                                   \
     X(POP)                                                                     \
     X(DUP)                                                                     \
+    X(PRODUCT_SUM) /* (slot * slot) + (slot * slot) */                         \
+    X(PRODUCT_ADD) /* (slot * slot) + slot */                                  \
     X(ADD_PRODUCT) /* stack top + (slot * slot) */                             \
     X(ADD_DIFFERENCE) /* (slot - slot) + slot */                               \
     X(ADD_STORE_LL) /* two operands, destination slot */                       \
