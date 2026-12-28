@@ -215,6 +215,14 @@
        (list (char-set->list (list->char-set (list #\λ #\a #\b #\λ #\a)))
              (char-set->list (string->char-set "λbaλa"))
              (char-set->list (char-set "λbaλa"))))
+(check "finite character-set searches reuse the index after collection"
+       '(1 3 #t)
+       (let* ((set (char-set "acegikmoqsuwy😀"))
+              (s (string-slice (string-copy "zλ😀λyλz") 1 6))
+              (first (string-find-next-char-in-set s set)))
+         (gc-flip)
+         (list first (string-find-previous-char-in-set s set)
+               (char-in-set? #\😀 set))))
 (check "character-set unfold retains mutable seeds across collection"
        '(#\a #\b #\c)
        (let ((seed (list 0)))

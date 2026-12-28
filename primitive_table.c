@@ -508,6 +508,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
     [PREVLIST2VEC] = PRIM("%reverse-list->vector", 1, 1, BOOTSTRAP),
     [PREVLIST2STR] = PRIM("%reverse-list->string", 1, 1, BOOTSTRAP),
     [PSTRMATCHLENGTH] = PRIM("%string-match-length", 3, 3, BOOTSTRAP),
+    [PSTRFINDCHARSET] = PRIM("%string-find-char-in-set", 5, 5, BOOTSTRAP),
     [PSTRFINDCHARCI] = PRIM("%string-find-char-ci", 5, 5, BOOTSTRAP),
 };
 

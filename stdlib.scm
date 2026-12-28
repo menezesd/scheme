@@ -144,35 +144,34 @@
 (define (string-find-previous-char-ci string char . args)
   (%find-char "string-find-previous-char-ci" string char args #t #t))
 
+(define (%find-char-in-set who string set args backward?)
+  (if (and (pair? args) (pair? (cdr args)) (pair? (cddr args)))
+      (error (string-append who ": expected at most start and end")))
+  (%require-char-set who set)
+  (let* ((length (string-length string))
+         (start (if (pair? args) (car args) 0))
+         (end (if (and (pair? args) (pair? (cdr args))) (cadr args) length)))
+    (if (pair? args) (%require-index-range "string-slice" start end length))
+    (cond ((= start end) #f)
+          ((eq? (%char-set-kind set) 'ranges)
+           (%string-find-char-in-set string (%char-set-range-index set)
+                                     start end backward?))
+          (backward?
+           (let loop ((i (- end 1)))
+             (cond ((< i start) #f)
+                   ((char-in-set? (string-ref string i) set) i)
+                   (else (loop (- i 1))))))
+          (else
+           (let loop ((i start))
+             (cond ((>= i end) #f)
+                   ((char-in-set? (string-ref string i) set) i)
+                   (else (loop (+ i 1)))))))))
+
 (define (string-find-next-char-in-set string set . args)
-  (if (> (length args) 2)
-      (error "string-find-next-char-in-set: expected at most start and end"))
-  (%require-char-set "string-find-next-char-in-set" set)
-  (let ((start (if (pair? args) (car args) 0))
-        (end (if (and (pair? args) (pair? (cdr args)))
-                 (cadr args)
-                 (string-length string))))
-    (%require-index-range "string-slice" start end (string-length string))
-    (begin
-        (let loop ((i start))
-          (cond ((>= i end) #f)
-                ((char-in-set? (string-ref string i) set) i)
-                (else (loop (+ i 1))))))))
+  (%find-char-in-set "string-find-next-char-in-set" string set args #f))
 
 (define (string-find-previous-char-in-set string set . args)
-  (if (> (length args) 2)
-      (error "string-find-previous-char-in-set: expected at most start and end"))
-  (%require-char-set "string-find-previous-char-in-set" set)
-  (let ((start (if (pair? args) (car args) 0))
-        (end (if (and (pair? args) (pair? (cdr args)))
-                 (cadr args)
-                 (string-length string))))
-    (%require-index-range "string-slice" start end (string-length string))
-    (begin
-        (let loop ((i (- end 1)))
-          (cond ((< i start) #f)
-                ((char-in-set? (string-ref string i) set) i)
-                (else (loop (- i 1))))))))
+  (%find-char-in-set "string-find-previous-char-in-set" string set args #t))
 
 (define (%string-predicate-search who string predicate start end reverse? skip?)
   (if (not (procedure? predicate))
@@ -4569,6 +4568,14 @@
 
 ; Index the canonical half-open ranges by reference.  No set operation
 ; changes a finite set in place, including the linear-update procedures.
+(define (%char-set-range-index set)
+  (let ((index (%record-ref set %char-set-type 2 'char-set)))
+    (if (vector? index)
+        index
+        (let ((vec (list->vector index)))
+          (%record-set! set %char-set-type 2 vec 'char-set)
+          vec))))
+
 (define (%char-set-index-contains? index code)
   (let loop ((lo 0) (hi (vector-length index)))
     (and (< lo hi)
@@ -4594,9 +4601,7 @@
                     ((< code (caar ranges)) #f)
                     ((< code (cdar ranges)) #t)
                     ((zero? remaining)
-                     (let ((vec (list->vector index)))
-                       (%record-set! set %char-set-type 2 vec 'char-set)
-                       (%char-set-index-contains? vec code)))
+                     (%char-set-index-contains? (%char-set-range-index set) code))
                     (else (loop (cdr ranges) (- remaining 1)))))))))
 
 (define (char-in-set? char set)

@@ -1104,22 +1104,64 @@ static unsigned string_length_value(unsigned str, const char *name)
     return store(len);
 }
 
-// Use char-ci=?'s simple fold. Folding the entire string can expand a
-// character and would change both the matches and their indices.
-static unsigned string_find_char_ci(unsigned *argv)
+// The finite character-set index holds sorted, disjoint [start,end) pairs.
+// Check each pair as it is visited, without a linear pass over the index.
+static bool char_range_member(const vector_data *ranges, int ch, bool *found)
 {
-    const char *name = "%string-find-char-ci";
+    unsigned lo = 0, hi = ranges->len;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        unsigned range = ranges->data[mid];
+        int64_t start, end;
+        if (!IS_PAIR(range) || !exact_int64_value(CELL_CAR(range), &start) ||
+            !exact_int64_value(CELL_CDR(range), &end)) {
+            show_error("%s: invalid character range", "%string-find-char-in-set");
+            return false;
+        }
+        if (ch < start)
+            hi = mid;
+        else if (ch >= end)
+            lo = mid + 1;
+        else {
+            *found = true;
+            return true;
+        }
+    }
+    *found = false;
+    return true;
+}
+
+static unsigned string_find_char(unsigned *argv, bool in_set)
+{
+    const char *name = in_set ? "%string-find-char-in-set" : "%string-find-char-ci";
     const char *s = require_string_ptr(argv[0], name);
-    int target;
+    if (!s)
+        return TOK_ERROR;
+    const vector_data *ranges = NULL;
+    uint32_t folded = 0;
+    if (in_set) {
+        if (!IS_VECTOR(argv[1]) ||
+            !vector_data_well_formed(GET_VECTOR_PTR(argv[1]))) {
+            show_error("%s: expected range vector", name);
+            return TOK_ERROR;
+        }
+        ranges = GET_VECTOR_PTR(argv[1]);
+    } else {
+        int target;
+        if (!expect_char_value(argv[1], &target, name))
+            return TOK_ERROR;
+        // Use char-ci=?'s simple fold to preserve character indices.
+        folded = unicode_simple_foldcase((uint32_t)target);
+    }
     int64_t start, end;
     size_t first, last;
-    if (!s || !expect_char_value(argv[1], &target, name) ||
-        !expect_nonneg_int64(argv[2], &start, name) ||
+    if (!expect_nonneg_int64(argv[2], &start, name) ||
         !expect_nonneg_int64(argv[3], &end, name) ||
         !utf8_range_offsets(s, start, end, &first, &last, name))
         return TOK_ERROR;
+    if (ranges && !ranges->len)
+        return ctx.atom_false;
 
-    uint32_t folded = unicode_simple_foldcase((uint32_t)target);
     bool backward = !IS_FALSE(argv[4]);
     while (first < last) {
         size_t pos = first;
@@ -1133,7 +1175,14 @@ static unsigned string_find_char_ci(unsigned *argv)
         int ch;
         if (!utf8_decode_next(s, last, &next, &ch, name))
             return TOK_ERROR;
-        if (unicode_simple_foldcase((uint32_t)ch) == folded)
+        bool found;
+        if (ranges) {
+            if (!char_range_member(ranges, ch, &found))
+                return TOK_ERROR;
+        } else {
+            found = unicode_simple_foldcase((uint32_t)ch) == folded;
+        }
+        if (found)
             return store(backward ? end - 1 : start);
         if (backward) {
             last = pos;
@@ -2111,7 +2160,9 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     case PSTRSEARCHRANGE:
         return prim_string_search_range(argv);
     case PSTRFINDCHARCI:
-        return string_find_char_ci(argv);
+        return string_find_char(argv, false);
+    case PSTRFINDCHARSET:
+        return string_find_char(argv, true);
     case PSTRMATCHLENGTH:
         return string_match_length(argv);
     case PSTRAFFIX:
@@ -4079,6 +4130,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTRRANGETOVEC:
     case PSTRSEARCHRANGE:
     case PSTRFINDCHARCI:
+    case PSTRFINDCHARSET:
     case PSTRMATCHLENGTH:
     case PSTRAFFIX:
     case PVECRANGETOSTR:
