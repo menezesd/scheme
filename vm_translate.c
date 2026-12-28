@@ -618,6 +618,29 @@ static unsigned after_local(const struct translator *t, unsigned ip,
 static void emit_binary(struct translator *t, unsigned op, unsigned ip,
                         struct branch b, unsigned *next)
 {
+    // Both operands have been evaluated. A fresh pair immediately
+    // projected by car or cdr has no observable identity.
+    if (op == FAST_CONS_SS && next) {
+        unsigned end = after_op(t, *next, OP_CAR);
+        bool first = end != NOWHERE;
+        if (first || (end = after_op(t, *next, OP_CDR)) != NOWHERE) {
+            if (t->pending_len >= 2) {
+                // Neither input has reached the stack. Keep just the
+                // chosen value and resume at the original first push.
+                struct pending *pair = &t->pending[t->pending_len - 2];
+                if (!first) {
+                    pair[0].kind = pair[1].kind;
+                    pair[0].value = pair[1].value;
+                }
+                t->pending_len--;
+            } else {
+                flush_but(t, 0);
+                emit0(t, first ? FAST_POP : FAST_TAKE_SECOND, ip);
+            }
+            *next = end;
+            return;
+        }
+    }
     enum { SS, SL, SK, LL, LK };
     unsigned form = SS;
     unsigned operands[2] = {0, 0};

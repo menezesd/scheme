@@ -931,6 +931,8 @@ PUSH_CONST:
     *sp++ = code->constants[pc[2]];
     ADVANCE(3);
 
+TAKE_SECOND:
+    sp[-2] = sp[-1];
 POP:
     sp--;
     ADVANCE(2);

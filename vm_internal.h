@@ -127,6 +127,7 @@
     X(LIST)             /* number of elements */                               \
     X(SETCAR)                                                                  \
     X(SETCDR)                                                                  \
+    X(TAKE_SECOND)      /* (cdr (cons a b)) */                                 \
     X(VECTORSET_LLL) /* vector slot, index slot, slot; result discarded */     \
     X(VECTORSET_LLK) /* vector slot, index slot, value; result discarded */    \
     X(VECTORSET)                                                               \

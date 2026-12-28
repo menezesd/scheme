@@ -7941,6 +7941,22 @@
               (guard (e (#t #t)) (write-local! v -1 x) #f)
               (guard (e (#t #t)) (clear-local! v 1) #f))))
 
+(define (project-first x y) (car (cons x y)))
+(define (project-second x y) (cdr (cons x y)))
+(test "pair projections evaluate both operands and preserve identity"
+      '(#t #t 2)
+      (let ((n 0) (xs (list 1)))
+        (define (bump) (set! n (+ n 1)) n)
+        (list (eq? (project-first xs (bump)) xs)
+              (eq? (project-second (bump) xs) xs) n)))
+(test "discarded fields of projected pairs still run"
+      '(1 2 2)
+      (let ((n 0))
+        (define (bump) (set! n (+ n 1)) n)
+        (define (left x) (car (cons x (bump))))
+        (define (right x) (cdr (cons (bump) x)))
+        (list (left 1) (right 2) n)))
+
 (define (add-steps n x d)
   (let loop ((i 0) (x x))
     (if (= i n) x (loop (+ i 1) (+ x d)))))
