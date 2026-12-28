@@ -32,7 +32,7 @@ UBSAN_OBJS = $(SRCS:.c=.ubsan.o)
 UBSAN_CFLAGS = $(DEBUG_CFLAGS) -fsanitize=undefined
 UBSAN_LDFLAGS = $(LDFLAGS) -fsanitize=undefined
 
-.PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-unicode-grapheme test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
+.PHONY: all clean distclean debug sanitize ubsan test test-interpreter test-file test-c test-prop test-numeric-oracle test-port-readiness test-r5rs test-stress test-sanitize test-ubsan test-unicode-grapheme test-repl-exit test-backtrace test-diff test-gcstress test-atom-growth test-all unicode-tables \
         lint test-fuzz test-lineedit test-translate test-stdlib test-bench bench
 
 all: $(TARGET)
@@ -120,6 +120,19 @@ test test-interpreter: $(TARGET)
 	./$(TARGET) $(if $(filter test-interpreter,$@),--interpreter) < test.scm >"$$tmp" 2>&1; rc=$$?; \
 	grep -E '(^===|PASS|FAIL|^Tests:|passed)' "$$tmp"; \
 	[ $$rc -eq 0 ] && grep -qx 'All tests passed!' "$$tmp"
+
+# File input batches top-level forms before expansion, unlike stdin.
+test-file: $(TARGET)
+	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/vesper-file.XXXXXX") || exit 1; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	for mode in "" "--interpreter"; do \
+		if ./$(TARGET) $$mode test.scm >"$$tmp" 2>&1 && \
+		   grep -qx 'All tests passed!' "$$tmp"; then \
+			echo "test.scm file mode $${mode:-vm} ok"; \
+		else \
+			grep 'FAIL' "$$tmp"; tail -n 20 "$$tmp"; exit 1; \
+		fi; \
+	done
 
 # The same tests with all bytecode translated for the fast loop from its first
 # run (vm_translate.c), and with none.
@@ -464,7 +477,7 @@ test-lineedit: $(TARGET)
 
 # Run all tests, including the UBSan-only smoke path that works on macOS
 # systems where ASan can hang before main.
-test-all: lint test-bench test test-translate test-stdlib test-interpreter test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
+test-all: lint test-bench test test-translate test-stdlib test-interpreter test-file test-c test-prop test-unicode-grapheme test-numeric-oracle test-port-readiness test-r5rs test-stress test-ubsan test-repl-exit test-backtrace test-lineedit test-fuzz test-diff test-gcstress test-atom-growth
 
 test-bench:
 	@python3 -m unittest bench.test_run

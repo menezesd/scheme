@@ -32,6 +32,7 @@ make sanitize # Build with AddressSanitizer/UBSan
 make ubsan    # Build with UBSan only
 make test     # Run the Scheme test suite (test.scm) on the bytecode VM
 make test-interpreter # Run the same suite on the CPS interpreter
+make test-file # Run test.scm as a file in both engines
 make test-c   # Run the C unit tests
 make test-prop # Run property_tests.scm in both execution engines
 make test-unicode-grapheme # Check Unicode 15.1 grapheme boundaries in both engines
@@ -706,7 +707,9 @@ make test
 
 Runs `test.scm` which exercises all language features including arithmetic,
 list operations, macros, continuations, and the standard library;
-`make test-interpreter` runs it on the CPS interpreter. `r5rs_tests.scm`,
+`make test-interpreter` runs it on the CPS interpreter. `make test-file` checks
+top-level batching by passing the file directly to both engines.
+`r5rs_tests.scm`,
 `property_tests.scm`, `stress_tests.scm` and `gc_stress_tests.scm` have
 targets of their own (see Building), and `make test-all` runs them all.
 
