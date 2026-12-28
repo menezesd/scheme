@@ -1104,10 +1104,43 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
     return normalize_rational_bignums(num, den);
 }
 
+// Accumulate negative inputs with subtraction so INT64_MIN fits too.
+// Overflow or unrecognized syntax falls back to the full bignum parser.
+static bool small_radix_integer(const char *s, size_t len, int radix, int64_t *out)
+{
+    if (!len)
+        return false;
+    bool negative = *s == '-';
+    size_t i = negative || *s == '+';
+    if (i == len)
+        return false;
+    int64_t n = 0;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int digit;
+        if (c >= '0' && c <= '9')
+            digit = c - '0';
+        else if (c >= 'a' && c <= 'z')
+            digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z')
+            digit = c - 'A' + 10;
+        else
+            return false;
+        if (digit >= radix || __builtin_mul_overflow(n, radix, &n) ||
+            __builtin_add_overflow(n, negative ? -digit : digit, &n))
+            return false;
+    }
+    *out = n;
+    return true;
+}
+
 static unsigned parse_radix_real(const char *s, size_t len, int radix,
                                  const char *slash)
 {
     if (!slash) {
+        int64_t n;
+        if (small_radix_integer(s, len, radix, &n))
+            return store(n);
         bignum *value = bn_from_string_len(s, len, radix);
         return value ? store_integer(value) : ctx.atom_false;
     }
@@ -1116,8 +1149,8 @@ static unsigned parse_radix_real(const char *s, size_t len, int radix,
         return ctx.atom_false;
     size_t num_len = (size_t)(slash - s);
     int64_t n, d;
-    if (radix == 10 && small_decimal_integer(s, num_len, &n) &&
-        small_decimal_integer(slash + 1, den_len, &d))
+    if (small_radix_integer(s, num_len, radix, &n) &&
+        small_radix_integer(slash + 1, den_len, radix, &d))
         return d ? normalize_rational(n, d) : ctx.atom_false;
 
     bignum *num = bn_from_string_len(s, num_len, radix);

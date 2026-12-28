@@ -1,0 +1,10 @@
+; Machine integers, fractions and rectangular complex values in several bases.
+(define (parse-radix text base)
+  (let loop ((n 100000) (last #f))
+    (if (= n 0)
+        (begin (write last) (newline))
+        (loop (- n 1) (string->number text base)))))
+(parse-radix "-8000000000000000" 16)
+(parse-radix "10110101/11001" 2)
+(parse-radix "1e-2fi" 16)
+(parse-radix "zyxwvu" 36)

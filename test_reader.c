@@ -1831,6 +1831,23 @@ TEST(read_rejected_numeric_spellings_are_symbols)
     PASS();
 }
 
+TEST(parse_radix_machine_boundaries)
+{
+    unsigned x = parse_number_string("#x-8000000000000000", 10);
+    ASSERT(IS_NUM(x) && CELL_ID(x) == INT64_MIN);
+    x = parse_number_string("7fffFFFFffffFFFF", 16);
+    ASSERT(IS_NUM(x) && CELL_ID(x) == INT64_MAX);
+    ASSERT(IS_BIGNUM(parse_number_string("8000000000000000", 16)));
+    ASSERT(IS_BIGNUM(parse_number_string("-8000000000000001", 16)));
+    x = parse_number_string("#x-8000000000000000/10", 10);
+    ASSERT(IS_NUM(x) && CELL_ID(x) == INT64_MIN / 16);
+    x = parse_number_string("#i#b-0", 10);
+    ASSERT(IS_INEXACT(x) && signbit(to_double(x)));
+    ASSERT(parse_number_string("123Z", 35) == ctx.atom_false);
+    ASSERT(parse_number_string("#b1/00", 10) == ctx.atom_false);
+    PASS();
+}
+
 TEST(parse_number_any_radix)
 {
     unsigned x = parse_number_string("10", 3);
@@ -2273,6 +2290,7 @@ int main(void)
     RUN_TEST(read_dot_inside_token_is_a_constituent);
     RUN_TEST(read_dot_initial_identifiers);
     RUN_TEST(read_rejected_numeric_spellings_are_symbols);
+    RUN_TEST(parse_radix_machine_boundaries);
     RUN_TEST(parse_number_any_radix);
     RUN_TEST(parse_exact_polar_is_exact);
     RUN_TEST(read_escaped_identifier_rejects_nul_scalar);
