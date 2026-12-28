@@ -297,6 +297,16 @@ static inline unsigned *vector_slot(unsigned vec, unsigned idx)
     return i >= 0 && (unsigned)i < vd->len ? &vd->data[i] : NULL;
 }
 
+static inline bool set_vector_slot(unsigned vec, unsigned idx, unsigned value)
+{
+    unsigned *slot = vector_slot(vec, idx);
+    if (!slot)
+        return false;
+    write_barrier(vec, value);
+    *slot = value;
+    return true;
+}
+
 static inline bool do_VECTORREF(unsigned vec, unsigned idx, unsigned *out)
 {
     const unsigned *slot = vector_slot(vec, idx);
@@ -1562,15 +1572,19 @@ SETCDR:
     sp[-1] = CELL_UNSPECIFIC;
     ADVANCE(2);
 
-VECTORSET: {
-    unsigned *slot = vector_slot(sp[-3], sp[-2]);
-    SLOW_UNLESS(slot);
-    write_barrier(sp[-3], sp[-1]);
-    *slot = sp[-1];
+VECTORSET_LLL:
+    SLOW_UNLESS(set_vector_slot(bp[pc[2]], bp[pc[3]], bp[pc[4]]));
+    ADVANCE(5);
+
+VECTORSET_LLK:
+    SLOW_UNLESS(set_vector_slot(bp[pc[2]], bp[pc[3]], pc[4]));
+    ADVANCE(5);
+
+VECTORSET:
+    SLOW_UNLESS(set_vector_slot(sp[-3], sp[-2], sp[-1]));
     sp -= 2;
     sp[-1] = CELL_UNSPECIFIC;
     ADVANCE(2);
-}
 
 RECORDREF: {
     // Stack: [.., record, its type, the field's index, a name for errors].

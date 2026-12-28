@@ -920,6 +920,28 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
         else
             emit0(t, FAST_POP, ip);
         break;
+    case OP_VECTORSET:
+        // A discarded vector-set! can read all three operands in place.
+        // A jump to the pop still needs the unspecified result on the stack.
+        if (t->pending_len >= 3 && next < code->code_len &&
+            !t->is_target[next] && code->code[next] == OP_POP) {
+            const struct pending *p = &t->pending[t->pending_len - 3];
+            if (p[0].kind == PENDING_LOCAL && p[1].kind == PENDING_LOCAL &&
+                (p[2].kind == PENDING_LOCAL || p[2].kind == PENDING_IMMEDIATE)) {
+                flush_but(t, 3);
+                p = t->pending;
+                emit2(t, p[2].kind == PENDING_LOCAL ? FAST_VECTORSET_LLL
+                                                    : FAST_VECTORSET_LLK,
+                      p[0].ip, p[0].value, p[1].value);
+                put(t, p[2].value);
+                t->pending_len = 0;
+                next += instruction_size(OP_POP);
+                break;
+            }
+        }
+        flush_but(t, 0);
+        emit0(t, FAST_VECTORSET, ip);
+        break;
     case OP_DUP: {
         struct branch b = branch_on_value(t, ip);
         if (b.taken) {
@@ -1125,7 +1147,6 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
     PLAIN(TRMC_APPEND)
     PLAIN(SETCAR)
     PLAIN(SETCDR)
-    PLAIN(VECTORSET)
     PLAIN(RECORDREF)
 #undef PLAIN
     case OP_BINDENV:

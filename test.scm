@@ -7870,6 +7870,19 @@
             (add-difference 7.25 1.5 2) (add-difference 1/3 2 3)))
 
 
+(define (write-local! v i value)
+  (vector-set! v i value)
+  (vector-ref v i))
+(define (clear-local! v i)
+  (vector-set! v i #f)
+  (vector-ref v i))
+(test "discarded vector writes retain barriers and bounds checks"
+      '(#t #f #t #t)
+      (let ((v (vector 0)) (x (list 1)))
+        (list (eq? (write-local! v 0 x) x) (clear-local! v 0)
+              (guard (e (#t #t)) (write-local! v -1 x) #f)
+              (guard (e (#t #t)) (clear-local! v 1) #f))))
+
 (define (add-steps n x d)
   (let loop ((i 0) (x x))
     (if (= i n) x (loop (+ i 1) (+ x d)))))
