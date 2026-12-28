@@ -123,6 +123,24 @@ TEST(store_rational_normalized)
     PASS();
 }
 
+TEST(normalize_owned_rational)
+{
+    unsigned x = normalize_rational(INT64_MIN, -1);
+    ASSERT(IS_BIGNUM(x));
+    ASSERT(to_double(x) == 0x1p63);
+    x = normalize_rational(2, INT64_MIN);
+    ASSERT(IS_RATIONAL(x));
+    ASSERT(CELL_ID(car(x)) == -1);
+    ASSERT(CELL_ID(cdr(x)) == (INT64_C(1) << 62));
+
+    x = normalize_rational_bignums(bn_from_string("18446744073709551617", 10),
+                                   bn_from_int(-2));
+    ASSERT(IS_RATIONAL(x));
+    ASSERT(IS_BIGNUM(car(x)) && is_negative_number(car(x)));
+    ASSERT(CELL_ID(cdr(x)) == 2);
+    PASS();
+}
+
 TEST(store_rational_to_integer)
 {
     // 6/3 should normalize to integer 2
@@ -9272,6 +9290,7 @@ int main(void)
     RUN_TEST(store_inexact);
     RUN_TEST(store_rational);
     RUN_TEST(store_rational_normalized);
+    RUN_TEST(normalize_owned_rational);
     RUN_TEST(store_rational_to_integer);
     RUN_TEST(numeric_helpers_accept_direct_fixnum);
     RUN_TEST(numeric_helpers_reject_token_sentinels);

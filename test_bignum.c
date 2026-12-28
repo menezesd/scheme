@@ -607,6 +607,26 @@ TEST(bn_checked_add_limb_negative)
     PASS();
 }
 
+TEST(bn_gcd_single_limb_divisor)
+{
+    // 2^128 - 1 is divisible by 2^64 - 1 and by 3.
+    limb_t limbs[] = {LIMB_MAX, LIMB_MAX};
+    bignum *a = bn_from_limbs(limbs, 2, 1);
+    bignum *b = bn_from_uint(LIMB_MAX);
+    bignum *g = bn_gcd(b, a);
+    ASSERT(g && bn_cmp(g, b) == 0);
+    bn_free(g);
+    bn_free(b);
+    b = bn_from_int(-6);
+    g = bn_gcd(a, b);
+    ASSERT(g && !g->sign && g->len == 1 && g->limbs[0] == 3);
+    ASSERT(a->sign && a->len == 2 && a->limbs[0] == LIMB_MAX);
+    bn_free(g);
+    bn_free(b);
+    bn_free(a);
+    PASS();
+}
+
 TEST(bn_gcd_large)
 {
     bignum *a = bn_from_string("123456789012345678901234567890", 10);
@@ -951,6 +971,7 @@ int main(void)
     RUN_TEST(bn_add_ip_large);
     RUN_TEST(bn_checked_in_place_ops);
     RUN_TEST(bn_checked_add_limb_negative);
+    RUN_TEST(bn_gcd_single_limb_divisor);
     RUN_TEST(bn_gcd_large);
 
     // Randomized cross-checks against reference algorithms

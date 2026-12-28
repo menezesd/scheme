@@ -1101,11 +1101,7 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
         show_error("exact decimal literal: out of memory");
         return TOK_ERROR;
     }
-    GC_GUARD;
-    unsigned num_cell = store_integer(num);
-    gc_protect(&num_cell);
-    unsigned den_cell = store_integer(den);
-    return normalize_rational_cells(num_cell, den_cell);
+    return normalize_rational_bignums(num, den);
 }
 
 static unsigned parse_radix_real(const char *s, size_t len, int radix,
@@ -1131,11 +1127,7 @@ static unsigned parse_radix_real(const char *s, size_t len, int radix,
         bn_free(den);
         return ctx.atom_false;
     }
-    GC_GUARD;
-    unsigned numerator = store_integer(num);
-    gc_protect(&numerator);
-    unsigned denominator = store_integer(den);
-    return normalize_rational_cells(numerator, denominator);
+    return normalize_rational_bignums(num, den);
 }
 
 // +inf.0, -inf.0, +nan.0 or -nan.0 (any case), spelled the same in every

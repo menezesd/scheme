@@ -66,6 +66,12 @@ bool bn_fits_int64(const bignum *a);
 
 int bn_cmp(const bignum *a, const bignum *b);     // -1, 0, 1
 int bn_cmp_abs(const bignum *a, const bignum *b); // Compare absolute values
+
+static inline bool bn_is_one(const bignum *x)
+{
+    return x->len == 1 && x->limbs[0] == 1 && !x->sign;
+}
+
 bool bn_is_zero(const bignum *a);
 int bn_sign(const bignum *a); // -1, 0, 1
 size_t bn_bit_length(const bignum *a); // Bits in |a|; 0 for zero

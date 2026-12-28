@@ -1486,11 +1486,14 @@ bignum *bn_gcd(const bignum *a, const bignum *b)
     }
 
     while (!bn_is_zero(y)) {
-        if (x->len == 1) {
-            limb_t divisor = limb_gcd(x->limbs[0], y->limbs[0]);
+        if (y->len == 1) {
+            // One remainder suffices to finish in machine words. Both
+            // operands are private copies, so reuse y for the result.
+            limb_t d = y->limbs[0];
+            limb_t n = x->len == 1 ? x->limbs[0] : bn_div_limb(x, d);
+            y->limbs[0] = limb_gcd(d, n);
             bn_free(x);
-            bn_free(y);
-            return bn_from_uint(divisor);
+            return y;
         }
         if (!bn_gcd_step(&x, &y)) {
             bn_free(x);

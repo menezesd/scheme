@@ -391,11 +391,6 @@ static bool replace(bignum **slot, bignum *value)
     return value != NULL;
 }
 
-static bool bn_is_one(const bignum *x)
-{
-    return x->len == 1 && x->limbs[0] == 1 && !x->sign;
-}
-
 // Divide *x by divisor, which goes into it.
 static bool divide_out(bignum **x, const bignum *divisor)
 {

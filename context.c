@@ -2133,15 +2133,7 @@ unsigned normalize_rational(int64_t num, int64_t denom)
                 show_error("rational: out of memory");
                 return TOK_ERROR;
             }
-            if (bn_sign(bn_denom) < 0) {
-                bn_neg_ip(bn_num);
-                bn_neg_ip(bn_denom);
-            }
-            GC_GUARD;
-            unsigned num_cell = store_integer(bn_num);
-            gc_protect(&num_cell);
-            unsigned denom_cell = store_integer(bn_denom);
-            return normalize_rational_cells(num_cell, denom_cell);
+            return normalize_rational_bignums(bn_num, bn_denom);
         }
         num = -num;
         denom = -denom;
@@ -2233,8 +2225,7 @@ unsigned negate_number(unsigned x)
 
 unsigned store_fraction(bignum *num, bignum *denom)
 {
-    int64_t denom_val;
-    if (bn_to_int64(denom, &denom_val) == 0 && denom_val == 1) {
+    if (bn_is_one(denom)) {
         bn_free(denom);
         return store_integer(num);
     }
@@ -2254,15 +2245,11 @@ unsigned store_fraction(bignum *num, bignum *denom)
 
 unsigned normalize_rational_cells(unsigned num_cell, unsigned denom_cell)
 {
-    // Protect inputs from GC during allocations
-    GC_GUARD;
-    gc_protect(&num_cell);
-    gc_protect(&denom_cell);
+    return normalize_rational_bignums(to_bignum(num_cell), to_bignum(denom_cell));
+}
 
-    // Convert to bignums for GCD calculation
-    bignum *num = to_bignum(num_cell);
-    bignum *denom = to_bignum(denom_cell);
-
+unsigned normalize_rational_bignums(bignum *num, bignum *denom)
+{
     if (!num || !denom) {
         if (num)
             bn_free(num);
@@ -2286,13 +2273,26 @@ unsigned normalize_rational_cells(unsigned num_cell, unsigned denom_cell)
         bn_neg_ip(denom);
     }
 
-    // Compute GCD and reduce
+    // The positive denominator keeps normalize_rational on its int64 path.
+    int64_t n, d;
+    if (bn_to_int64(num, &n) == 0 && bn_to_int64(denom, &d) == 0) {
+        bn_free(num);
+        bn_free(denom);
+        return normalize_rational(n, d);
+    }
+    if (bn_is_one(denom))
+        return store_fraction(num, denom);
+
     bignum *g = bn_gcd(num, denom);
     if (!g) {
         bn_free(num);
         bn_free(denom);
         show_error("rational: out of memory");
         return TOK_ERROR;
+    }
+    if (bn_is_one(g)) {
+        bn_free(g);
+        return store_fraction(num, denom);
     }
     bignum *reduced_num = bn_div(num, g, NULL);
     bignum *reduced_denom = bn_div(denom, g, NULL);

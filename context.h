@@ -304,6 +304,8 @@ unsigned normalize_rational(int64_t num, int64_t denom);
 // Normalize a rational from cell references (supports bignum
 // numerator/denominator)
 unsigned normalize_rational_cells(unsigned num_cell, unsigned denom_cell);
+// Normalize num / denom, consuming both owned bignums even on error.
+unsigned normalize_rational_bignums(bignum *num, bignum *denom);
 // The number num / denom, given in lowest terms with denom > 0. Frees both.
 unsigned store_fraction(bignum *num, bignum *denom);
 

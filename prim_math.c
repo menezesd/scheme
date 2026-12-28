@@ -998,12 +998,8 @@ static unsigned sqrt_value(unsigned arg, const char *name)
         if (sqrt_denom) {
             bn_free(num_bn);
             bn_free(denom_bn);
-            GC_GUARD;
-            unsigned root_num = store_integer(sqrt_num);
-            gc_protect(&root_num);
-            unsigned root_denom = store_integer(sqrt_denom);
-            gc_protect(&root_denom);
-            return normalize_rational_cells(root_num, root_denom);
+            // Exact roots of coprime integers are coprime.
+            return store_fraction(sqrt_num, sqrt_denom);
         }
         bn_free(sqrt_num);
         unsigned result = inexact_rational_sqrt(num_bn, denom_bn, name);
@@ -1174,23 +1170,6 @@ static void free_bignum_pair(bignum *a, bignum *b)
 {
     bn_free(a);
     bn_free(b);
-}
-
-static unsigned exact_rational_expt_result(bignum *num_power,
-                                           bignum *den_power, bool neg_exp)
-{
-    GC_GUARD;
-    unsigned result_num = store_integer(num_power);
-    gc_protect(&result_num);
-    unsigned result_den = store_integer(den_power);
-
-    if (neg_exp) {
-        unsigned temp = result_num;
-        result_num = result_den;
-        result_den = temp;
-    }
-
-    return normalize_rational_cells(result_num, result_den);
 }
 
 // MIT, and R7RS by leave, answer these exact arguments exactly: (exp 0) is 1,
@@ -1366,8 +1345,11 @@ unsigned apply_math_primitive(unsigned prim_id, unsigned argc,
                     }
                     free_bignum_pair(num_root, den_root);
 
-                    return exact_rational_expt_result(num_power, den_power,
-                                                      neg_exp);
+                    // Powers preserve coprimality. A reciprocal can move
+                    // a negative sign or a zero into the denominator.
+                    if (neg_exp)
+                        return normalize_rational_bignums(den_power, num_power);
+                    return store_fraction(num_power, den_power);
                 }
 
                 free_bignum_pair(num_root, den_root);
