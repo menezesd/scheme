@@ -498,6 +498,11 @@ typedef struct {
     // the code that raised was evaluated in. Zero until main.c has one (the C
     // test harnesses never set it).
     unsigned global_environment;
+    // The VM reads the very binding cells used by dynamic-wind. The
+    // standard library installs these once, together with its trampoline.
+    unsigned wind_stack_cell;
+    unsigned wind_thunk_cell;
+    unsigned wind_transfer;
     // The user environment (MIT's user-initial-environment): a child of
     // global_environment, made by main.c once the stdlib has loaded, that
     // the REPL, script files and interaction-environment use. A user define
@@ -619,6 +624,7 @@ enum primitive_id {
     PGCFLIP,
     PGCSTATS,
     PCALLCC,
+    PREGISTERWINDS,
     // R3RS additions
     PQUOTIENT,
     PABS,

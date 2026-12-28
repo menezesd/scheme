@@ -3502,32 +3502,33 @@
 ; itself still works.
 (define %dynamic-wind dynamic-wind)
 
-; Wrap call/cc to handle dynamic-wind. The procedure handed to proc is
-; named %continuation so that it prints as #[continuation N] (see writer.c),
-; and continuation? recognises it by that name. within-continuation leaves
-; its thunk in %within-continuation-thunk and calls the continuation with no
-; values: the thunk then runs once the continuation has wound to its own
-; dynamic state, and its values are passed on.
+; The VM passes its continuation directly to the receiver. It enters
+; this trampoline only for a wind change or a within-continuation thunk.
+; The CPS interpreter uses the same transition via a Scheme wrapper.
 (define %within-continuation-thunk #f)
+(define %wind-transfer
+  (let ((primitive-apply apply))
+    (lambda (cont winds vals)
+      (if %within-continuation-thunk
+          (let ((thunk %within-continuation-thunk))
+            (set! %within-continuation-thunk #f)
+            (do-wind *wind-stack* winds)
+            (call-with-values thunk cont))
+          (begin
+            (do-wind *wind-stack* winds)
+            (primitive-apply cont vals))))))
+(define %vm-winds? (%register-winds! %wind-transfer))
 (define call-with-current-continuation
-  ;; A continuation transfer (including a guard escape) must bypass
-  ;; a user replacement of apply even without primitive integration.
   (let ((primitive-call/cc call-with-current-continuation)
-        (primitive-apply apply))
-    (lambda (proc)
-      (let ((winds *wind-stack*))
-        (primitive-call/cc
-         (lambda (cont)
-           (proc
-            (named-lambda (%continuation . vals)
-              (if %within-continuation-thunk
-                  (let ((thunk %within-continuation-thunk))
-                    (set! %within-continuation-thunk #f)
-                    (do-wind *wind-stack* winds)
-                    (call-with-values thunk cont))
-                  (do-wind *wind-stack* winds))
-              (primitive-apply cont vals)))))))))
-
+        (transfer %wind-transfer))
+    (if %vm-winds?
+        primitive-call/cc
+        (lambda (proc)
+          (let ((winds *wind-stack*))
+            (primitive-call/cc
+             (lambda (cont)
+               (proc (named-lambda (%continuation . vals)
+                       (transfer cont winds vals))))))))))
 (define call/cc call-with-current-continuation)
 
 ;;; ============================================================================
@@ -9126,10 +9127,10 @@
         (error "Promise not yet forced:" promise))))
 
 ;;; (within-continuation k thunk) calls thunk in k's dynamic state and passes
-;;; its values to k; the call/cc wrapper does the winding (see %continuation).
+;;; its values to k; the shared wind trampoline runs the thunk after winding.
 (define (within-continuation continuation thunk)
   (guarantee continuation? continuation 'within-continuation)
-  (if (compound-procedure? continuation)
+  (if (or %vm-winds? (compound-procedure? continuation))
       (begin
         (set! %within-continuation-thunk thunk)
         (continuation))

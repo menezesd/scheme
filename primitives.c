@@ -4425,6 +4425,22 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PHASHBYIDENTITY:
         return apply_misc_primitive(prim_id, argc, argv);
 
+    case PREGISTERWINDS: {
+        if (!get_active_vm() || !ctx.global_environment || ctx.wind_transfer ||
+            !is_bytecode_closure_object(argv[0]))
+            return ctx.atom_false;
+        unsigned stack = env_find_binding_cell(intern("*wind-stack*"),
+                                                ctx.global_environment);
+        unsigned thunk = env_find_binding_cell(intern("%within-continuation-thunk"),
+                                                ctx.global_environment);
+        if (!IS_PAIR(stack) || !IS_PAIR(thunk))
+            return ctx.atom_false;
+        ctx.wind_stack_cell = stack;
+        ctx.wind_thunk_cell = thunk;
+        ctx.wind_transfer = argv[0];
+        return ctx.atom_true;
+    }
+
     // The CPS interpreter intercepts gc-flip before this dispatch (eval.c) so
     // it can pass the current environment as the collection root. The VM
     // reaches here instead, and needs no such root: gc() walks every active

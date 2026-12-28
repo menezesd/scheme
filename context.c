@@ -2105,6 +2105,7 @@ static void collect_vm_continuation_roots(vm_continuation *cont,
     }
     cont->env = collector(cont->env);
     cont->signal_handler = collector(cont->signal_handler);
+    cont->winds = collector(cont->winds);
     for (unsigned i = 0; i < fp; i++) {
         cont->frames[i].env = collector(cont->frames[i].env);
     }
@@ -4656,6 +4657,9 @@ unsigned gc(unsigned root)
     ctx.symbol_names = collect(ctx.symbol_names);
     ctx.r7rs_environment = collect(ctx.r7rs_environment);
     ctx.global_environment = collect(ctx.global_environment);
+    ctx.wind_stack_cell = collect(ctx.wind_stack_cell);
+    ctx.wind_thunk_cell = collect(ctx.wind_thunk_cell);
+    ctx.wind_transfer = collect(ctx.wind_transfer);
     ctx.user_environment = collect(ctx.user_environment);
     ctx.integrated_environment = collect(ctx.integrated_environment);
     for (int i = 0; i < BRT_COUNT; i++)
@@ -4856,6 +4860,9 @@ unsigned minor_gc(unsigned root)
     ctx.symbol_names = collect_to_old(ctx.symbol_names);
     ctx.r7rs_environment = collect_to_old(ctx.r7rs_environment);
     ctx.global_environment = collect_to_old(ctx.global_environment);
+    ctx.wind_stack_cell = collect_to_old(ctx.wind_stack_cell);
+    ctx.wind_thunk_cell = collect_to_old(ctx.wind_thunk_cell);
+    ctx.wind_transfer = collect_to_old(ctx.wind_transfer);
     ctx.user_environment = collect_to_old(ctx.user_environment);
     ctx.integrated_environment = collect_to_old(ctx.integrated_environment);
     for (int i = 0; i < BRT_COUNT; i++)

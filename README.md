@@ -418,6 +418,13 @@ ignored. MIT's 1D and 2D association tables (`make-1d-table`, `2d-put!`, ...),
 `association-procedure`, `promise-forced?`, `promise-value`,
 `make-unforced-promise` and `within-continuation` are provided too.
 
+The VM passes a continuation directly to the receiver of `call/cc`. It saves
+the dynamic-wind stack and calls a shared Scheme procedure when a transfer
+crosses wind frames or runs a `within-continuation` thunk. The interpreter
+wraps continuations in Scheme procedures. Use `continuation?` to recognize
+both representations. In the VM, `compound-procedure?` returns false for
+both `call/cc` and its continuations.
+
 ### Top-level environments
 
 As in MIT Scheme, there are two top-level environments. The standard library

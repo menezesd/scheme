@@ -313,6 +313,7 @@ const primitive_info primitive_table[PRIM_COUNT] = {
 
     // Control
     [PAPPLY] = PRIM("apply", 1, ANY, SPECIAL),
+    [PREGISTERWINDS] = PRIM("%register-winds!", 1, 1, BOOTSTRAP),
     [PCALLCC] = PRIM("call/cc", 1, 1, SPECIAL),
 
     // Misc

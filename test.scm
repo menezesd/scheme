@@ -1736,6 +1736,18 @@
             list)
           (reverse log))))
 
+(test "saved wind stack survives collection and repeated reentry"
+      '(in out in out in out)
+      (let ((again #f) (events '()))
+        (define (note tag) (set! events (cons tag events)))
+        (let ((n (dynamic-wind
+                   (lambda () (note 'in))
+                   (lambda () (call/cc (lambda (k) (set! again k) 0)))
+                   (lambda () (note 'out)))))
+          (if (< n 2)
+              (begin (gc-flip) (again (+ n 1)))
+              (reverse events)))))
+
 (test "dynamic-wind rejects circular wind stacks"
       #t
       (let ((cycle (cons (cons (lambda () #f) (lambda () #f)) '())))

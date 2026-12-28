@@ -446,6 +446,7 @@ typedef struct {
     unsigned env;      // Current environment (cell index)
     unsigned bp;       // Base pointer for stack locals
     unsigned signal_handler; // Exception handler active at capture time
+    unsigned winds; // Dynamic-wind stack at capture time
 
     // Letrec support. Several initializations can be dynamically active when
     // an initializer calls a procedure containing another letrec.

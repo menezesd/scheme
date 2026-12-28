@@ -1281,6 +1281,7 @@ static unsigned capture_continuation(vm_state *vm)
     cont->env = vm->env;
     cont->bp = vm->bp;
     cont->signal_handler = vm->signal_handler;
+    cont->winds = ctx.wind_stack_cell ? car(ctx.wind_stack_cell) : 0;
 
     // Save every active letrec frame and its current binding values. An outer
     // initializer remains active while procedures called from it run.
@@ -1455,6 +1456,31 @@ static void restore_continuation(vm_state *vm, unsigned cont_cell,
     vm->signal_handler = cont->signal_handler;
 }
 
+static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail);
+
+// A transfer between equal wind stacks needs no Scheme code. Otherwise
+// enter the shared trampoline in the same VM, so a before/after thunk can
+// capture a continuation or make another nonlocal exit.
+static bool needs_winding(unsigned k)
+{
+    if (!ctx.wind_transfer)
+        return false;
+    const vm_continuation *saved = CELL_PTR(k);
+    return saved->winds != car(ctx.wind_stack_cell) ||
+           !IS_FALSE(car(ctx.wind_thunk_cell));
+}
+
+static void wind_before_restore(vm_state *vm, unsigned k, unsigned args)
+{
+    if (!vm_reserve_stack(vm, 3))
+        return;
+    const vm_continuation *saved = CELL_PTR(k);
+    vm->stack[vm->sp++] = k;
+    vm->stack[vm->sp++] = saved->winds;
+    vm->stack[vm->sp++] = args;
+    vm_apply(vm, ctx.wind_transfer, 3, true);
+}
+
 // Invoke a VM continuation from the CPS evaluator. If the evaluator is
 // running as a callback from a VM, restore that VM in place so the callback's
 // C frame can hand control back to the normal dispatch loop. Otherwise restore
@@ -1476,6 +1502,25 @@ vm_cont_call_status vm_call_continuation(unsigned continuation, unsigned args,
     GC_GUARD;
     gc_protect(&continuation);
     gc_protect(&args);
+
+    if (needs_winding(continuation)) {
+        if (active_vm) {
+            wind_before_restore(active_vm, continuation, args);
+            if (active_vm->error)
+                return VM_CONT_CALL_ERROR;
+            active_vm->cps_continuation_transfer = true;
+            return VM_CONT_CALL_TRANSFERRED;
+        }
+        const vm_continuation *saved = CELL_PTR(continuation);
+        unsigned params = alloc_cons(args, 0);
+        gc_protect(&params);
+        params = alloc_cons(saved->winds, params);
+        params = alloc_cons(continuation, params);
+        unsigned result = vm_call_closure(ctx.wind_transfer, params);
+        if (result_out)
+            *result_out = result;
+        return result == TOK_ERROR ? VM_CONT_CALL_ERROR : VM_CONT_CALL_RETURNED;
+    }
 
     if (active_vm) {
         unsigned value = values_from_list(args);
@@ -1538,8 +1583,6 @@ static bool vm_pack_rest_args(vm_state *vm, unsigned fixed, unsigned *argc)
     *argc = fixed + 1;
     return true;
 }
-
-static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail);
 
 // Pinned singleton code object that call-with-values producer frames return
 // into: [OP_CWV_FINISH, OP_RETURN]. Running the producer in the current VM
@@ -2492,6 +2535,14 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
             return;
         }
         unsigned *argv = &vm->stack[vm->sp - argc];
+        if (needs_winding(fn)) {
+            GC_GUARD;
+            gc_protect(&fn);
+            unsigned args = make_list_from_argv(argc, argv);
+            vm->sp -= argc;
+            wind_before_restore(vm, fn, args);
+            return;
+        }
         unsigned value;
         if (argc == 1) {
             value = argv[0];
