@@ -397,12 +397,15 @@ static inline bool do_ABS(unsigned a, unsigned *out)
     return true;
 }
 
-// Walk list for as long as it is a list of modest length: the pairs passed,
-// and in *end what follows them, a pair if there are more.
-static inline unsigned short_list(unsigned list, unsigned *end)
+// Handle short lists inline. For longer lists, length and list? start
+// cycle detection at the remaining tail. Even a cycle that starts in
+// the prefix is still reachable from there.
+enum { LIST_SCAN_PREFIX = 64 };
+
+static inline unsigned list_prefix(unsigned list, unsigned limit, unsigned *end)
 {
     unsigned length = 0;
-    for (; is_pair(list) && length < 1000; list = CELL_CDR(list))
+    for (; is_pair(list) && length < limit; list = CELL_CDR(list))
         length++;
     *end = list;
     return length;
@@ -411,15 +414,22 @@ static inline unsigned short_list(unsigned list, unsigned *end)
 static inline bool do_LENGTH(unsigned a, unsigned *out)
 {
     unsigned end;
-    unsigned length = short_list(a, &end);
+    unsigned length = list_prefix(a, LIST_SCAN_PREFIX, &end);
+    if (end) {
+        unsigned rest, tail;
+        if (!pair_chain_length_and_tail(end, &rest, &tail) || tail)
+            return false; // Normal dispatch reports the error.
+        length += rest;
+    }
+    _Static_assert(2u * SEMISPACE_SIZE <= FIXNUM_MAX, "list length fits");
     *out = MAKE_FIXNUM((int32_t)length);
-    return end == 0;
+    return true;
 }
 
 static inline bool do_REVERSE(unsigned a, unsigned *out)
 {
     unsigned end;
-    unsigned length = short_list(a, &end);
+    unsigned length = list_prefix(a, 1000, &end);
     if (end != 0 || !nursery_has_room(length))
         return false;
     unsigned reversed = 0;
@@ -432,8 +442,8 @@ static inline bool do_REVERSE(unsigned a, unsigned *out)
 static inline struct answer do_LISTP(unsigned a)
 {
     unsigned end;
-    short_list(a, &end);
-    return is_pair(end) ? UNDECIDED : answer(end == 0);
+    list_prefix(a, LIST_SCAN_PREFIX, &end);
+    return answer(end == 0 || proper_list_silent(end));
 }
 
 static inline struct answer do_ZEROP(unsigned a)
