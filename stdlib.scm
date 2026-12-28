@@ -77,20 +77,23 @@
 (define (burst-string string delim allow-runs?)
   (if (not (string? string))
       (error "burst-string: expected a string" string))
-  (let ((delimiter? (cond ((char? delim) (lambda (c) (char=? c delim)))
-                          ((char-set? delim) (lambda (c) (char-in-set? c delim)))
-                          ((procedure? delim) delim)
-                          (else (%wrong-type "burst-string" delim))))
-        (n (string-length string)))
-    (let loop ((i 0) (start 0) (parts '()))
-      (define (add)
-        (if (and allow-runs? (= start i))
-            parts
-            (cons (substring string start i) parts)))
-      (cond ((= i n) (reverse (add)))
-            ((delimiter? (string-ref string i))
-             (loop (+ i 1) (+ i 1) (add)))
-            (else (loop (+ i 1) start parts))))))
+  (cond ((char? delim) (%string-split-fields string delim allow-runs? #t))
+        ((%finite-char-set? delim)
+         (%string-split-fields string (%char-set-range-index delim) allow-runs? #t))
+        (else
+         (let ((delimiter? (cond ((char-set? delim) (char-set-predicate delim))
+                                 ((procedure? delim) delim)
+                                 (else (%wrong-type "burst-string" delim))))
+               (n (string-length string)))
+           (let loop ((i 0) (start 0) (parts '()))
+             (define (add)
+               (if (and allow-runs? (= start i))
+                   parts
+                   (cons (substring string start i) parts)))
+             (cond ((= i n) (reverse (add)))
+                   ((delimiter? (string-ref string i))
+                    (loop (+ i 1) (+ i 1) (add)))
+                   (else (loop (+ i 1) start parts))))))))
 
 (define (string-search-all pattern text . args)
   (if (> (length args) 2)
@@ -4568,6 +4571,9 @@
 
 ; Index the canonical half-open ranges by reference.  No set operation
 ; changes a finite set in place, including the linear-update procedures.
+(define (%finite-char-set? obj)
+  (and (char-set? obj) (eq? (%char-set-kind obj) 'ranges)))
+
 (define (%char-set-range-index set)
   (let ((index (%record-ref set %char-set-type 2 'char-set)))
     (if (vector? index)
@@ -5523,33 +5529,34 @@
 
 ;; string-trim and friends retain characters in the optional character set.
 ;; The default retains every non-whitespace character, matching MIT Scheme.
+(define (%trim-ranges s where index skip? copier)
+  (let* ((len (string-length s))
+         (start (if (eq? where 'trailing) 0
+                    (or (%string-find-char-in-set s index 0 len #f skip?) len)))
+         (last (and (not (eq? where 'leading)) (< start len)
+                    (%string-find-char-in-set s index start len #t skip?))))
+    (copier s start (cond ((eq? where 'leading) len)
+                          (last (+ last 1))
+                          (else start)))))
+
+(define (%trim-retaining who s where maybe-set)
+  (if (and (pair? maybe-set) (pair? (cdr maybe-set)))
+      (error (string-append who ": expected at most one character set")))
+  (let ((set (if (null? maybe-set) char-set:not-whitespace (car maybe-set))))
+    (%require-char-set who set)
+    (if (eq? (%char-set-kind set) 'ranges)
+        (%trim-ranges s where (%char-set-range-index set) #f string-slice)
+        ((string-trimmer 'where where 'to-trim
+                         (lambda (ch) (not (char-in-set? ch set)))) s))))
+
 (define (string-trim s . maybe-set)
-  (if (> (length maybe-set) 1)
-      (error "string-trim: expected at most one character set"))
-  (let ((set (if (null? maybe-set) char-set:not-whitespace (car maybe-set))))
-    (%require-char-set "string-trim" set)
-    ((string-trimmer 'to-trim
-                     (lambda (ch) (not (char-in-set? ch set)))) s)))
+  (%trim-retaining "string-trim" s 'both maybe-set))
 
-;; string-trim-left - remove leading whitespace
 (define (string-trim-left s . maybe-set)
-  (if (> (length maybe-set) 1)
-      (error "string-trim-left: expected at most one character set"))
-  (let ((set (if (null? maybe-set) char-set:not-whitespace (car maybe-set))))
-    (%require-char-set "string-trim-left" set)
-    ((string-trimmer 'where 'leading
-                     'to-trim
-                     (lambda (ch) (not (char-in-set? ch set)))) s)))
+  (%trim-retaining "string-trim-left" s 'leading maybe-set))
 
-;; string-trim-right - remove trailing whitespace
 (define (string-trim-right s . maybe-set)
-  (if (> (length maybe-set) 1)
-      (error "string-trim-right: expected at most one character set"))
-  (let ((set (if (null? maybe-set) char-set:not-whitespace (car maybe-set))))
-    (%require-char-set "string-trim-right" set)
-    ((string-trimmer 'where 'trailing
-                     'to-trim
-                     (lambda (ch) (not (char-in-set? ch set)))) s)))
+  (%trim-retaining "string-trim-right" s 'trailing maybe-set))
 
 ;; string-split - split string by delimiter (default: whitespace)
 (define (string-split s . args)
@@ -5561,32 +5568,7 @@
     ; empty (otherwise invalid arguments are silently accepted).
     (if (and (pair? args) (not (char? delim)))
         (error "string-split: delimiter must be a character"))
-    (if delim
-        ;; Split by specific character
-        (let loop ((i 0) (start 0) (result '()))
-          (if (>= i (string-length s))
-              (reverse (if (> i start)
-                           (cons (substring s start i) result)
-                           result))
-              (if (char=? (string-ref s i) delim)
-                  (loop (+ i 1) (+ i 1)
-                        (if (> i start)
-                            (cons (substring s start i) result)
-                            result))
-                  (loop (+ i 1) start result))))
-        ;; Split by whitespace
-        (let loop ((i 0) (start #f) (result '()))
-          (if (>= i (string-length s))
-              (reverse (if start
-                           (cons (substring s start i) result)
-                           result))
-              (let ((c (string-ref s i)))
-                (if (char-whitespace? c)
-                    (loop (+ i 1) #f
-                          (if start
-                              (cons (substring s start i) result)
-                              result))
-                    (loop (+ i 1) (or start i) result))))))))
+    (%string-split-fields s delim #t #t)))
 
 ;;; ============================================================================
 ;;; SRFI-8: receive (binding to multiple values)
@@ -6382,53 +6364,43 @@
          (lambda (ch) (char-in-set? ch delimiter)))
         (else (error "string-splitter: unsupported delimiter" delimiter))))
 
+; Finish scanning before calling the copier, from last field to first.
+(define (%copy-fields str ranges copier)
+  (let loop ((ranges ranges) (out '()))
+    (if (null? ranges) out
+        (let ((r (car ranges)))
+          (loop (cdr ranges) (cons (copier str (car r) (cdr r)) out))))))
+
 (define (string-splitter . args)
   (check-keyword-args args '(delimiter allow-runs? copier copy?) "string-splitter")
-  (let ((delimiter (delimiter-procedure
-                     (keyword-arg args 'delimiter char-whitespace?)))
-        (allow-runs? (keyword-arg args 'allow-runs? #t))
-        (copy? (keyword-arg args 'copy? #f))
-        (copier (keyword-arg args 'copier string-slice)))
+  (let* ((spec (keyword-arg args 'delimiter char-whitespace?))
+         (delimiter (cond ((char? spec) spec)
+                          ((%finite-char-set? spec) (%char-set-range-index spec))
+                          (else (delimiter-procedure spec))))
+         (allow-runs? (keyword-arg args 'allow-runs? #t))
+         (copy? (keyword-arg args 'copy? #f))
+         (copier (keyword-arg args 'copier string-slice)))
     (if (not (boolean? allow-runs?))
         (error "string-splitter: allow-runs? must be boolean"))
     (if (not (boolean? copy?))
         (error "string-splitter: copy? must be boolean"))
     (if (not (procedure? copier))
         (error "string-splitter: copier must be a procedure"))
-    ; MIT validates an explicitly supplied copier even when copy? would
-    ; otherwise replace it with substring.
     (if copy? (set! copier substring))
-    (lambda (str)
-      (let ((len (string-length str)))
-        (let loop ((i 0) (start 0) (parts '()))
-          (cond
-            ((>= i len)
-             ;; Scan first, then apply the copier from the last segment to
-             ;; the first while constructing the result in input order.
-             (let copy-loop ((ranges (if (and allow-runs? (= start i))
-                                         parts
-                                         (cons (cons start i) parts)))
-                             (result '()))
-               (if (null? ranges)
-                   result
-                   (let ((range (car ranges)))
-                     (copy-loop (cdr ranges)
-                                (cons (copier str (car range) (cdr range))
-                                      result))))))
-            ((delimiter (string-ref str i))
-             (let skip ((j (+ i 1)))
-               (if (and allow-runs?
-                        (< j len)
-                        (delimiter (string-ref str j)))
-                   (skip (+ j 1))
-                   ;; With runs enabled, the first non-delimiter at j was
-                   ;; already tested by skip; do not call the predicate twice.
-                   (loop (if (and allow-runs? (< j len)) (+ j 1) j) j
-                         (if (and allow-runs? (= start i))
-                             parts
-                             (cons (cons start i) parts))))))
-            (else
-             (loop (+ i 1) start parts))))))))
+    (if (procedure? delimiter)
+        (lambda (str)
+          (let ((len (string-length str)))
+            (let loop ((i 0) (start 0) (parts '()))
+              (if (or (= i len) (delimiter (string-ref str i)))
+                  (let ((next (if (and allow-runs? (= start i))
+                                  parts (cons (cons start i) parts))))
+                    (if (= i len)
+                        (%copy-fields str next copier)
+                        (loop (+ i 1) (+ i 1) next)))
+                  (loop (+ i 1) start parts)))))
+        (lambda (str)
+          (let ((fields (%string-split-fields str delimiter allow-runs? copy?)))
+            (if copy? fields (%copy-fields str fields copier)))))))
 
 ;; Repeats via one string-append per remaining copy, each on a string that
 ;; has grown by one more `piece`, is O(count^2 * (string-length piece))
@@ -6542,7 +6514,10 @@
 (define (string-trimmer . args)
   (check-keyword-args args '(where to-trim copier copy?) "string-trimmer")
   (let ((where (keyword-arg args 'where 'both))
-        (to-trim (trim-procedure (keyword-arg args 'to-trim char-whitespace?)))
+        (to-trim (let ((spec (keyword-arg args 'to-trim char-whitespace?)))
+                   (if (%finite-char-set? spec)
+                       (%char-set-range-index spec)
+                       (trim-procedure spec))))
         (copy? (keyword-arg args 'copy? #f))
         (copier (keyword-arg args 'copier string-slice)))
     (if (not (or (eq? where 'leading)
@@ -6554,21 +6529,23 @@
     (if (not (procedure? copier))
         (error "string-trimmer: copier must be a procedure"))
     (if copy? (set! copier substring))
-    (lambda (str)
-      (let* ((len (string-length str))
-             (start (if (or (eq? where 'leading) (eq? where 'both))
-                        (let loop ((i 0))
-                          (if (and (< i len) (to-trim (string-ref str i)))
-                              (loop (+ i 1))
-                              i))
-                        0))
-             (end (if (or (eq? where 'trailing) (eq? where 'both))
-                      (let loop ((i (- len 1)))
-                        (if (and (>= i start) (to-trim (string-ref str i)))
-                            (loop (- i 1))
-                            (+ i 1)))
-                      len)))
-        (copier str start end)))))
+    (if (vector? to-trim)
+        (lambda (str) (%trim-ranges str where to-trim #t copier))
+        (lambda (str)
+          (let* ((len (string-length str))
+                 (start (if (or (eq? where 'leading) (eq? where 'both))
+                            (let loop ((i 0))
+                              (if (and (< i len) (to-trim (string-ref str i)))
+                                  (loop (+ i 1))
+                                  i))
+                            0))
+                 (end (if (or (eq? where 'trailing) (eq? where 'both))
+                          (let loop ((i (- len 1)))
+                            (if (and (>= i start) (to-trim (string-ref str i)))
+                                (loop (- i 1))
+                                (+ i 1)))
+                          len)))
+            (copier str start end))))))
 
 (define (string-replace str char1 char2)
   (if (not (char? char1))

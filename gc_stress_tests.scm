@@ -223,6 +223,14 @@
          (gc-flip)
          (list first (string-find-previous-char-in-set s set)
                (char-in-set? #\😀 set))))
+(check "UTF-8 field ranges and copies survive collection"
+       '(("a" "b" "c") ("a" "b" "c"))
+       (let ((s (string-slice (string-copy "xa界b😀cy") 1 6))
+             (set (char-set "界😀")))
+         (list (burst-string s set #t)
+               ((string-splitter 'delimiter set
+                                 'copier (lambda (s a b)
+                                           (gc-flip) (substring s a b))) s))))
 (check "character-set unfold retains mutable seeds across collection"
        '(#\a #\b #\c)
        (let ((seed (list 0)))

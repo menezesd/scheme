@@ -188,6 +188,12 @@ bool unicode_full_titlecase(uint32_t code, const uint32_t **mapping,
                                length);
 }
 
+bool unicode_is_whitespace(uint32_t code)
+{
+    return unicode_range_contains(unicode_whitespace_ranges,
+                                  UNICODE_WHITESPACE_RANGES_COUNT, code);
+}
+
 static bool unicode_char_predicate(unsigned prim_id, uint32_t code)
 {
     switch (prim_id) {
@@ -198,8 +204,7 @@ static bool unicode_char_predicate(unsigned prim_id, uint32_t code)
         return unicode_range_contains(unicode_decimal_ranges,
                                       UNICODE_DECIMAL_RANGES_COUNT, code);
     case PCHARWHITE:
-        return unicode_range_contains(unicode_whitespace_ranges,
-                                      UNICODE_WHITESPACE_RANGES_COUNT, code);
+        return unicode_is_whitespace(code);
     case PCHARUPPER:
         return unicode_range_contains(unicode_uppercase_ranges,
                                       UNICODE_UPPERCASE_RANGES_COUNT, code);

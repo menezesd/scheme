@@ -1106,7 +1106,8 @@ static unsigned string_length_value(unsigned str, const char *name)
 
 // The finite character-set index holds sorted, disjoint [start,end) pairs.
 // Check each pair as it is visited, without a linear pass over the index.
-static bool char_range_member(const vector_data *ranges, int ch, bool *found)
+static bool char_range_member(const vector_data *ranges, int ch, bool *found,
+                              const char *name)
 {
     unsigned lo = 0, hi = ranges->len;
     while (lo < hi) {
@@ -1115,7 +1116,7 @@ static bool char_range_member(const vector_data *ranges, int ch, bool *found)
         int64_t start, end;
         if (!IS_PAIR(range) || !exact_int64_value(CELL_CAR(range), &start) ||
             !exact_int64_value(CELL_CDR(range), &end)) {
-            show_error("%s: invalid character range", "%string-find-char-in-set");
+            show_error("%s: invalid character range", name);
             return false;
         }
         if (ch < start)
@@ -1131,7 +1132,82 @@ static bool char_range_member(const vector_data *ranges, int ch, bool *found)
     return true;
 }
 
-static unsigned string_find_char(unsigned *argv, bool in_set)
+// Copy plain substrings at byte boundaries. For slices and custom copiers
+// collect character ranges in reverse order, then let Scheme run the copier
+// after the scan, when we no longer hold the UTF-8 buffer.
+static unsigned string_split_fields(unsigned *argv)
+{
+    const char *name = "%string-split-fields";
+    const char *s = require_string_ptr(argv[0], name);
+    if (!s)
+        return TOK_ERROR;
+    const vector_data *ranges = NULL;
+    int delimiter = -1; // #f selects char-whitespace?
+    if (IS_VECTOR(argv[1])) {
+        ranges = GET_VECTOR_PTR(argv[1]);
+        if (!vector_data_well_formed(ranges)) {
+            show_error("%s: invalid range vector", name);
+            return TOK_ERROR;
+        }
+    } else if (!IS_FALSE(argv[1]) && !expect_char_value(argv[1], &delimiter, name)) {
+        return TOK_ERROR;
+    }
+    bool allow_runs = !IS_FALSE(argv[2]);
+    bool copy = !IS_FALSE(argv[3]);
+    // Primitive dispatch roots both external buffers across allocations.
+    GC_GUARD;
+    unsigned parts = 0, tail = 0, from = 0;
+    gc_protect(&parts);
+    gc_protect(&tail);
+    gc_protect(&from);
+    size_t len = scheme_utf8_byte_length(s), offset = 0;
+    size_t start_byte = 0;
+    int64_t start = 0;
+    for (int64_t i = 0;; i++) {
+        size_t end_byte = offset;
+        bool done = offset == len;
+        if (!done) {
+            int ch;
+            if (!utf8_decode_next(s, len, &offset, &ch, name))
+                return TOK_ERROR;
+            bool split;
+            if (ranges) {
+                if (!char_range_member(ranges, ch, &split, name))
+                    return TOK_ERROR;
+            } else {
+                split = delimiter < 0 ? unicode_is_whitespace((uint32_t)ch)
+                                      : ch == delimiter;
+            }
+            if (!split)
+                continue;
+        }
+        if (!allow_runs || start != i) {
+            if (copy) {
+                char *field = checked_string_copy_len(s + start_byte,
+                                                       end_byte - start_byte);
+                if (!field) {
+                    show_error("%s: out of memory", name);
+                    return TOK_ERROR;
+                }
+                unsigned value = make_string_immutable_owned(field);
+                if (value == TOK_ERROR)
+                    return TOK_ERROR;
+                list_append(&parts, &tail, value);
+            } else {
+                from = store(start);
+                unsigned to = store(i);
+                unsigned range = alloc_cons(from, to);
+                parts = alloc_cons(range, parts);
+            }
+        }
+        if (done)
+            return parts;
+        start = i + 1;
+        start_byte = offset;
+    }
+}
+
+static unsigned string_find_char(unsigned *argv, bool in_set, bool skip)
 {
     const char *name = in_set ? "%string-find-char-in-set" : "%string-find-char-ci";
     const char *s = require_string_ptr(argv[0], name);
@@ -1159,7 +1235,7 @@ static unsigned string_find_char(unsigned *argv, bool in_set)
         !expect_nonneg_int64(argv[3], &end, name) ||
         !utf8_range_offsets(s, start, end, &first, &last, name))
         return TOK_ERROR;
-    if (ranges && !ranges->len)
+    if (ranges && !ranges->len && !skip)
         return ctx.atom_false;
 
     bool backward = !IS_FALSE(argv[4]);
@@ -1177,12 +1253,12 @@ static unsigned string_find_char(unsigned *argv, bool in_set)
             return TOK_ERROR;
         bool found;
         if (ranges) {
-            if (!char_range_member(ranges, ch, &found))
+            if (!char_range_member(ranges, ch, &found, name))
                 return TOK_ERROR;
         } else {
             found = unicode_simple_foldcase((uint32_t)ch) == folded;
         }
-        if (found)
+        if (found != skip)
             return store(backward ? end - 1 : start);
         if (backward) {
             last = pos;
@@ -2160,9 +2236,11 @@ static unsigned apply_string_primitive(unsigned prim_id, unsigned argc,
     case PSTRSEARCHRANGE:
         return prim_string_search_range(argv);
     case PSTRFINDCHARCI:
-        return string_find_char(argv, false);
+        return string_find_char(argv, false, false);
     case PSTRFINDCHARSET:
-        return string_find_char(argv, true);
+        return string_find_char(argv, true, argc == 6 && !IS_FALSE(argv[5]));
+    case PSTRSPLITFIELDS:
+        return string_split_fields(argv);
     case PSTRMATCHLENGTH:
         return string_match_length(argv);
     case PSTRAFFIX:
@@ -4131,6 +4209,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PSTRSEARCHRANGE:
     case PSTRFINDCHARCI:
     case PSTRFINDCHARSET:
+    case PSTRSPLITFIELDS:
     case PSTRMATCHLENGTH:
     case PSTRAFFIX:
     case PVECRANGETOSTR:

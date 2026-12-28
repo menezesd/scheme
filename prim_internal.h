@@ -1363,6 +1363,7 @@ unsigned procedure_arity_value(unsigned proc);
 // Character operations (prim_char.c)
 unsigned apply_char_primitive(unsigned prim_id, unsigned argc,
                               unsigned *argv);
+bool unicode_is_whitespace(uint32_t code);
 uint32_t unicode_simple_foldcase(uint32_t code);
 uint32_t unicode_upcase(uint32_t code);
 uint32_t unicode_downcase(uint32_t code);

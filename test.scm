@@ -6249,6 +6249,33 @@
                       "a,,b,c")))
           (list parts (reverse seen)))))
 
+(test "UTF-8 fields preserve empty ranges and copier order"
+      '(("" "λ" "" "a" "") ((6 6) (4 5) (3 3) (1 2) (0 0)))
+      (let ((calls '()))
+        (let ((fields ((string-splitter
+                        'delimiter (char-set "😀界") 'allow-runs? #f
+                        'copier (lambda (s a b)
+                                  (set! calls (cons (list a b) calls))
+                                  (substring s a b)))
+                       "😀λ界界a😀")))
+          (list fields (reverse calls)))))
+(test "UTF-8 split fields use character and whitespace boundaries"
+      '(("λ" "界") ("a" "λ") ("" "λ" "" "") ("λ" "a") () (""))
+      (list (string-split "　λ\t界 ")
+            (string-split "😀a😀😀λ😀" #\😀)
+            (burst-string "界λ😀界" (char-set "界😀") #f)
+            ((string-splitter 'delimiter (char-set "界😀") 'copy? #t) "λ界😀a")
+            (string-split "")
+            (burst-string "" #\λ #f)))
+(test "finite-set trimming retains or removes matching characters"
+      '("😀界" "😀界λλ" "λλ😀界" "😀界" "" "abc" (3 3) (0 0))
+      (let ((keep (char-set "😀界")) (drop (char-set "λ")) (s "λλ😀界λλ"))
+        (list (string-trim s keep) (string-trim-left s keep)
+              (string-trim-right s keep) ((string-trimmer 'to-trim drop) s)
+              (string-trim s (char-set)) ((string-trimmer 'to-trim (char-set)) "abc")
+              ((string-trimmer 'to-trim drop 'copier (lambda (s a b) (list a b))) "λλλ")
+              ((string-trimmer 'where 'trailing 'to-trim drop
+                               'copier (lambda (s a b) (list a b))) "λλλ"))))
 (test "string-splitter character-set delimiter" '("a" "b" "c")
       ((string-splitter 'delimiter (char-set #\space #\tab))
        "a b\tc"))
