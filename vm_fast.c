@@ -1002,6 +1002,43 @@ ADD_DIFFERENCE: {
     ADVANCE(5);
 }
 
+// A counted loop with only an increment, an accumulation, and a test.
+// Its entire original body stays in place for the generic case and any
+// other entries. No call, guard or collection can observe the intermediate
+// sums. Round in iteration order, even when the step is constant.
+SUM_LOOP: {
+    const unsigned *add = pc + 4, *test = pc + 12;
+    unsigned i = bp[pc[2]], bound = bp[test[3]];
+    unsigned sum = bp[add[2]], step = bp[add[3]];
+    if (!FIX_BOTH(i, bound) || FIX_HIGH(i) >= FIX_HIGH(bound) ||
+        !is_flonum(sum) || !is_flonum(step)) {
+        *pc = FAST_ADD_LK;
+        goto ADD_LK;
+    }
+    SLOW_UNLESS(nursery_has_room(1));
+    double total = flonum(sum), delta = flonum(step);
+    int32_t stop = FIXNUM_VALUE(bound);
+    for (int32_t j = FIXNUM_VALUE(i); j < stop; j++)
+        total += delta;
+    bp[pc[2]] = bound;
+    bp[add[4]] = store_inexact(total);
+    pc += 12;
+    NEXT; // Run the original exit test.
+}
+
+// The generic path already favors fixnums. Try the double-only path once
+// per translation and stay generic after a type change.
+ADD_STORE_PROBE:
+    *pc = FAST_ADD_STORE_FLOAT;
+ADD_STORE_FLOAT: {
+    unsigned a = bp[pc[2]], b = bp[pc[3]];
+    if (is_flonum(a) && is_flonum(b)) {
+        SLOW_UNLESS(nursery_has_room(1));
+        bp[pc[4]] = store_inexact(flonum(a) + flonum(b));
+        ADVANCE(5);
+    }
+    *pc = FAST_ADD_STORE_LL;
+}
 ADD_STORE_LL: {
     unsigned value;
     SLOW_UNLESS(do_ADD(bp[pc[2]], bp[pc[3]], &value));

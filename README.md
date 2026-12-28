@@ -664,6 +664,8 @@ Key optimizations:
 - A fixed-arity helper such as `(lambda (f x y) (f x y))` can disappear
   when it is immediately applied to a literal lambda and its operands.
   The compiler checks that the helper forwards each argument once, in order.
+  Immediately called curried lambdas can bind both arguments at once,
+  preserving the VM's evaluation order.
 - Named `let`, `do` and `letrec` loops compiled in place, as jumps within the
   procedure around them, when the loop's name is only called in tail position
 - Code that runs more than once is translated for a threaded inner loop: the
@@ -676,7 +678,8 @@ Key optimizations:
   slots and write their sum directly to a third. Calls through a local slot
   read the procedure after evaluating the arguments. A discarded
   `vector-set!` can read a vector, index and value from slots without
-  pushing them or the result.
+  pushing them or the result. A `car` or `cdr` of a fresh `cons` can
+  select the corresponding operand directly after evaluating both.
 - During collection, suspended callers can release slots with no remaining
   reads. The collector checks up to 96 words of remaining bytecode, including
   both sides of branches. It keeps the slots if a jump can return to earlier
@@ -720,6 +723,12 @@ the final result. In a sum of two products both can stay unboxed. Each
 product rounds before the addition. These instructions
 require a straight-line sequence with stable primitive bindings. If an operand
 needs general numeric handling, the VM can resume at the original bytecode.
+
+A local addition that stores its result in a slot tries a flonum-only
+instruction. On a type mismatch the site switches to generic addition for
+the rest of that translation. A counted loop that only increments a fixnum
+index and adds a fixed flonum step can keep its total unboxed across
+iterations. It runs each addition in order and boxes the result on exit.
 
 ## Testing
 

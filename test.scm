@@ -7957,6 +7957,26 @@
         (define (right x) (cdr (cons (bump) x)))
         (list (left 1) (right 2) n)))
 
+(define (counted-sum n start delta)
+  (let loop ((i 0) (s start))
+    (if (< i n) (loop (+ i 1) (+ s delta)) (list i s))))
+(define (countdown-sum n start delta)
+  (let loop ((i n) (s start))
+    (if (= i 0) s (loop (- i 1) (+ s delta)))))
+(test "counted sums preserve both exit slots and round each addition"
+      '((0 2.0) (10 3.5) (10 0.9999999999999999) (3 2) (2 3.0))
+      (list (counted-sum 0 2.0 1.0) (counted-sum 10 1.0 0.25)
+            (counted-sum 10 0.0 0.1) (counted-sum 3 1 1/3)
+            (counted-sum 2 2.0 0.5)))
+(test "local addition falls back on a type change"
+      '(3.5 3.5 7 3/2 1.5)
+      (list (countdown-sum 10 1.0 0.25) (countdown-sum 10 1.0 0.25)
+            (countdown-sum 3 1 2) (countdown-sum 3 0 1/2)
+            (countdown-sum 3 0.0 0.5)))
+(test "loop step depending on the index is not invariant" 10.0
+      (let loop ((i 0) (s 0.0))
+        (if (= i 5) s (loop (+ i 1) (+ s i)))))
+
 (define (add-steps n x d)
   (let loop ((i 0) (x x))
     (if (= i n) x (loop (+ i 1) (+ x d)))))

@@ -72,6 +72,9 @@
     X(PRODUCT_ADD) /* (slot * slot) + slot */                                  \
     X(ADD_PRODUCT) /* stack top + (slot * slot) */                             \
     X(ADD_DIFFERENCE) /* (slot - slot) + slot */                               \
+    X(ADD_STORE_PROBE) /* same layout as ADD_STORE_LL */                       \
+    X(SUM_LOOP)      /* ADD_LK and its counted loop body */                    \
+    X(ADD_STORE_FLOAT) /* same layout as ADD_STORE_LL */                       \
     X(ADD_STORE_LL) /* two operands, destination slot */                       \
     X(ADD_STORE_LK) /* two operands, destination slot */                       \
     X(STORE_S)          /* slot: pop into it */                                \

@@ -662,7 +662,7 @@ static void emit_binary(struct translator *t, unsigned op, unsigned ip,
     if (next && (form == LL || form == LK) && op == FAST_ADD_SS &&
         *next < t->code->code_len && !t->is_target[*next] &&
         t->code->code[*next] == OP_LOCAL_SET_VOID) {
-        emit2(t, form == LL ? FAST_ADD_STORE_LL : FAST_ADD_STORE_LK,
+        emit2(t, form == LL ? FAST_ADD_STORE_PROBE : FAST_ADD_STORE_LK,
               ip, operands[0], operands[1]);
         put(t, t->code->code[*next + 1]);
         *next += instruction_size(OP_LOCAL_SET_VOID);
@@ -1210,6 +1210,27 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
     return next;
 }
 
+// A back edge around exactly ADD_LK, ADD_STORE_LL, STORE_S and the
+// comparison. The two updates must be independent, with invariant limit
+// and step. The comparison must repeat on i < limit or i != limit.
+static void note_sum_loop(unsigned *out, const struct fixup *f)
+{
+    unsigned start = out[f->target];
+    if (f->from < start || f->from - start != 12)
+        return;
+    unsigned *inc = out + start, *add = inc + 4, *store = add + 5;
+    unsigned *test = out + f->from;
+    if (!((*test == FAST_LT_BRANCH_LL && f->word == f->from + 4) ||
+          (*test == FAST_NUMEQ_BRANCH_LL && f->word == f->from + 5)) ||
+        *inc != FAST_ADD_LK || inc[3] != MAKE_FIXNUM(1) ||
+        *add != FAST_ADD_STORE_PROBE || *store != FAST_STORE_S)
+        return;
+    unsigned i = inc[2], sum = add[2], step = add[3], limit = test[3];
+    if (i == store[2] && i == test[2] && sum == add[4] &&
+        i != sum && i != step && i != limit && sum != step && sum != limit)
+        *inc = FAST_SUM_LOOP;
+}
+
 static void emit_all(struct translator *t)
 {
     const code_object *code = t->code;
@@ -1239,6 +1260,7 @@ static void emit_all(struct translator *t)
         if (!t->out[f->target])
             t->failed = true;
         t->out[f->word] = t->out[f->target] - f->from;
+        note_sum_loop(t->out, f);
     }
 }
 
