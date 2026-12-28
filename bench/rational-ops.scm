@@ -1,0 +1,13 @@
+; Unreduced products exceed int64, but their reduced results fit.
+(define (products a b c)
+  (let loop ((i 50000) (x 0) (y 0))
+    (if (= i 0)
+        (list x y)
+        (loop (- i 1) (* a b) (/ a c)))))
+(write (products 5000000003/5000000009 5000000009/7 -5000000003/11))
+(newline)
+(define (conversions x)
+  (let loop ((i 30000) (y 0))
+    (if (= i 0) y (loop (- i 1) (exact x)))))
+(write (conversions 1.25e-60))
+(newline)

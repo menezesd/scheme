@@ -4692,6 +4692,16 @@
 (test "floor-remainder positive" 1 (floor-remainder 10 3))
 (test "floor-quotient negative" -4 (floor-quotient -10 3))
 (test "floor-remainder negative" 2 (floor-remainder -10 3))
+(test "cross-cancel overflowing fraction products and quotients"
+      '(5000000003/7 -11/5000000009 1 0)
+      (let ((a 5000000003/5000000009))
+        (list (* a 5000000009/7) (/ a -5000000003/11)
+              (/ -9223372036854775808/3 -9223372036854775808/3)
+              (* a 0 5000000009/7))))
+(test "exact conversion keeps a large power-of-two denominator"
+      (list -1 (expt 2 100))
+      (let ((x (exact (expt -2.0 -100))))
+        (list (numerator (- x)) (denominator x))))
 (test "exact rational rounding at machine limits and ties"
       '((-3074457345618258603 -3074457345618258602 -3074457345618258602 -3074457345618258603)
         (-2 -1 -1 -1) (0 1 0 0) (0 1 0 1) (-1 0 0 0) (-1 0 0 -1)

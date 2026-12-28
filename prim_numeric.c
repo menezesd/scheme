@@ -400,6 +400,8 @@ static bool divide_out(bignum **x, const bignum *divisor)
 // Divide *x and *y by their greatest common divisor.
 static bool cancel(bignum **x, bignum **y)
 {
+    if (bn_is_one(*x) || bn_is_one(*y))
+        return true;
     bignum *divisor = bn_gcd(*x, *y);
     bool ok = divisor && divide_out(x, divisor) && divide_out(y, divisor);
     bn_free(divisor);
@@ -447,6 +449,20 @@ static void fraction_invert(fraction *x)
     }
 }
 
+// Only pay for cross-cancellation if the unreduced products overflow.
+// A common factor of 2^63 is outside the signed division range.
+static bool cancel_words(int64_t *a, int64_t *b)
+{
+    uint64_t g = limb_gcd(safe_abs(*a), safe_abs(*b));
+    if (g > INT64_MAX)
+        return false;
+    if (g > 1) {
+        *a /= (int64_t)g;
+        *b /= (int64_t)g;
+    }
+    return true;
+}
+
 // The same operation on fractions of machine words. False if a word does not
 // hold everything, or the answer is an error.
 static bool fold_small_fractions(unsigned argc, unsigned *argv, fraction_op op,
@@ -472,8 +488,19 @@ static bool fold_small_fractions(unsigned argc, unsigned *argv, fraction_op op,
                 n = d;
                 d = swapped;
             }
-            if (d == 0 || __builtin_mul_overflow(*num, n, num))
+            if (!d)
                 return false;
+            int64_t top, bottom;
+            if (__builtin_mul_overflow(*num, n, &top) ||
+                __builtin_mul_overflow(*denom, d, &bottom)) {
+                if (!cancel_words(num, &d) || !cancel_words(&n, denom) ||
+                    __builtin_mul_overflow(*num, n, &top) ||
+                    __builtin_mul_overflow(*denom, d, &bottom))
+                    return false;
+            }
+            *num = top;
+            *denom = bottom;
+            continue;
         }
         if (__builtin_mul_overflow(*denom, d, denom))
             return false;

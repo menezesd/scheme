@@ -238,20 +238,19 @@ unsigned prim_inexact_to_exact(unsigned x)
             int64_t denom = (int64_t)denom_u;
             return normalize_rational(num, denom);
         } else {
-            // Large denominator - use bignums
-            GC_GUARD;
-            unsigned numer = store(num);
-            gc_protect(&numer);
+            // The odd numerator and power-of-two denominator are coprime.
+            bignum *numer = bn_from_int(num);
             bignum *denom_bn = bn_from_int(1);
             bignum *shifted =
                 denom_bn ? bn_lshift(denom_bn, (int)denom_exp) : NULL;
             bn_free(denom_bn);
-            if (!shifted) {
+            if (!numer || !shifted) {
+                bn_free(numer);
+                bn_free(shifted);
                 show_error("inexact->exact: out of memory");
                 return TOK_ERROR;
             }
-            unsigned denom = store_integer(shifted);
-            return normalize_rational_cells(numer, denom);
+            return store_fraction(numer, shifted);
         }
     }
 }
