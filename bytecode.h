@@ -302,6 +302,9 @@ typedef struct code_object {
     bool has_rest;     // True if has rest parameter
     unsigned optional_max_plus_one; // 0 if unbounded or no optional formals
     bool use_locals;   // True if params are stack locals (not in env)
+    // Prefix of the activation occupied by ordinary compiler-assigned slots
+    // (parameters and let bindings). Zero if it cannot be pruned at GC.
+    unsigned char local_count;
 
     // Tail recursion modulo a constructor. Read by RETURN_LOCALS, which has
     // to finish the accumulator - a flag on the existing return rather than

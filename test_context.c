@@ -7227,6 +7227,42 @@ TEST(vm_continuation_capture_copies_after_gc)
     PASS();
 }
 
+TEST(gc_prunes_only_dead_suspended_slots)
+{
+    code_object *code = code_new();
+    ASSERT(code != NULL);
+    // Verify this code, then simulate a caller suspended at the first load.
+    // The final jump leaves the suffix when its target precedes that load.
+    const unsigned words[] = {OP_HALT, OP_LOCAL_GET0, OP_LOCAL_SET, 1,
+                              OP_LOCAL_GET, 4, OP_JUMP, 1};
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); i++)
+        code_emit(code, words[i]);
+    code->use_locals = true;
+    code->local_count = 5;
+    vm_state vm;
+    vm_init(&vm);
+    vm_run(&vm, code, 0);
+    ASSERT(code->verified);
+    vm.fp = 1;
+    vm.frames[0] = (vm_frame){.code = code, .ip = 1, .bp = 1, .sp = 7};
+    vm.sp = 8;
+    test_gc_collector_from = store(41);
+    test_gc_collector_to = store(42);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        for (unsigned i = 0; i < vm.sp; i++)
+            vm.stack[i] = test_gc_collector_from;
+        gc_update_vm_roots_minor(&vm, test_gc_forward_one);
+        for (unsigned i = 0; i < vm.sp; i++) {
+            bool dead = pass == 0 && (i == 3 || i == 4);
+            ASSERT_EQ(vm.stack[i], dead ? 0 : test_gc_collector_to);
+        }
+        code->code[7] = 0;
+    }
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(gc_updates_vm_signal_handler_root)
 {
     vm_state vm = {0};
@@ -9592,6 +9628,7 @@ int main(void)
     RUN_TEST(gc_updates_vm_continuation_letrec_roots);
     RUN_TEST(gc_ignores_malformed_vm_continuation_arrays);
     RUN_TEST(vm_continuation_capture_copies_after_gc);
+    RUN_TEST(gc_prunes_only_dead_suspended_slots);
     RUN_TEST(gc_updates_vm_signal_handler_root);
     RUN_TEST(vm_continuation_restores_signal_handler);
     RUN_TEST(vm_continuation_invocation_roots_the_target_during_value_allocation);

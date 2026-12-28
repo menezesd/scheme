@@ -7875,6 +7875,29 @@
       ((lambda (f x y) (set! f -) (f x y))
        (lambda (x y) (+ x y)) 7 2))
 
+(define (collect-and-return x) (gc-flip) x)
+(define (resume-branch a b choose)
+  (if (collect-and-return choose) a b))
+(test "suspended callers keep either branch and loop-carried values"
+      '((a) (b) (1 2 3))
+      (list (resume-branch (list 'a) (list 'b) #t)
+            (resume-branch (list 'a) (list 'b) #f)
+            (let loop ((n 3) (xs '()))
+              (if (zero? n) xs
+                  (let ((ys (cons n xs)))
+                    (collect-and-return n)
+                    (loop (- n 1) ys))))))
+(test "a saved caller survives collection and continuation reentry"
+      '(second (live))
+      (let ((again #f))
+        (define (pause)
+          (call/cc (lambda (k) (set! again k) 'first)))
+        (define (caller x) (list (pause) x))
+        (let ((answer (caller (list 'live))))
+          (if (eq? (car answer) 'first)
+              (begin (gc-flip) (again 'second))
+              answer))))
+
 (define (add-product a b c) (+ a (* b c)))
 (define (add-difference a b c) (+ (- a b) c))
 ;; A single fused multiply-add would give -2^-54 for the first case.

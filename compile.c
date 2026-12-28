@@ -4219,6 +4219,10 @@ static compile_result compile_lambda(unsigned expr, compile_ctx *cctx)
     }
 
     if (lambda_cctx->code->use_locals) {
+        // TRMC has implicit accumulator reads interleaved with the locals.
+        if (lambda_cctx->code->trmc_mode == TRMC_MODE_NONE)
+            lambda_cctx->code->local_count =
+                lambda_cctx->let_slots ? lambda_cctx->let_slot_max : local_slots;
         emit2(lambda_cctx, OP_RETURN_LOCALS, lambda_cctx->num_locals);
     } else {
         emit(lambda_cctx, OP_RETURN);

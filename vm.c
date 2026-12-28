@@ -4227,11 +4227,58 @@ unsigned vm_run(vm_state *vm, code_object *code, unsigned env)
 // GC Integration
 // ============================================================================
 
+// A suspended caller resumes at a known instruction with its operands
+// above the locals. Before tracing, release locals that cannot be read
+// again. Do not touch the running activation (it may be mid-instruction),
+// saved continuation copies, or the implicit slots of TRMC procedures.
+static void clear_dead_locals(vm_state *vm)
+{
+    for (unsigned i = 0; i < vm->fp; i++) {
+        const vm_frame *f = &vm->frames[i];
+        const code_object *code = f->code;
+        // Bound the work per frame even for very large procedures.
+        enum { MAX_SUFFIX_WORDS = 96 };
+        if (!code || !code->local_count || code->local_count > 64 ||
+            !vm_instruction_starts_at(code, f->ip) ||
+            code->code_len - f->ip > MAX_SUFFIX_WORDS ||
+            f->bp >= f->sp || f->sp > vm->sp ||
+            code->local_count > f->sp - f->bp)
+            continue;
+        unsigned slots = code->local_count;
+
+        // Conservative union over the remaining bytecode, including both
+        // sides of branches and primitive guards. A back edge out of the
+        // suffix invalidates the proof. LOCAL_SET reads the previous value.
+        uint64_t live = 0;
+        for (unsigned ip = f->ip; ip < code->code_len;) {
+            unsigned op = code->code[ip];
+            if (is_jump_opcode(op) && code->code[ip + 1] < f->ip) {
+                live = UINT64_MAX;
+                break;
+            }
+            unsigned slot;
+            if (op == OP_LOCAL_GET || op == OP_LOCAL_SET)
+                slot = code->code[ip + 1];
+            else if (op >= OP_LOCAL_GET0 && op <= OP_LOCAL_GET3)
+                slot = op - OP_LOCAL_GET0;
+            else
+                slot = slots;
+            if (slot < slots)
+                live |= UINT64_C(1) << slot;
+            ip += instruction_size(op);
+        }
+        for (unsigned j = 0; j < slots; j++)
+            if (!(live & (UINT64_C(1) << j)))
+                vm->stack[f->bp + j] = 0;
+    }
+}
+
 void gc_update_vm_roots(vm_state *vm)
 {
     if (!vm)
         return;
 
+    clear_dead_locals(vm);
     // Update stack values
     for (unsigned i = 0; i < vm->sp; i++) {
         vm->stack[i] = collect(vm->stack[i]);
@@ -4258,6 +4305,7 @@ void gc_update_vm_roots_minor(vm_state *vm, unsigned (*collector)(unsigned))
     if (!vm)
         return;
 
+    clear_dead_locals(vm);
     // Update stack values
     for (unsigned i = 0; i < vm->sp; i++) {
         vm->stack[i] = collector(vm->stack[i]);

@@ -661,6 +661,9 @@ Key optimizations:
 - A single local lambda binding used only in a direct call can become
   an immediate lambda application. The operands must be atomic expressions
   independent of the binding. This keeps free variables in their original scope.
+- A fixed-arity helper such as `(lambda (f x y) (f x y))` can disappear
+  when it is immediately applied to a literal lambda and its operands.
+  The compiler checks that the helper forwards each argument once, in order.
 - Named `let`, `do` and `letrec` loops compiled in place, as jumps within the
   procedure around them, when the loop's name is only called in tail position
 - Code that runs more than once is translated for a threaded inner loop: the
@@ -671,7 +674,13 @@ Key optimizations:
 - The threaded loop uses computed jumps on GCC and Clang. Local slots act as
   registers for common operations. For example, a loop update can read two
   slots and write their sum directly to a third. Calls through a local slot
-  read the procedure after evaluating the arguments.
+  read the procedure after evaluating the arguments. A discarded
+  `vector-set!` can read a vector, index and value from slots without
+  pushing them or the result.
+- During collection, suspended callers can release slots with no remaining
+  reads. The collector checks up to 96 words of remaining bytecode, including
+  both sides of branches. It keeps the slots if a jump can return to earlier
+  code, and skips active frames and procedures with implicit accumulators.
 - Tail call optimization via dedicated TAILCALL opcode, and loops for
   recursion in tail position modulo `cons`/`append`
 
@@ -707,7 +716,8 @@ cells for 0 through 255. Larger exact integers use integer or bignum cells.
 
 A flonum lives in a cell. The threaded loop can keep a single-use product
 or difference in a C double through the following addition, allocating only
-the final result. The product rounds before the addition. These instructions
+the final result. In a sum of two products both can stay unboxed. Each
+product rounds before the addition. These instructions
 require a straight-line sequence with stable primitive bindings. If an operand
 needs general numeric handling, the VM can resume at the original bytecode.
 
@@ -750,6 +760,7 @@ make bench
 bench/run.py -n 5 --median --spread --timeout 60 fib sort
 python3 -m unittest bench.test_run              # test the runner without building Vesper
 bench/run.py --against ../old/vesper fib sort  # compare two builds
+bench/run.py --stats --median vectors products forward liveness
 bench/run.py --mit                             # and with MIT's interpreter
 bench/run.py --against ../old/vesper hash-pop unicode-scan vector-sort
 bench/run.py --against ../old/vesper duplicates list-sets unicode-index
