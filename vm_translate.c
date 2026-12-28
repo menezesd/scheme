@@ -589,7 +589,7 @@ static void emit_unary(struct translator *t, unsigned op, unsigned ip,
 
 // An instruction with two. op is its SS form, followed by the others.
 static void emit_binary(struct translator *t, unsigned op, unsigned ip,
-                        struct branch b)
+                        struct branch b, unsigned *next)
 {
     enum { SS, SL, SK, LL, LK };
     unsigned form = SS;
@@ -607,6 +607,17 @@ static void emit_binary(struct translator *t, unsigned op, unsigned ip,
         }
     }
     flush_but(t, 0);
+    // Arithmetic can write a loop update straight into its destination.
+    // All earlier reads (including pending parallel updates) have run.
+    if (next && (form == LL || form == LK) && op == FAST_ADD_SS &&
+        *next < t->code->code_len && !t->is_target[*next] &&
+        t->code->code[*next] == OP_LOCAL_SET_VOID) {
+        emit2(t, form == LL ? FAST_ADD_STORE_LL : FAST_ADD_STORE_LK,
+              ip, operands[0], operands[1]);
+        put(t, t->code->code[*next + 1]);
+        *next += instruction_size(OP_LOCAL_SET_VOID);
+        return;
+    }
     unsigned start = begin(t, op + form, ip);
     put(t, operands[0]);
     put(t, operands[1]);
@@ -629,7 +640,7 @@ static void emit_compare(struct translator *t, unsigned op, unsigned ip,
 {
     struct branch b = branch_on_value(t, next);
     emit_binary(t, b.taken ? op + (FAST_LT_BRANCH_SS - FAST_LT_SS) : op, ip,
-                b);
+                b, NULL);
 }
 
 // A jump to target if the condition holds for the value on top, else on.
@@ -707,7 +718,7 @@ static bool emit_primitive_op(struct translator *t, unsigned prim_id,
         break;
 #define BINARY(name)                                                           \
     case P##name:                                                              \
-        emit_binary(t, FAST_##name##_SS, ip, NO_BRANCH);                       \
+        emit_binary(t, FAST_##name##_SS, ip, NO_BRANCH, NULL);                 \
         break;
 #define TEST(name)                                                             \
     case P##name:                                                              \
@@ -1011,7 +1022,7 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
 #define JUMPIFNOT(name)                                                        \
     case OP_##name##_JUMPIFNOT:                                                \
         emit_binary(t, FAST_##name##_BRANCH_SS, ip,                            \
-                    (struct branch){true, next, instruction[1]});              \
+                    (struct branch){true, next, instruction[1]}, NULL);        \
         break;
     JUMPIFNOT(LT)
     JUMPIFNOT(GT)
@@ -1026,7 +1037,7 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
         break;
 #define BINARY(name)                                                           \
     case OP_##name:                                                            \
-        emit_binary(t, FAST_##name##_SS, ip, NO_BRANCH);                       \
+        emit_binary(t, FAST_##name##_SS, ip, NO_BRANCH, &next);                \
         break;
 #define TEST(name)                                                             \
     case OP_##name:                                                            \
@@ -1051,7 +1062,7 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
         // push of x if that was held back, else for this.
         hold_back(t, (struct pending){PENDING_IMMEDIATE, MAKE_FIXNUM(1), ip});
         emit_binary(t, op == OP_ADD1 ? FAST_ADD_SS : FAST_SUB_SS, ip,
-                    NO_BRANCH);
+                    NO_BRANCH, &next);
         break;
 
     case OP_LIST1:

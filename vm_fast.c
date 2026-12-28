@@ -930,6 +930,20 @@ DUP:
     sp++;
     ADVANCE(2);
 
+ADD_STORE_LL: {
+    unsigned value;
+    SLOW_UNLESS(do_ADD(bp[pc[2]], bp[pc[3]], &value));
+    bp[pc[4]] = value;
+    ADVANCE(5);
+}
+
+ADD_STORE_LK: {
+    unsigned value;
+    SLOW_UNLESS(do_ADD(bp[pc[2]], pc[3], &value));
+    bp[pc[4]] = value;
+    ADVANCE(5);
+}
+
 STORE_S:
     bp[pc[2]] = *--sp;
     ADVANCE(3);

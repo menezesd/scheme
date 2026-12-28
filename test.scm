@@ -7848,6 +7848,14 @@
 (test "letrec* beside a let" 9 (ls-letrec* 3))
 (define (ls-rest n)
   ((lambda args (let ((len (length args))) (list len args))) n (+ n 1)))
+(define (add-steps n x d)
+  (let loop ((i 0) (x x))
+    (if (= i n) x (loop (+ i 1) (+ x d)))))
+(test "local additions keep their operands on numeric fallback"
+      '(1000/3 1501.5 9223372036854785800)
+      (list (add-steps 1000 0 1/3) (add-steps 1000 1.5 1.5)
+            (add-steps 1000 9223372036854775800 10)))
+
 (define (local-twice f x) (f (f x)))
 (define (local-fifth a b c d f) (f a b c d))
 (test "local calls handle closures, primitives and rest arguments"
