@@ -36,6 +36,7 @@ typedef struct {
 bignum *bn_new(void);
 bignum *bn_from_int(int64_t val);
 bignum *bn_from_uint(uint64_t val);
+bignum *bn_from_string_len(const char *str, size_t len, int base);
 bignum *bn_from_string(const char *str, int base);
 // From len little-endian limbs (leading zero limbs allowed); sign as above
 bignum *bn_from_limbs(const limb_t *limbs, size_t len, int sign);

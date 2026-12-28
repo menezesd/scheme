@@ -952,6 +952,24 @@ static bool prefix_exactness(int c, reader_exactness *exactness)
     }
 }
 
+// Every signed decimal with at most 18 digits fits in int64_t.
+static bool small_decimal_integer(const char *s, size_t len, int64_t *out)
+{
+    if (!len)
+        return false;
+    size_t i = *s == '+' || *s == '-';
+    if (i == len || len - i > 18)
+        return false;
+    int64_t n = 0;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+        n = n * 10 + (s[i] - '0');
+    }
+    *out = *s == '-' ? -n : n;
+    return true;
+}
+
 static bignum *reader_pow10(uint64_t exp)
 {
     bignum *ten = bn_from_int(10);
@@ -966,45 +984,23 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
 {
     *handled = false;
     const char *p = s;
-    bool neg = false;
-    if (*p == '+' || *p == '-') {
-        neg = *p == '-';
+    if (*p == '+' || *p == '-')
         p++;
-    }
 
-    size_t input_len = strlen(p);
-    if (input_len > SIZE_MAX - 2) {
-        show_error("exact decimal literal: too large");
-        return TOK_ERROR;
-    }
-    size_t digits_cap = input_len + 2;
-    char *digits = checked_malloc_size(digits_cap);
-    if (!digits) {
-        show_error("exact decimal literal: out of memory");
-        return TOK_ERROR;
-    }
-    size_t digits_len = 0;
-    bool saw_digit = false;
-    bool saw_decimal_syntax = false;
-    int64_t frac_digits = 0;
-
-    while (isdigit((unsigned char)*p)) {
-        digits[digits_len++] = *p++;
-        saw_digit = true;
-    }
+    const char *whole = p;
+    while (isdigit((unsigned char)*p))
+        p++;
+    const char *dot = p;
     if (*p == '.') {
-        saw_decimal_syntax = true;
         p++;
-        while (isdigit((unsigned char)*p)) {
-            digits[digits_len++] = *p++;
-            saw_digit = true;
-            frac_digits++;
-        }
+        while (isdigit((unsigned char)*p))
+            p++;
     }
-    if (!saw_digit) {
-        free(digits);
+    const char *fraction = dot + (*dot == '.');
+    int64_t frac_digits = p - fraction;
+    if (whole == dot && !frac_digits)
         return ctx.atom_false;
-    }
+    bool saw_decimal_syntax = *dot == '.';
 
     int64_t exponent = 0;
     if (decimal_exponent_marker(*p)) {
@@ -1015,13 +1011,10 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
             exp_neg = *p == '-';
             p++;
         }
-        if (!isdigit((unsigned char)*p)) {
-            free(digits);
+        if (!isdigit((unsigned char)*p))
             return ctx.atom_false;
-        }
         while (isdigit((unsigned char)*p)) {
             if (exponent > (INT64_MAX - 9) / 10) {
-                free(digits);
                 show_error("exact decimal literal: exponent too large");
                 return TOK_ERROR;
             }
@@ -1031,50 +1024,58 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
         // exhaust memory would burn CPU and RSS before failing. 1e6 digits is
         // far beyond any legitimate exact literal.
         if (exponent > 1000000) {
-            free(digits);
             show_error("exact decimal literal: exponent too large");
             return TOK_ERROR;
         }
         if (exp_neg)
             exponent = -exponent;
     }
-    if (*p != '\0') {
-        free(digits);
+    if (*p != '\0' || !saw_decimal_syntax)
         return ctx.atom_false;
-    }
-    if (!saw_decimal_syntax) {
-        free(digits);
-        return ctx.atom_false;
-    }
     *handled = true;
 
-    digits[digits_len] = '\0';
-    char *num_str = checked_malloc_size(digits_len + 2);
-    if (!num_str) {
-        free(digits);
+    int64_t scale;
+    if (__builtin_sub_overflow(frac_digits, exponent, &scale)) {
+        show_error("exact decimal literal: exponent too large");
+        return TOK_ERROR;
+    }
+
+    // Keep the sign and concatenate only the mantissa digits.
+    size_t prefix = (size_t)(dot - s);
+    size_t len = prefix + (size_t)frac_digits;
+    char local[64];
+    char *digits = len <= sizeof(local) ? local : checked_malloc_size(len);
+    if (!digits) {
         show_error("exact decimal literal: out of memory");
         return TOK_ERROR;
     }
-    size_t offset = 0;
-    if (neg)
-        num_str[offset++] = '-';
-    memcpy(num_str + offset, digits, digits_len + 1);
-    free(digits);
+    memcpy(digits, s, prefix);
+    memcpy(digits + prefix, fraction, (size_t)frac_digits);
 
-    bignum *num = bn_from_string(num_str, 10);
-    free(num_str);
+    int64_t small;
+    if (digits == local && scale >= -18 && scale <= 18 &&
+        small_decimal_integer(digits, len, &small)) {
+        int64_t factor = 1;
+        for (int64_t i = 0; i < (scale < 0 ? -scale : scale); i++)
+            factor *= 10;
+        if (scale > 0)
+            return normalize_rational(small, factor);
+        int64_t scaled;
+        if (!__builtin_mul_overflow(small, factor, &scaled))
+            return store(scaled);
+    }
+
+    bignum *num = bn_from_string_len(digits, len, 10);
+    if (digits != local)
+        free(digits);
     if (!num) {
         show_error("invalid exact decimal literal");
         return TOK_ERROR;
     }
 
-    int64_t scale;
-    if (__builtin_sub_overflow(frac_digits, exponent, &scale)) {
-        bn_free(num);
-        show_error("exact decimal literal: exponent too large");
-        return TOK_ERROR;
-    }
-    if (scale <= 0) {
+    if (scale == 0 || bn_is_zero(num))
+        return store_integer(num);
+    if (scale < 0) {
         // Avoid undefined signed negation when scale is INT64_MIN.  The
         // two-step form represents its magnitude exactly in uint64_t.
         uint64_t mul_exp = (uint64_t)(-(scale + 1)) + 1;
@@ -1107,23 +1108,24 @@ unsigned read_exact_decimal_number(const char *s, bool *handled)
     return normalize_rational_cells(num_cell, den_cell);
 }
 
-static unsigned parse_radix_real(const char *s, int radix)
+static unsigned parse_radix_real(const char *s, size_t len, int radix,
+                                 const char *slash)
 {
-    const char *slash = strchr(s, '/');
     if (!slash) {
-        bignum *value = bn_from_string(s, radix);
+        bignum *value = bn_from_string_len(s, len, radix);
         return value ? store_integer(value) : ctx.atom_false;
     }
-    if (slash[1] == '+' || slash[1] == '-')
+    const size_t den_len = len - (size_t)(slash + 1 - s);
+    if (!den_len || slash[1] == '+' || slash[1] == '-')
         return ctx.atom_false;
-    char *numerator_text = checked_string_copy_len(s, (size_t)(slash - s));
-    if (!numerator_text) {
-        show_error("numeric literal: out of memory");
-        return TOK_ERROR;
-    }
-    bignum *num = bn_from_string(numerator_text, radix);
-    free(numerator_text);
-    bignum *den = num ? bn_from_string(slash + 1, radix) : NULL;
+    size_t num_len = (size_t)(slash - s);
+    int64_t n, d;
+    if (radix == 10 && small_decimal_integer(s, num_len, &n) &&
+        small_decimal_integer(slash + 1, den_len, &d))
+        return d ? normalize_rational(n, d) : ctx.atom_false;
+
+    bignum *num = bn_from_string_len(s, num_len, radix);
+    bignum *den = num ? bn_from_string_len(slash + 1, den_len, radix) : NULL;
     if (!num || !den || bn_is_zero(den)) {
         bn_free(num);
         bn_free(den);
@@ -1138,13 +1140,13 @@ static unsigned parse_radix_real(const char *s, int radix)
 
 // +inf.0, -inf.0, +nan.0 or -nan.0 (any case), spelled the same in every
 // radix.
-static bool parse_infinity_or_nan(const char *s, double *value)
+static bool parse_infinity_or_nan(const char *s, size_t len, double *value)
 {
-    if (*s != '+' && *s != '-')
+    if (len != 6 || (*s != '+' && *s != '-'))
         return false;
-    if (strcasecmp(s + 1, "inf.0") == 0)
+    if (strncasecmp(s + 1, "inf.0", 5) == 0)
         *value = *s == '-' ? -HUGE_VAL : HUGE_VAL;
-    else if (strcasecmp(s + 1, "nan.0") == 0)
+    else if (strncasecmp(s + 1, "nan.0", 5) == 0)
         *value = (double)NAN;
     else
         return false;
@@ -1154,9 +1156,6 @@ static bool parse_infinity_or_nan(const char *s, double *value)
 // A decimal integer or inexact decimal (no '/' or imaginary suffix), or #f.
 static unsigned parse_decimal_real(const char *s)
 {
-    double special;
-    if (parse_infinity_or_nan(s, &special))
-        return store_inexact(special);
     const char *digits = s + (*s == '+' || *s == '-');
     if (*digits && digits[strspn(digits, "0123456789")] == '\0') {
         errno = 0;
@@ -1176,39 +1175,21 @@ static unsigned parse_decimal_real(const char *s)
     if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X'))
         return ctx.atom_false;
 
-    // Scheme's precision markers all select binary64 here. Keep ordinary
-    // decimals allocation-free and only rewrite the non-C spellings.
-    char *copy = NULL;
-    const char *marker = strpbrk(s, "sSfFdDlL");
-    if (marker) {
-        copy = checked_string_copy(s);
-        if (!copy) {
-            show_error("numeric literal: out of memory");
-            return TOK_ERROR;
-        }
-        copy[marker - s] = 'e';
-        s = copy;
-    }
     char *end;
     double value = strtod(s, &end);
-    bool complete = *end == '\0';
-    free(copy);
-    return complete ? store_inexact(value) : ctx.atom_false;
+    return *end == '\0' ? store_inexact(value) : ctx.atom_false;
 }
 
-static unsigned parse_real_digits(const char *s, int radix,
-                                  reader_exactness exactness)
+static unsigned parse_real_digits(const char *s, size_t len, int radix,
+                                  reader_exactness exactness, const char *slash)
 {
-    size_t len = strlen(s);
-    // A component must be real. Below radix 19, 'i' cannot be a digit and
-    // therefore denotes a nested imaginary suffix.
-    if (!len ||
-        (radix < 19 && (s[len - 1] == 'i' || s[len - 1] == 'I')))
-        return ctx.atom_false;
+    double special;
+    if (parse_infinity_or_nan(s, len, &special))
+        return exactness == READER_EXACTNESS_EXACT ? ctx.atom_false
+                                                   : store_inexact(special);
 
     unsigned value;
-    double special;
-    if (radix == 10 && !strchr(s, '/')) {
+    if (radix == 10 && !slash) {
         bool handled = false;
         if (exactness == READER_EXACTNESS_EXACT) {
             value = read_exact_decimal_number(s, &handled);
@@ -1217,10 +1198,8 @@ static unsigned parse_real_digits(const char *s, int radix,
         }
         if (!handled)
             value = parse_decimal_real(s);
-    } else if (parse_infinity_or_nan(s, &special)) {
-        value = store_inexact(special);
     } else {
-        value = parse_radix_real(s, radix);
+        value = parse_radix_real(s, len, radix, slash);
     }
     if (value == TOK_ERROR)
         return TOK_ERROR;
@@ -1264,42 +1243,59 @@ static bool fill_digit_placeholders(char *s, int radix)
     return true;
 }
 
-static unsigned parse_real_component(const char *s, int radix,
+static unsigned parse_real_component(const char *s, size_t len, int radix,
                                       reader_exactness exactness)
 {
-    if (!strchr(s, '#'))
-        return parse_real_digits(s, radix, exactness);
+    if (!len || (radix < 19 && (s[len - 1] == 'i' || s[len - 1] == 'I')))
+        return ctx.atom_false;
 
-    char *copy = checked_string_copy(s);
+    int64_t n;
+    if (radix == 10 && small_decimal_integer(s, len, &n)) {
+        if (exactness == READER_EXACTNESS_INEXACT)
+            return store_inexact(!n && *s == '-' ? -0.0 : (double)n);
+        return store(n);
+    }
+
+    // Only decimal conversion needs a terminator. Share its scratch space
+    // with placeholder expansion and non-C precision marker rewriting.
+    const char *slash = memchr(s, '/', len);
+    bool decimal = radix == 10 && !slash;
+    bool placeholders = memchr(s, '#', len) != NULL;
+    const char *marker = NULL;
+    // Skip signed special values such as +inf.0 (the f is not a marker).
+    size_t start = *s == '+' || *s == '-';
+    if (decimal && exactness != READER_EXACTNESS_EXACT && start < len &&
+        (isdigit((unsigned char)s[start]) || s[start] == '.')) {
+        for (size_t i = 0; i < len; i++) {
+            if (decimal_exponent_marker(s[i])) {
+                if (s[i] != 'e' && s[i] != 'E')
+                    marker = s + i;
+                break;
+            }
+        }
+    }
+    if ((!decimal || !s[len]) && !placeholders && !marker)
+        return parse_real_digits(s, len, radix, exactness, slash);
+
+    char local[64];
+    char *copy = len < sizeof(local) ? local : checked_malloc_size(len + 1);
     if (!copy) {
         show_error("numeric literal: out of memory");
         return TOK_ERROR;
     }
+    memcpy(copy, s, len);
+    copy[len] = '\0';
     unsigned value = ctx.atom_false;
-    if (fill_digit_placeholders(copy, radix)) {
-        if (exactness == READER_EXACTNESS_UNSPECIFIED)
+    if (!placeholders || fill_digit_placeholders(copy, radix)) {
+        if (placeholders && exactness == READER_EXACTNESS_UNSPECIFIED)
             exactness = READER_EXACTNESS_INEXACT;
-        value = parse_real_digits(copy, radix, exactness);
+        if (marker)
+            copy[marker - s] = 'e';
+        value = parse_real_digits(copy, len, radix, exactness,
+                                  slash ? copy + (slash - s) : NULL);
     }
-    free(copy);
-    return value;
-}
-
-static unsigned parse_component_slice(const char *s, size_t len, int radix,
-                                       reader_exactness exactness, bool imaginary)
-{
-    if (imaginary && len == 1 && (*s == '+' || *s == '-')) {
-        int value = *s == '-' ? -1 : 1;
-        return exactness == READER_EXACTNESS_INEXACT
-                   ? store_inexact((double)value) : store(value);
-    }
-    char *copy = checked_string_copy_len(s, len);
-    if (!copy) {
-        show_error("numeric literal: out of memory");
-        return TOK_ERROR;
-    }
-    unsigned value = parse_real_component(copy, radix, exactness);
-    free(copy);
+    if (copy != local)
+        free(copy);
     return value;
 }
 
@@ -1353,33 +1349,18 @@ unsigned parse_number_string(const char *s, int default_radix)
         s += 2;
     }
 
-    // In radix 19 and above, a trailing 'i' is also an integer digit. Only
-    // treat it as an imaginary suffix if a non-leading sign separates two
-    // components. number->string emits an explicit zero real part for pure
-    // imaginary values in those radices, making its output unambiguous.
-    if (!standard_radix(radix)) {
-        size_t len = strlen(s);
-        if (len <= 1 || (s[len - 1] != 'i' && s[len - 1] != 'I'))
-            return parse_real_component(s, radix, exactness);
-        if (radix >= 19) {
-            bool separated = false;
-            for (size_t i = 1; i < len - 1; i++)
-                if (s[i] == '+' || s[i] == '-')
-                    separated = true;
-            if (!separated)
-                return parse_real_component(s, radix, exactness);
-        }
-    }
-
-    const char *polar = strchr(s, '@');
+    size_t len = strlen(s);
+    const char *polar = memchr(s, '@', len);
     if (polar && standard_radix(radix)) {
         GC_GUARD;
-        unsigned magnitude = parse_component_slice(
-            s, (size_t)(polar - s), radix, exactness, false);
+        unsigned magnitude = parse_real_component(
+            s, (size_t)(polar - s), radix, exactness);
         if (magnitude == TOK_ERROR || magnitude == ctx.atom_false)
             return magnitude;
         gc_protect(&magnitude);
-        unsigned angle = parse_real_component(polar + 1, radix, exactness);
+        size_t angle_len = len - (size_t)(polar + 1 - s);
+        unsigned angle = parse_real_component(polar + 1, angle_len, radix,
+                                              exactness);
         if (angle == TOK_ERROR || angle == ctx.atom_false)
             return angle;
         unsigned value = make_polar_number(magnitude, angle);
@@ -1387,9 +1368,8 @@ unsigned parse_number_string(const char *s, int default_radix)
                                                     : value;
     }
 
-    size_t len = strlen(s);
     if (len <= 1 || (s[len - 1] != 'i' && s[len - 1] != 'I'))
-        return parse_real_component(s, radix, exactness);
+        return parse_real_component(s, len, radix, exactness);
 
     const char *separator = NULL;
     for (size_t i = 1; i < len - 1; i++) {
@@ -1401,12 +1381,19 @@ unsigned parse_number_string(const char *s, int default_radix)
         separator = s + i;
     }
 
+    // In radix 19 and above, a trailing 'i' is also an integer digit. Only
+    // treat it as an imaginary suffix if a non-leading sign separates two
+    // components. number->string emits an explicit zero real part for pure
+    // imaginary values in those radices, making its output unambiguous.
+    if (!separator && radix >= 19)
+        return parse_real_component(s, len, radix, exactness);
+
     GC_GUARD;
     unsigned real = store(0);
     gc_protect(&real);
     if (separator) {
-        real = parse_component_slice(s, (size_t)(separator - s), radix,
-                                     exactness, false);
+        real = parse_real_component(s, (size_t)(separator - s), radix,
+                                     exactness);
         if (real == TOK_ERROR || real == ctx.atom_false)
             return real;
     } else {
@@ -1418,9 +1405,15 @@ unsigned parse_number_string(const char *s, int default_radix)
         if (exactness == READER_EXACTNESS_INEXACT)
             real = store_inexact(0.0);
     }
-    unsigned imag = parse_component_slice(separator,
-                                           (size_t)(s + len - 1 - separator),
-                                           radix, exactness, true);
+    size_t imag_len = (size_t)(s + len - 1 - separator);
+    unsigned imag;
+    if (imag_len == 1) {
+        int unit = *separator == '-' ? -1 : 1;
+        imag = exactness == READER_EXACTNESS_INEXACT
+                   ? store_inexact((double)unit) : store(unit);
+    } else {
+        imag = parse_real_component(separator, imag_len, radix, exactness);
+    }
     if (imag == TOK_ERROR || imag == ctx.atom_false)
         return imag;
     return store_complex(real, imag);

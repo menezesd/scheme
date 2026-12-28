@@ -396,6 +396,20 @@ TEST(bn_from_string_positive)
     PASS();
 }
 
+TEST(bn_from_string_len_bounds)
+{
+    const char digits[] = {'-', 'f', 'a'};
+    bignum *a = bn_from_string_len(digits, sizeof(digits), 16);
+    bignum *expected = bn_from_int(-250);
+    ASSERT(a && bn_cmp(a, expected) == 0);
+    bn_free(a);
+    bn_free(expected);
+    ASSERT(!bn_from_string_len(digits, 0, 16));
+    ASSERT(!bn_from_string_len(digits, 1, 16));
+    ASSERT(!bn_from_string_len("1\0" "2", 3, 10));
+    PASS();
+}
+
 TEST(bn_from_string_negative)
 {
     bignum *a = bn_from_string("-12345", 10);
@@ -919,6 +933,7 @@ int main(void)
     RUN_TEST(bn_abs_negative);
     RUN_TEST(bn_large_factorial);
     RUN_TEST(bn_from_string_positive);
+    RUN_TEST(bn_from_string_len_bounds);
     RUN_TEST(bn_from_string_negative);
     RUN_TEST(bn_from_string_rejects_trailing_junk);
     RUN_TEST(bn_from_string_rejects_non_ascii_char);

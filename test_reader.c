@@ -228,6 +228,48 @@ TEST(read_prefixed_complex_exactness)
     PASS();
 }
 
+TEST(parse_small_exact_boundaries)
+{
+    unsigned x = parse_number_string("#e-9e18", 10);
+    ASSERT(IS_NUM(x) && CELL_ID(x) == -INT64_C(9000000000000000000));
+    x = parse_number_string("#e10e18", 10);
+    ASSERT(CELL_TYPE(x) == BT_BIGNUM && to_double(x) == 1e19);
+    x = parse_number_string("#e5e-18", 10);
+    ASSERT(IS_RATIONAL(x));
+    ASSERT(CELL_ID(CELL_CAR(x)) == 1);
+    ASSERT(CELL_ID(CELL_CDR(x)) == INT64_C(200000000000000000));
+    x = parse_number_string("-999999999999999999/333333333333333333", 10);
+    ASSERT(IS_NUM(x) && CELL_ID(x) == -3);
+    ASSERT(parse_number_string("1+2/0i", 10) == ctx.atom_false);
+    PASS();
+}
+
+TEST(parse_complex_component_spans)
+{
+    unsigned x = parse_number_string("#i-0-0i", 10);
+    ASSERT(IS_COMPLEX(x));
+    ASSERT(signbit(to_double(CELL_CAR(x))));
+    ASSERT(signbit(to_double(CELL_CDR(x))));
+
+    x = parse_number_string("1#d-1+2#S+1i", 10);
+    ASSERT(IS_COMPLEX(x));
+    ASSERT(to_double(CELL_CAR(x)) == 1.0);
+    ASSERT(to_double(CELL_CDR(x)) == 200.0);
+    ASSERT(parse_number_string("1/+2i", 10) == ctx.atom_false);
+    ASSERT(parse_number_string("1+2/i", 10) == ctx.atom_false);
+    ASSERT(parse_number_string("1d+2+3#4i", 10) == ctx.atom_false);
+
+    char input[256];
+    for (int width = 60; width <= 70; width++) {
+        snprintf(input, sizeof(input), "#e-%0*d.5+%0*d.25i", width, 1, width, 2);
+        x = parse_number_string(input, 10);
+        ASSERT(IS_COMPLEX(x) && is_exact(x));
+        ASSERT(to_double(CELL_CAR(x)) == -1.5);
+        ASSERT(to_double(CELL_CDR(x)) == 2.25);
+    }
+    PASS();
+}
+
 TEST(read_repeated_imaginary_suffix_does_not_recurse)
 {
     char input[8192];
@@ -2093,6 +2135,8 @@ int main(void)
     RUN_TEST(read_prefixed_integer_rejects_trailing_junk);
     RUN_TEST(read_exactness_and_radix_prefixes);
     RUN_TEST(read_prefixed_complex_exactness);
+    RUN_TEST(parse_small_exact_boundaries);
+    RUN_TEST(parse_complex_component_spans);
     RUN_TEST(read_repeated_imaginary_suffix_does_not_recurse);
     RUN_TEST(read_polar_numbers);
     RUN_TEST(read_malformed_rational_as_symbol);

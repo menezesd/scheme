@@ -235,9 +235,15 @@ bignum *bn_from_uint(uint64_t val)
 
 bignum *bn_from_string(const char *str, int base)
 {
-    if (!str || base < 2 || base > 36)
+    return str ? bn_from_string_len(str, strlen(str), base) : NULL;
+}
+
+bignum *bn_from_string_len(const char *str, size_t len, int base)
+{
+    if (!str || !len || base < 2 || base > 36)
         return NULL;
 
+    const char *end = str + len;
     bignum *result = bn_new();
     if (!result)
         return NULL;
@@ -256,9 +262,9 @@ bignum *bn_from_string(const char *str, int base)
     int chunk_digits;
     bn_digit_chunk(base, &chunk_digits);
     bool saw_digit = false;
-    while (*str) {
+    while (str < end) {
         limb_t chunk = 0, scale = 1;
-        for (int i = 0; i < chunk_digits && *str; i++, str++) {
+        for (int i = 0; i < chunk_digits && str < end; i++, str++) {
             int digit;
             if (isdigit((unsigned char)*str)) {
                 digit = *str - '0';
