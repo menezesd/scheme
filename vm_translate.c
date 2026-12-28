@@ -1044,8 +1044,18 @@ static unsigned emit_instruction(struct translator *t, unsigned ip)
         break;
     case OP_CLOSURE:
         flush_but(t, 0);
-        emit1(t, instruction[1] < code->children_len ? FAST_CLOSURE : FAST_SLOW,
-              ip, instruction[1]);
+        if (instruction[1] >= code->children_len) {
+            emit_slow(t, ip);
+        } else if (t->fixed_env) {
+            // No local frame is captured. The enclosing procedure itself
+            // can have different environments, checked on each use.
+            emit1(t, FAST_CLOSURE_SHARED, ip, instruction[1]);
+            put(t, 0);
+            put(t, 0);
+            put(t, 0);
+        } else {
+            emit1(t, FAST_CLOSURE, ip, instruction[1]);
+        }
         break;
 
     case OP_CALL:

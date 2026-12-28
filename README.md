@@ -658,6 +658,12 @@ Key optimizations:
   starting up more than twice as fast
 - Inline caches for variable lookup, and side indexes for large frames
 - Parameters kept on the VM stack when no closure can capture them
+- A translated procedure that creates no environment frames can reuse a
+  closure at the same lambda expression in the same environment. The cache
+  expires on collection and keeps no objects alive. Consequently `eq?` may
+  return true for repeated evaluations of such a lambda, and the procedures
+  then print with the same number. Code needing a fresh identity should use
+  a fresh object such as a pair.
 - A single local lambda binding used only in a direct call can become
   an immediate lambda application. The operands must be atomic expressions
   independent of the binding. This keeps free variables in their original scope.

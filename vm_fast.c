@@ -592,6 +592,19 @@ static inline bool variable_value(unsigned held, unsigned *out)
     return true;
 }
 
+// The caller has reserved two nursery cells.
+static inline unsigned new_closure(code_object *child, unsigned env)
+{
+    unsigned marker = ctx.nursery_ptr;
+    ctx.nursery_ptr += 2;
+    CELL_TYPE(marker) = BT_CLOSURE;
+    CELL_PTR(marker) = child;
+    init_cons(marker + 1, marker, env);
+    CELL_TYPE(marker + 1) = BT_VMCLOSURE;
+    vm_count_closure(child);
+    return marker + 1;
+}
+
 // Is fn a closure that a call with argc arguments can enter with them where
 // they are?
 static inline bool is_simple_closure(unsigned fn, unsigned argc)
@@ -1150,18 +1163,27 @@ LETREC_DONE:
 
     // Calls.
 
+CLOSURE_SHARED: {
+    // A weak cache. Neither the environment nor the closure is a GC root.
+    // Check the full collection epoch before dereferencing a cached cell.
+    unsigned cached = pc[3];
+    if (!cached || pc[4] != (unsigned)env_gc_epoch ||
+        pc[5] != (unsigned)(env_gc_epoch >> 32) ||
+        GET_CLOSURE_ENV(cached) != env) {
+        code_object *child = code->children[pc[2]];
+        SLOW_UNLESS(child && child->verified && nursery_has_room(2));
+        pc[3] = cached = new_closure(child, env);
+        pc[4] = (unsigned)env_gc_epoch;
+        pc[5] = (unsigned)(env_gc_epoch >> 32);
+    }
+    *sp++ = cached;
+    ADVANCE(6);
+}
+
 CLOSURE: {
-    SLOW_UNLESS(nursery_has_room(2));
     code_object *child = code->children[pc[2]];
-    SLOW_UNLESS(child && child->verified);
-    unsigned marker = ctx.nursery_ptr;
-    ctx.nursery_ptr += 2;
-    CELL_TYPE(marker) = BT_CLOSURE;
-    CELL_PTR(marker) = child;
-    init_cons(marker + 1, marker, env);
-    CELL_TYPE(marker + 1) = BT_VMCLOSURE;
-    vm_count_closure(child);
-    *sp++ = marker + 1;
+    SLOW_UNLESS(child && child->verified && nursery_has_room(2));
+    *sp++ = new_closure(child, env);
     ADVANCE(3);
 }
 

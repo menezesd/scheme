@@ -86,6 +86,7 @@
     X(SET)              /* symbol: pop, assign, push the old value */          \
     X(SET_VOID)         /* symbol: pop, assign */                              \
     X(DEFINE)           /* symbol: pop, bind in the innermost frame */         \
+    X(CLOSURE_SHARED) /* child index, closure, GC epoch (low, high) */         \
     X(CLOSURE)          /* child index */                                      \
     X(CALL)             /* argc, next: the procedure is on top */              \
     X(TAILCALL)         /* argc, next */                                       \
