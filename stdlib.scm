@@ -2643,10 +2643,7 @@
 ; append-reverse - (append (reverse rev-head) tail)
 (define (append-reverse rev-head tail)
   (%require-proper-list "append-reverse" rev-head)
-  (let loop ((rev-head rev-head) (tail tail))
-    (if (null? rev-head)
-        tail
-        (loop (cdr rev-head) (cons (car rev-head) tail)))))
+  (%append-reverse rev-head tail))
 
 ; unzip1 - extract first elements from list of lists
 (define (unzip1 lists)
@@ -4058,20 +4055,12 @@
 ; less than `left` is what makes the sort stable; preserve that comparison.
 ; Private: skips the argument validation, so merge-sort does not re-walk both
 ; halves at every node of the merge tree (which was O(n log n) extra walks).
-; `unwind` is an internal define on purpose, and it is the faster choice, not
-; merely the tidier one: as a top-level helper it would be resolved through
-; the global frame - a ~950-entry alist - on every one of the ~2n calls
-; merge-sort makes, which measured 3.9s against 2.4s for a 30000-element sort.
-; The public append-reverse is not usable here either, since it would
-; revalidate a list this procedure just built itself, at every node.
+; Copy the accumulator onto the remaining tail. A comparator can capture
+; a continuation that still needs the original accumulator.
 (define (%merge-nocheck less? left right)
-  (define (unwind acc tail)
-    (cond ((null? acc) tail)
-          ((null? (cdr acc)) (cons (car acc) tail))
-          (else (unwind (cddr acc) (cons (cadr acc) (cons (car acc) tail))))))
   (let loop ((left left) (right right) (acc '()))
-    (cond ((null? left) (unwind acc right))
-          ((null? right) (unwind acc left))
+    (cond ((null? left) (%append-reverse acc right))
+          ((null? right) (%append-reverse acc left))
           ((less? (car right) (car left))
            (loop left (cdr right) (cons (car right) acc)))
           (else

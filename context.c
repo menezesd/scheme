@@ -1635,7 +1635,7 @@ unsigned list_from_fixnum_progression(int64_t last, int64_t step, unsigned count
     return result;
 }
 
-unsigned list_reverse_copy(unsigned list)
+unsigned list_reverse_copy(unsigned list, unsigned tail)
 {
     unsigned count, end;
     if (!pair_chain_length_and_tail(list, &count, &end)) {
@@ -1647,7 +1647,7 @@ unsigned list_reverse_copy(unsigned list)
         error_wrong_type(end, 0, "append-reverse");
         return TOK_ERROR;
     }
-    unsigned reversed = 0;
+    unsigned reversed = tail;
     unsigned cell = reserve_nursery_cells(count);
     if (cell) {
         for (; list; list = cdr(list), cell++)

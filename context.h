@@ -168,7 +168,7 @@ unsigned make_list_from_argv(unsigned argc, const unsigned *argv);
 unsigned list_from_fixnums(const int32_t *keys, unsigned count);
 // The caller ensures step and every generated value fit the fixnum range.
 unsigned list_from_fixnum_progression(int64_t last, int64_t step, unsigned count);
-unsigned list_reverse_copy(unsigned list);
+unsigned list_reverse_copy(unsigned list, unsigned tail);
 // Record whether output to file has just left it mid-line (prim_io.c), for
 // fresh-line. Output written outside the port primitives - the REPL's
 // reports - calls this to keep the record true.

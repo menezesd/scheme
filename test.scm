@@ -3298,6 +3298,13 @@
 (merge-sort! merge-sort-vector-target <)
 (test "merge-sort! alias" '#(1 2 3) merge-sort-vector-target)
 
+(test "append-reverse copies its input and shares a dotted tail"
+      '((3 2 1 4 . end) (1 2 3) #t #t)
+      (let* ((xs (list 1 2 3)) (tail (cons 4 'end))
+             (result (append-reverse xs tail)))
+        (list result xs (eq? (cdddr result) tail)
+              (eq? (append-reverse '() tail) tail))))
+
 ;; merge was rewritten from (cons x (loop ...)) to an accumulate-and-unwind
 ;; loop so it runs in constant stack depth (see stress_tests.scm for the
 ;; 100000-deep case). Stability depends on taking from the right list only

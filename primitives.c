@@ -2151,6 +2151,7 @@ static unsigned apply_list_primitive(unsigned prim_id, unsigned argc,
         return prim_append(argc, argv);
     case PCONCATENATE:
         return prim_concatenate(argv[0]);
+    case PAPPENDREVERSE:
     case PREVERSE:
         return prim_reverse(argc, argv);
     case PSORTFIXNUMS:
@@ -4110,6 +4111,7 @@ static unsigned dispatch_primitive(unsigned prim_id, unsigned argc,
     case PLENGTH:
     case PAPPEND:
     case PCONCATENATE:
+    case PAPPENDREVERSE:
     case PREVERSE:
     case PSORTFIXNUMS:
     case PSORTSTRINGS:

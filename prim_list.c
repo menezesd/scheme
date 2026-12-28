@@ -83,8 +83,7 @@ unsigned prim_concatenate(unsigned lists)
 
 unsigned prim_reverse(unsigned argc, unsigned *argv)
 {
-    (void)argc; // apply_primitive_argv checked the count
-    return list_reverse_copy(argv[0]);
+    return list_reverse_copy(argv[0], argc == 2 ? argv[1] : 0);
 }
 
 // (%sort-fixnums list descending?): the list sorted by < (or >), when it is a
