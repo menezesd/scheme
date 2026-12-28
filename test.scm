@@ -9402,8 +9402,11 @@
 (define live-syntax-before (live-syntax-alias))
 (define-syntax live-syntax-replacement (syntax-rules () ((_) 2)))
 (set! live-syntax-source (eval 'live-syntax-replacement (interaction-environment)))
+; Vesper permits this REPL-style assignment. Expand the alias after it
+; runs, even when the file compiler batches these forms into one begin.
 (test "imported syntax follows the original binding" '(1 2)
-      (list live-syntax-before (live-syntax-alias)))
+      (list live-syntax-before
+            (eval '(live-syntax-alias) (interaction-environment))))
 
 (define-structure (ds-options (predicate is-ds-options?) (copier clone-ds-options)) x y)
 (test "structure predicate and copier options" '(#t #f 3 8 4 #f #t)

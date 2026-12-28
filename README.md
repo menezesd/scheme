@@ -519,8 +519,14 @@ The VM expands imports before running any definitions in the same `begin`.
 ```
 
 User library imports support `only`, `except`, `prefix`, and `rename`.
-Imports and re-exports share the original binding, including after a
-`set!`. Exported macros retain access to private helpers.
+Imports and re-exports share the original binding. Exported macros
+retain access to private helpers.
+
+Vesper permits `set!` on imported bindings as an extension to R7RS
+programs. Replacing a syntax transformer affects future expansions.
+The VM can expand later forms in a file before the assignment runs.
+Use `eval` with `(interaction-environment)` to expand a macro after
+the assignment has run.
 
 For `eval`, the `environment` procedure applies import modifiers to core
 syntax as well as procedures. For example, the following environment
