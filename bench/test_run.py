@@ -21,6 +21,18 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(run.main(), 0)
         return output.getvalue(), once.call_args_list
 
+    def test_stats_use_stderr_and_preserve_output(self):
+        stats = []
+        script = ("import os, sys; print(os.environ['VESPER_BENCH_STATS']); "
+                  "print('vesper-stats 42 8 3 1 0', file=sys.stderr)")
+        _, output = run.run_once([sys.executable, "-c", script], 5, "stats", stats)
+        self.assertEqual(output, "1\n")
+        self.assertEqual(stats, [(42, 8, 3, 1, 0)])
+
+    def test_missing_stats(self):
+        with self.assertRaisesRegex(SystemExit, "missing statistics"):
+            self.invoke([(1, "")], "-n", "1", "--stats")
+
     def test_slower_trial_must_match(self):
         with self.assertRaisesRegex(SystemExit, "fib: vesper trial 2: output differs"):
             self.invoke([(1, "")] * 2 + [(1, "42"), (2, "43")], "-n", "2")

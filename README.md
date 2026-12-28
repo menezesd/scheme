@@ -743,6 +743,13 @@ bench/run.py --against ../old/vesper char-set record-layout string-edits string-
 bench/run.py --against ../old/vesper --mit --median string-match string-ranges
 ```
 
+`bench/run.py --stats sort gc` also reports nursery cells allocated,
+cells promoted by minor collections, young external resource registrations
+(counts, not bytes), and minor and major collection counts. Each column
+uses the lower median across trials and includes process startup.
+With `--against`, counters are shown as current/before and older builds
+without counters show `n/a`.
+
 `bench/` holds small programs that each stress one part of the system.
 By default the runner reports the minimum CPU time in milliseconds over
 three trials. Use `-n` with a positive integer to change the count.

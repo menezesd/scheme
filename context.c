@@ -1165,6 +1165,9 @@ void init_heap(void)
     memset(ctx.card_table, 0, card_table_size);
     ctx.minor_gc_count = 0;
     ctx.major_gc_count = 0;
+    ctx.collected_nursery_cells = 0;
+    ctx.promoted_cells = 0;
+    ctx.collected_external_entries = 0;
 }
 
 // True while gc() or minor_gc() is running.
@@ -4602,6 +4605,8 @@ static void update_all_string_port_sources(unsigned (*collector)(unsigned))
 unsigned gc(unsigned root)
 {
     ctx.major_gc_count++;
+    ctx.collected_nursery_cells += ctx.nursery_ptr - ctx.nursery_start;
+    ctx.collected_external_entries += young_external.len;
     collection_in_progress = true;
 
     // Enter GC mode - alloc() will use old gen instead of nursery
@@ -4828,6 +4833,8 @@ unsigned minor_gc(unsigned root)
         return gc(root);
 
     ctx.minor_gc_count++;
+    ctx.collected_nursery_cells += nursery_used;
+    ctx.collected_external_entries += young_external.len;
     collection_in_progress = true;
     unsigned scan = ctx.hptr; // Start of newly promoted objects
 
@@ -4904,6 +4911,7 @@ unsigned minor_gc(unsigned root)
 
     // Scan newly promoted objects in old gen
     gc_finish_scan(scan, collect_to_old, weak, false);
+    ctx.promoted_cells += ctx.hptr - scan;
     weak_cell_maps_after_gc(false);
     hash_table_gc_rehash_pending();
 

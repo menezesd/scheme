@@ -10,8 +10,10 @@
 #include "reader.h"
 #include "types.h"
 #include "writer.h"
+#include <inttypes.h>
 #include <locale.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -516,6 +518,15 @@ int main(int argc, char **argv)
         if (fclose(f) != 0) {
             fprintf(stderr, "Error closing file: %s\n", argv[file_arg]);
             return 1;
+        }
+        if (loaded && getenv("VESPER_BENCH_STATS")) {
+            uint64_t cells = ctx.collected_nursery_cells +
+                             (ctx.nursery_ptr - ctx.nursery_start);
+            uint64_t external = ctx.collected_external_entries +
+                                gc_tracked_external_count(true);
+            fprintf(stderr, "vesper-stats %" PRIu64 " %" PRIu64 " %" PRIu64
+                            " %u %u\n", cells, ctx.promoted_cells, external,
+                    ctx.minor_gc_count, ctx.major_gc_count);
         }
         return loaded ? 0 : 1;
     }

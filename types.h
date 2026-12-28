@@ -528,6 +528,10 @@ typedef struct {
     // error (see report_error).
     bool error_diagnostic_pending;
     char error_diagnostic[512];
+    // Accumulate at collection boundaries, off the allocation path.
+    uint64_t collected_nursery_cells;
+    uint64_t promoted_cells;
+    uint64_t collected_external_entries;
 } lisp_context;
 
 // ============================================================================
