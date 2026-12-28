@@ -2442,6 +2442,9 @@ static void vm_apply(vm_state *vm, unsigned fn, unsigned argc, bool tail)
         }
         vm_warm(code);
         box = false;
+    } else if (argc == 1 && IS_CELL(fn) && CELL_TYPE(fn) == BT_VMCONT) {
+        // A single value goes straight back onto the VM stack.
+        box = false;
     }
     // Boxing can collect.
     gc_protect(&fn);
@@ -3422,6 +3425,18 @@ static unsigned vm_dispatch(vm_state *vm)
             unsigned proc = vm_pop(vm);
             if (vm->error)
                 break;
+            // A tail-position call/cc has the same continuation as its
+            // caller. Drop the return-only frame before taking a snapshot
+            // or entering the receiver, even when the receiver reenters
+            // call/cc recursively. TRMC returns can still have work to do.
+            if (vm->fp && vm->ip < vm->code->code_len &&
+                vm->code->trmc_mode == TRMC_MODE_NONE) {
+                unsigned next = vm->code->code[vm->ip];
+                if (next == OP_RETURN_LOCALS)
+                    vm->sp = vm->frames[vm->fp - 1].sp;
+                if (next == OP_RETURN_LOCALS || next == OP_RETURN)
+                    pop_frame(vm);
+            }
             if (enter_scoped_receiver(vm, proc))
                 break;
             gc_protect(&proc);

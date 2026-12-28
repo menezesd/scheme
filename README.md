@@ -698,6 +698,8 @@ Key optimizations:
   directly. A nested continuation saves that mark along with the stack.
   A wind change materializes the target before running wind thunks.
   Escaping continuations and active `letrec` initializers use full snapshots.
+  When only a return remains after `call/cc`, the VM can discard that
+  frame before saving the continuation or entering the receiver.
 - During collection, suspended callers can release slots with no remaining
   reads. The collector checks up to 96 words of remaining bytecode, including
   both sides of branches. It keeps the slots if a jump can return to earlier

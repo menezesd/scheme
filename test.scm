@@ -1762,6 +1762,30 @@
             (call/cc (lambda (k) (set! k (lambda (x) (+ 2 x))) (k 7)))
             (call/cc (lambda (k) (map (lambda (v) (k v)) '(12 13))))))
 
+(test "tail-position call/cc returns to the original caller"
+      42
+      (let ()
+        (define (bounce n)
+          (if (zero? n)
+              32
+              (call/cc (lambda (k) (bounce (- n 1))))))
+        (+ 10 (bounce 2000))))
+
+;; A direct-only receiver cannot reference k inside a dynamic-wind thunk.
+;; Install a wind frame explicitly to exercise a change at the direct call.
+(test "direct escape crosses a wind frame and forwards multiple values"
+      '((a b) (a b) (after after))
+      (let ((events '()))
+        (define (enter)
+          (set! *wind-stack*
+            (cons (cons (lambda () #f)
+                        (lambda () (gc-flip) (set! events (cons 'after events))))
+                  *wind-stack*)))
+        (define (receive k) (enter) (k 'a 'b) 'missed)
+        (define (run) (call-with-values (lambda () (call/cc receive)) list))
+        (let* ((first (run)) (second (run)))
+          (list first second events))))
+
 (test "dynamic-wind continuation forwards multiple values" '((a b) (before after))
       (let ((log '()))
         (list
