@@ -744,11 +744,13 @@ product rounds before the addition. These instructions
 require a straight-line sequence with stable primitive bindings. If an operand
 needs general numeric handling, the VM can resume at the original bytecode.
 
-A local addition that stores its result in a slot tries a flonum-only
-instruction. On a type mismatch the site switches to generic addition for
-the rest of that translation. A counted loop that only increments a fixnum
+A local addition that stores its result in a slot specializes when both
+operands are flonums. A type mismatch switches the site to generic addition
+until it sees two flonums again. A counted loop that only increments a fixnum
 index and adds a fixed flonum step can keep its total unboxed across
 iterations. It runs each addition in order and boxes the result on exit.
+After a generic iteration the loop checks its guards again, so an exact
+starting value can become an unboxed total after the first addition.
 
 ## Testing
 

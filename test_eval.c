@@ -229,6 +229,69 @@ TEST(translate_final_lookup)
     PASS();
 }
 
+TEST(adaptive_sum)
+{
+    // Reuse one translation of i += 1, sum += step while i < bound.
+    // A flonum bound exercises the individual addition even for flonum sums.
+    GC_GUARD;
+    unsigned one = store_inexact(1.0);
+    gc_protect(&one);
+    unsigned nine = store_inexact(9.0);
+    gc_protect(&nine);
+    unsigned eight = store_inexact(8.0);
+    gc_protect(&eight);
+    code_object *code = code_new();
+    ASSERT(code);
+    code->use_locals = true;
+    code->arity = 4;
+    unsigned body[] = {
+        OP_LOCAL_GET0, OP_CONST, code_add_const(code, store(1)), OP_ADD,
+        OP_LOCAL_GET1, OP_LOCAL_GET2, OP_ADD, OP_LOCAL_SET_VOID, 1,
+        OP_LOCAL_SET_VOID, 0,
+        OP_LOCAL_GET0, OP_LOCAL_GET3, OP_LT, OP_JUMPIF, 0, OP_HALT
+    };
+    for (unsigned i = 0; i < sizeof(body) / sizeof(body[0]); i++)
+        code_emit(code, body[i]);
+    ASSERT(vm_translate(code));
+    ASSERT_EQ(code->fast[code->fast[0]], FAST_SUM_LOOP);
+    unsigned *add = code->fast + code->fast[4];
+    ASSERT_EQ(*add, FAST_ADD_STORE_PROBE);
+
+    vm_state vm;
+    vm_init(&vm);
+    vm.code = code;
+    const unsigned exact = MAKE_FIXNUM(1), bound = MAKE_FIXNUM(8);
+    const struct {
+        unsigned sum, step, limit, result, cells, add_op;
+    } cases[] = {
+        {one, one, bound, nine, 1, FAST_ADD_STORE_PROBE},
+        {exact, exact, bound, MAKE_FIXNUM(9), 0, FAST_ADD_STORE_LL},
+        {one, one, eight, nine, 8, FAST_ADD_STORE_FLOAT},
+        {one, one, bound, nine, 1, FAST_ADD_STORE_FLOAT},
+        // One mixed addition, then the remaining seven iterations unboxed.
+        {exact, one, bound, nine, 2, FAST_ADD_STORE_LL},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        vm.ip = 0;
+        vm.sp = 4;
+        vm.stack[0] = MAKE_FIXNUM(0);
+        vm.stack[1] = cases[i].sum;
+        vm.stack[2] = cases[i].step;
+        vm.stack[3] = cases[i].limit;
+        ASSERT(nursery_has_room(cases[i].cells));
+        unsigned before = ctx.nursery_ptr;
+        vm_run_fast(&vm);
+        ASSERT_EQ(vm.ip, code->code_len - 1);
+        ASSERT_EQ(vm.stack[0], bound);
+        ASSERT_EQ(ctx.nursery_ptr - before, cases[i].cells);
+        ASSERT_EQ(*add, cases[i].add_op);
+        ASSERT(deep_equal(vm.stack[1], cases[i].result));
+    }
+    vm_free(&vm);
+    code_free(code);
+    PASS();
+}
+
 TEST(eval_integer)
 {
     unsigned env = default_environment();
@@ -9143,6 +9206,7 @@ int main(void)
 
     // Basic evaluation
     RUN_TEST(translate_final_lookup);
+    RUN_TEST(adaptive_sum);
     RUN_TEST(eval_integer);
     RUN_TEST(eval_direct_fixnum_expression);
     RUN_TEST(compiled_direct_fixnum_expression);

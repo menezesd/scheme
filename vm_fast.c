@@ -1023,11 +1023,11 @@ SUM_LOOP: {
     const unsigned *add = pc + 4, *test = pc + 12;
     unsigned i = bp[pc[2]], bound = bp[test[3]];
     unsigned sum = bp[add[2]], step = bp[add[3]];
-    if (!FIX_BOTH(i, bound) || FIX_HIGH(i) >= FIX_HIGH(bound) ||
-        !is_flonum(sum) || !is_flonum(step)) {
-        *pc = FAST_ADD_LK;
+    // A generic iteration can itself turn an exact sum into a flonum.
+    // Keep the loop guard in place so the next iteration can use it.
+    if (!is_flonum(sum) || !is_flonum(step) || !FIX_BOTH(i, bound) ||
+        FIX_HIGH(i) >= FIX_HIGH(bound))
         goto ADD_LK;
-    }
     SLOW_UNLESS(nursery_has_room(1));
     double total = flonum(sum), delta = flonum(step);
     int32_t stop = FIXNUM_VALUE(bound);
@@ -1039,20 +1039,25 @@ SUM_LOOP: {
     NEXT; // Run the original exit test.
 }
 
-// The generic path already favors fixnums. Try the double-only path once
-// per translation and stay generic after a type change.
+// Keep the common fixnum case on do_ADD. A pair of flonums can
+// specialize the site again after a run of generic additions.
+ADD_STORE_LL:
+    if (FIX_BOTH(bp[pc[2]], bp[pc[3]]))
+        goto add_store_generic;
 ADD_STORE_PROBE:
-    *pc = FAST_ADD_STORE_FLOAT;
 ADD_STORE_FLOAT: {
     unsigned a = bp[pc[2]], b = bp[pc[3]];
     if (is_flonum(a) && is_flonum(b)) {
         SLOW_UNLESS(nursery_has_room(1));
+        if (*pc != FAST_ADD_STORE_FLOAT)
+            *pc = FAST_ADD_STORE_FLOAT;
         bp[pc[4]] = store_inexact(flonum(a) + flonum(b));
         ADVANCE(5);
     }
-    *pc = FAST_ADD_STORE_LL;
+    if (*pc != FAST_ADD_STORE_LL)
+        *pc = FAST_ADD_STORE_LL;
 }
-ADD_STORE_LL: {
+add_store_generic: {
     unsigned value;
     SLOW_UNLESS(do_ADD(bp[pc[2]], bp[pc[3]], &value));
     bp[pc[4]] = value;
